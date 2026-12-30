@@ -31,42 +31,59 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// countingVrfKeyHashStore is the ledger's LedgerDB with the two pool VRF key
-// reads answered from fixed hashes and counted.
+// electingRegistrationQuery is the window one registration lookup asked for.
+type electingRegistrationQuery struct {
+	epochStart, endedEpoch, snapshotSlot uint64
+}
+
+// countingVrfKeyHashStore is the ledger's LedgerDB with the registration
+// lookup that resolves a legacy snapshot's VRF key recorded.
 type countingVrfKeyHashStore struct {
 	ledgerdb.LedgerDB
-	cutoffHash   []byte
-	earliestHash []byte
-	cutoff       atomic.Int64
-	earliest     atomic.Int64
-	missCut      bool
-	// onCutoff runs inside the cutoff lookup, after the lookup has captured
-	// its memo generation and before it stores the result.
-	onCutoff func()
+	lookups atomic.Int64
+	query   atomic.Pointer[electingRegistrationQuery]
+	// onLookup runs inside the lookup, after the caller has captured its memo
+	// generation and before it stores the result.
+	onLookup func()
 }
 
-func (s *countingVrfKeyHashStore) GetPoolVrfKeyHashAtSlot(
-	_ []byte,
-	_ uint64,
-	_ ledgerdb.Txn,
-) ([]byte, bool, error) {
-	s.cutoff.Add(1)
-	if s.onCutoff != nil {
-		s.onCutoff()
+func (s *countingVrfKeyHashStore) GetPoolRegistrationsEffectiveForEpoch(
+	poolKeyHashes []lcommon.PoolKeyHash,
+	epochStartSlot uint64,
+	endedEpoch uint64,
+	snapshotSlot uint64,
+	txn ledgerdb.Txn,
+) ([]models.PoolRegistration, error) {
+	s.lookups.Add(1)
+	s.query.Store(&electingRegistrationQuery{
+		epochStart:   epochStartSlot,
+		endedEpoch:   endedEpoch,
+		snapshotSlot: snapshotSlot,
+	})
+	if s.onLookup != nil {
+		s.onLookup()
 	}
-	if s.missCut {
-		return nil, false, nil
-	}
-	return s.cutoffHash, true, nil
+	return s.LedgerDB.GetPoolRegistrationsEffectiveForEpoch(
+		poolKeyHashes, epochStartSlot, endedEpoch, snapshotSlot, txn,
+	)
 }
 
-func (s *countingVrfKeyHashStore) GetPoolEarliestVrfKeyHashAtSlot(
-	_ []byte,
-	_ uint64,
-	_ ledgerdb.Txn,
-) ([]byte, bool, error) {
-	s.earliest.Add(1)
-	return s.earliestHash, true, nil
+// Registration slots on either side of the parameter cutoff (999) of the
+// snapshot newElectingVrfMemoLedger returns, which is captured at 1500.
+const (
+	memoCutoffRegistrationSlot = 900
+	memoFreshRegistrationSlot  = 1_200
+)
+
+func seedMemoRegistration(
+	t *testing.T,
+	ls *LedgerState,
+	key lcommon.Blake2b256,
+	slot uint64,
+) {
+	t.Helper()
+	pool := lcommon.PoolKeyHash{1}
+	seedPoolRegistrationAtSlot(t, ls.db, pool[:], key[:], slot)
 }
 
 func newElectingVrfMemoLedger(
@@ -119,81 +136,102 @@ func lookupElectingVrf(
 func TestElectingVrfKeyHashMemoizedBelowStableBound(t *testing.T) {
 	t.Parallel()
 	want := lcommon.Blake2b256{7}
-	store := &countingVrfKeyHashStore{
-		cutoffHash:   want[:],
-		earliestHash: []byte{0x70, 31: 0x70},
-	}
+	store := &countingVrfKeyHashStore{}
 	ls, epochCache, snap := newElectingVrfMemoLedger(t, store, 1_000_000)
+	seedMemoRegistration(t, ls, want, memoCutoffRegistrationSlot)
 
 	first := lookupElectingVrf(t, ls, epochCache, snap)
 	second := lookupElectingVrf(t, ls, epochCache, snap)
 
 	assert.Equal(t, want, first)
 	assert.Equal(t, first, second)
-	assert.Equal(t, int64(1), store.cutoff.Load(), "repeat lookup hit the store")
-	assert.Equal(t, int64(0), store.earliest.Load(), "cutoff hit used the earliest lookup")
+	assert.Equal(
+		t,
+		int64(1),
+		store.lookups.Load(),
+		"repeat lookup hit the store",
+	)
+	assert.Equal(t, &electingRegistrationQuery{
+		epochStart:   1_000,
+		endedEpoch:   5,
+		snapshotSlot: 1_500,
+	}, store.query.Load())
 }
 
 func TestElectingVrfKeyHashEarliestFallbackMemoized(t *testing.T) {
 	t.Parallel()
 	want := lcommon.Blake2b256{8}
-	store := &countingVrfKeyHashStore{earliestHash: want[:], missCut: true}
+	store := &countingVrfKeyHashStore{}
 	ls, epochCache, snap := newElectingVrfMemoLedger(t, store, 1_000_000)
+	seedMemoRegistration(t, ls, want, memoFreshRegistrationSlot)
+	seedMemoRegistration(
+		t, ls, lcommon.Blake2b256{9}, memoFreshRegistrationSlot+100,
+	)
 
 	assert.Equal(t, want, lookupElectingVrf(t, ls, epochCache, snap))
 	assert.Equal(t, want, lookupElectingVrf(t, ls, epochCache, snap))
-	assert.Equal(t, int64(1), store.cutoff.Load())
-	assert.Equal(t, int64(1), store.earliest.Load())
+	assert.Equal(t, int64(1), store.lookups.Load())
 }
 
 func TestElectingVrfKeyHashUsesSnapshotKey(t *testing.T) {
 	t.Parallel()
 	elected := lcommon.Blake2b256{8}
 	current := lcommon.Blake2b256{9}
-	store := &countingVrfKeyHashStore{cutoffHash: current[:]}
+	store := &countingVrfKeyHashStore{}
 	ls, epochCache, snap := newElectingVrfMemoLedger(t, store, 1_000_000)
+	seedMemoRegistration(t, ls, current, memoCutoffRegistrationSlot)
 	snap.row.VrfKeyHash = elected[:]
 
 	assert.Equal(t, elected, lookupElectingVrf(t, ls, epochCache, snap))
-	assert.Equal(t, int64(0), store.cutoff.Load(), "snapshot key queried current registration")
+	assert.Equal(
+		t,
+		int64(0),
+		store.lookups.Load(),
+		"snapshot key queried current registration",
+	)
 }
 
 func TestElectingVrfKeyHashUsesUnchangedSnapshotKey(t *testing.T) {
 	t.Parallel()
 	current := lcommon.Blake2b256{9}
-	store := &countingVrfKeyHashStore{cutoffHash: current[:]}
+	store := &countingVrfKeyHashStore{}
 	ls, epochCache, snap := newElectingVrfMemoLedger(t, store, 1_000_000)
+	seedMemoRegistration(t, ls, current, memoCutoffRegistrationSlot)
 	snap.row.VrfKeyHash = current[:]
 
 	assert.Equal(t, current, lookupElectingVrf(t, ls, epochCache, snap))
-	assert.Equal(t, int64(0), store.cutoff.Load(), "snapshot key queried current registration")
+	assert.Equal(
+		t,
+		int64(0),
+		store.lookups.Load(),
+		"snapshot key queried current registration",
+	)
 }
 
 func TestElectingVrfKeyHashLegacySnapshotUsesRegistration(t *testing.T) {
 	t.Parallel()
 	cutoff := lcommon.Blake2b256{9}
-	earliest := lcommon.Blake2b256{10}
-	store := &countingVrfKeyHashStore{
-		cutoffHash:   cutoff[:],
-		earliestHash: earliest[:],
-	}
+	fresh := lcommon.Blake2b256{10}
+	store := &countingVrfKeyHashStore{}
 	ls, epochCache, snap := newElectingVrfMemoLedger(t, store, 1_000_000)
+	seedMemoRegistration(t, ls, cutoff, memoCutoffRegistrationSlot)
+	seedMemoRegistration(t, ls, fresh, memoFreshRegistrationSlot)
 
 	assert.Equal(t, cutoff, lookupElectingVrf(t, ls, epochCache, snap))
-	assert.Equal(t, int64(1), store.cutoff.Load())
-	assert.Equal(t, int64(0), store.earliest.Load())
+	assert.Equal(t, int64(1), store.lookups.Load())
 }
 
 func TestElectingVrfKeyHashNotMemoizedWithinStabilityWindow(t *testing.T) {
 	t.Parallel()
 	want := lcommon.Blake2b256{9}
-	store := &countingVrfKeyHashStore{cutoffHash: want[:]}
+	store := &countingVrfKeyHashStore{}
 	// Tip is only 100 slots past the capture slot, inside the window.
 	ls, epochCache, snap := newElectingVrfMemoLedger(t, store, 1_600)
+	seedMemoRegistration(t, ls, want, memoCutoffRegistrationSlot)
 
 	assert.Equal(t, want, lookupElectingVrf(t, ls, epochCache, snap))
 	assert.Equal(t, want, lookupElectingVrf(t, ls, epochCache, snap))
-	assert.Equal(t, int64(2), store.cutoff.Load())
+	assert.Equal(t, int64(2), store.lookups.Load())
 }
 
 // A rollback that lands while a lookup is between reading the store and
@@ -201,10 +239,11 @@ func TestElectingVrfKeyHashNotMemoizedWithinStabilityWindow(t *testing.T) {
 func TestElectingVrfKeyHashLookupInFlightAcrossClearNotMemoized(t *testing.T) {
 	t.Parallel()
 	want := lcommon.Blake2b256{10}
-	store := &countingVrfKeyHashStore{cutoffHash: want[:]}
+	store := &countingVrfKeyHashStore{}
 	ls, epochCache, snap := newElectingVrfMemoLedger(t, store, 1_000_000)
+	seedMemoRegistration(t, ls, want, memoCutoffRegistrationSlot)
 	var cleared atomic.Bool
-	store.onCutoff = func() {
+	store.onLookup = func() {
 		if cleared.CompareAndSwap(false, true) {
 			ls.electingVrfMemo.clear()
 		}
@@ -215,7 +254,7 @@ func TestElectingVrfKeyHashLookupInFlightAcrossClearNotMemoized(t *testing.T) {
 	assert.Equal(
 		t,
 		int64(2),
-		store.cutoff.Load(),
+		store.lookups.Load(),
 		"a lookup that straddled a clear repopulated the memo",
 	)
 }

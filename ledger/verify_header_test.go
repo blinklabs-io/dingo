@@ -2339,9 +2339,8 @@ func (s *deferredFloorWriteGateStore) SetDeferredHeaderFloor(
 
 type malformedVrfKeyHashStore struct {
 	ledgerdb.LedgerDB
-	cutoffHash           []byte
-	earliestHash         []byte
-	malformedCurrentPool bool
+	malformedCurrentPool  bool
+	malformedRegistration bool
 }
 
 func (s *malformedVrfKeyHashStore) GetPoolVrfState(
@@ -2357,26 +2356,21 @@ func (s *malformedVrfKeyHashStore) GetPoolVrfState(
 	return pool, nil
 }
 
-func (s *malformedVrfKeyHashStore) GetPoolVrfKeyHashAtSlot(
-	_ []byte,
-	_ uint64,
-	_ ledgerdb.Txn,
-) ([]byte, bool, error) {
-	if s.cutoffHash == nil {
-		return nil, false, nil
+func (s *malformedVrfKeyHashStore) GetPoolRegistrationsEffectiveForEpoch(
+	poolKeyHashes []lcommon.PoolKeyHash,
+	epochStartSlot uint64,
+	endedEpoch uint64,
+	snapshotSlot uint64,
+	txn ledgerdb.Txn,
+) ([]models.PoolRegistration, error) {
+	regs, err := s.LedgerDB.GetPoolRegistrationsEffectiveForEpoch(
+		poolKeyHashes, epochStartSlot, endedEpoch, snapshotSlot, txn,
+	)
+	if err != nil || len(regs) == 0 || !s.malformedRegistration {
+		return regs, err
 	}
-	return s.cutoffHash, true, nil
-}
-
-func (s *malformedVrfKeyHashStore) GetPoolEarliestVrfKeyHashAtSlot(
-	_ []byte,
-	_ uint64,
-	_ ledgerdb.Txn,
-) ([]byte, bool, error) {
-	if s.earliestHash == nil {
-		return nil, false, nil
-	}
-	return s.earliestHash, true, nil
+	regs[0].VrfKeyHash = []byte{0x01}
+	return regs, nil
 }
 
 // TestVerifyBlockHeaderStateReadsElectingSnapshotOnce pins that one header's
@@ -2492,20 +2486,16 @@ func TestMalformedVrfKeyMetadataDoesNotBlamePeer(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
-		name         string
-		cutoffHash   []byte
-		earliestHash []byte
+		name             string
+		registrationSlot uint64
 	}{
-		{name: "snapshot cutoff", cutoffHash: []byte{0x01}},
-		{name: "snapshot capture", earliestHash: []byte{0x01}},
+		{name: "snapshot cutoff", registrationSlot: 900},
+		{name: "snapshot capture", registrationSlot: 1_200},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			store := &malformedVrfKeyHashStore{
-				cutoffHash:   tc.cutoffHash,
-				earliestHash: tc.earliestHash,
-			}
+			store := &malformedVrfKeyHashStore{malformedRegistration: true}
 			db, err := dbtest.NewDatabase(
 				t, &database.Config{DataDir: t.TempDir()},
 			)
@@ -2524,6 +2514,10 @@ func TestMalformedVrfKeyMetadataDoesNotBlamePeer(t *testing.T) {
 			ls.epochCache = epochCache
 			ls.publishSnapshotsLocked()
 			poolKeyHash := lcommon.PoolKeyHash(tb.block.IssuerVkey().Hash())
+			seedPoolRegistrationAtSlot(
+				t, db, poolKeyHash[:], bytes.Repeat([]byte{0x22}, 32),
+				tc.registrationSlot,
+			)
 			snapshot := electingSnapshot{
 				epoch:      5,
 				kind:       models.PoolStakeSnapshotTypeMark,
@@ -2540,6 +2534,7 @@ func TestMalformedVrfKeyMetadataDoesNotBlamePeer(t *testing.T) {
 				snapshot,
 			)
 			require.ErrorIs(t, err, errHeaderStateLookupFailed)
+			require.NotErrorIs(t, err, errVrfKeyRegistrationHistoryUnavailable)
 			assert.False(t, headerFailureBlamesPeer(err))
 		})
 	}

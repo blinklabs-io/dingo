@@ -30,25 +30,29 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// The fixture below is the ledger state of a node from a field
-// report, read out of its own metadata.sqlite: 21600-slot
-// epochs from slot 0, a pool registered four times on one VRF key and
-// re-registered on another at slot 639855 (inside epoch 29), the mark
-// snapshot that elects epoch 31 captured at 647999, and the block that
-// wedged the node at slot 678720 (epoch 31) carrying the rotated key.
+// The fixture below takes its registration history, epoch geometry and capture
+// slot from a Dijkstra test network: 21600-slot epochs from slot 0, a pool
+// registered four times on one VRF key and re-registered on another at slot
+// 639855 (inside epoch 29), the mark snapshot that elects epoch 31 captured at
+// 647999, and a block at slot 678720 (epoch 31).
+//
+// That network ran a ledger revision that merged future pool parameters before
+// SNAP, so its own blocks elected on the rotated key from epoch 31. The
+// expectations here follow the current rule, which merges them after SNAP in
+// POOLUPDATE.
 const (
 	musashiEpochLength   = 21_600
 	musashiRotationSlot  = 639_855 // epoch 29
 	musashiMark30Capture = 647_999 // last slot of epoch 29
-	musashiFailingSlot   = 678_720 // epoch 31
-	musashiFailingEpoch  = 31
+	musashiBlockSlot     = 678_720 // epoch 31
+	musashiBlockEpoch    = 31
 	// The cutoff the code derives: the last slot of epoch 28.
 	musashiLaggedCutoff = 626_399
 )
 
 // musashiEpochs builds an epoch cache of 21600-slot epochs, all stamped with
-// one era. The era is a parameter because the parameter cutoff depends on it:
-// see poolParamsMergedBeforeSnapshot.
+// one era. The era is a parameter so tests can show that the parameter cutoff
+// does not depend on it.
 func musashiEpochs(from, to uint64, eraId uint, nonce []byte) []models.Epoch {
 	epochs := make([]models.Epoch, 0, to-from+1)
 	for e := from; e <= to; e++ {
@@ -82,25 +86,17 @@ func seedMusashiRotation(
 		musashiMark30Capture)
 }
 
-// TestElectingVrfKeyHashUsesTheCaptureSlotInDijkstra is the
-// regression.
-//
-// Dijkstra's EPOCH rule runs POOLREAP -- which merges psFutureStakePoolParams
-// into psStakePools -- before SNAP freezes the stake snapshot, the reverse of
-// Conway's ordering. A re-registration submitted during the captured epoch is
-// therefore already merged when the snapshot is taken, so the snapshot carries
-// the rotated key and the parameter cutoff is the capture slot itself.
-//
-// Lagging the cutoff by an epoch here resolves the pre-rotation key, and the
-// node rejects the first block the pool produces after the rotation is in
-// force -- a block on the canonical chain -- then rewinds, restarts the ledger
-// pipeline, re-reads the same block and fails identically.
-func TestElectingVrfKeyHashUsesTheCaptureSlotInDijkstra(t *testing.T) {
+// TestElectingVrfKeyHashLagsPoolParamsInDijkstra pins the lagged cutoff in
+// Dijkstra. Its EPOCH rule runs POOLREAP before SNAP, but merges
+// psFutureStakePoolParams into psStakePools only in POOLUPDATE, after SNAP. A
+// re-registration submitted during the captured epoch is therefore not in the
+// snapshot, and the pool is still elected on its earlier key.
+func TestElectingVrfKeyHashLagsPoolParamsInDijkstra(t *testing.T) {
 	t.Parallel()
 
 	nonce := bytes.Repeat([]byte{0x07}, 32)
 	tb := createTestBlock(t, [32]byte{61}, 61, tamperNone)
-	tb.block.slot = musashiFailingSlot
+	tb.block.slot = musashiBlockSlot
 	ls, _ := newEligibilityTestLedger(t, nonce)
 	ls.epochCache = musashiEpochs(26, 31, dijkstra.EraIdDijkstra, nonce)
 	ls.publishSnapshotsLocked()
@@ -112,48 +108,42 @@ func TestElectingVrfKeyHashUsesTheCaptureSlotInDijkstra(t *testing.T) {
 
 	epochCache := ls.epochCacheSnapshot()
 	snap := ls.resolveElectingSnapshot(
-		tb.block, musashiFailingEpoch, pool, epochCache,
+		tb.block, musashiBlockEpoch, pool, epochCache,
 	)
 	cutoff, captured, ok, err := ls.electingPoolParamsCutoffSlotFromSnapshot(
 		snap, epochCache,
 	)
 	require.NoError(t, err)
 	require.True(t, ok)
-	assert.Equal(t, uint64(musashiMark30Capture), cutoff,
-		"Dijkstra merges the captured epoch's re-registrations before SNAP, "+
-			"so the cutoff is the capture slot")
+	assert.Equal(t, uint64(musashiLaggedCutoff), cutoff,
+		"Dijkstra merges re-registrations after SNAP, so parameters lag the "+
+			"capture by one epoch")
 	assert.Equal(t, uint64(musashiMark30Capture), captured)
 	require.Less(t, uint64(musashiLaggedCutoff), uint64(musashiRotationSlot),
-		"the fixture must reproduce the report: the rotation lands after the "+
-			"lagged cutoff and before the capture")
+		"the rotation must land after the lagged cutoff and before the "+
+			"capture, or both cutoffs resolve the same key")
 	require.Less(t, uint64(musashiRotationSlot), uint64(musashiMark30Capture))
 
 	gotKey, ok, err := ls.electingVrfKeyHash(
-		tb.block, musashiFailingEpoch, pool,
+		tb.block, musashiBlockEpoch, pool,
 	)
 	require.NoError(t, err)
 	require.True(t, ok)
-	assert.Equal(t, newKey, gotKey.Bytes(),
-		"the chain elected this pool on the rotated key from epoch 31")
-	assert.NotEqual(t, oldKey, gotKey.Bytes(),
-		"resolving at the lagged cutoff discards the rotation and wedges "+
-			"the node on a canonical block")
+	assert.Equal(t, oldKey, gotKey.Bytes(),
+		"a rotation in epoch 29 elects from epoch 32, not epoch 31")
 }
 
-// TestVerifyRegisteredVrfKeyAcceptsARotationInsideTheCapturedEpochInDijkstra
-// is the same defect at the layer that rejected the block: the header check
-// itself, with the block's own VRF key rather than a fixture hash.
-//
-// Before the fix this fails with "producer pool ... VRF key does not match
-// registered VRF key", which is verbatim what the wedged node logged 59 times
-// at this one slot.
-func TestVerifyRegisteredVrfKeyAcceptsARotationInsideTheCapturedEpochInDijkstra(
+// TestVerifyRegisteredVrfKeyDefersARotationInsideTheCapturedEpochInDijkstra
+// pins the same lag at the header check itself, with the block's own VRF key
+// rather than a fixture hash: a header on the rotated key is rejected while the
+// electing snapshot still carries the earlier one.
+func TestVerifyRegisteredVrfKeyDefersARotationInsideTheCapturedEpochInDijkstra(
 	t *testing.T,
 ) {
 	t.Parallel()
 
 	tb := createTestBlock(t, [32]byte{62}, 62, tamperNone)
-	tb.block.slot = musashiFailingSlot
+	tb.block.slot = musashiBlockSlot
 	ls, _ := newEligibilityTestLedger(t, tb.epochNonce)
 	ls.epochCache = musashiEpochs(
 		26, 31, dijkstra.EraIdDijkstra, tb.epochNonce,
@@ -172,25 +162,23 @@ func TestVerifyRegisteredVrfKeyAcceptsARotationInsideTheCapturedEpochInDijkstra(
 
 	seedMusashiRotation(t, ls, pool, preRotationKeyHash, rotatedKeyHash)
 
-	require.NoError(
+	require.ErrorContains(
 		t,
-		ls.verifyRegisteredVrfKey(tb.block, musashiFailingEpoch),
-		"the rotated key is the one the snapshot carries in Dijkstra, so "+
-			"the canonical block must be accepted",
+		ls.verifyRegisteredVrfKey(tb.block, musashiBlockEpoch),
+		"does not match registered VRF key",
+		"the rotated key is not in the snapshot electing epoch 31",
 	)
 }
 
-// TestElectingVrfKeyHashStillLagsPoolParamsBeforeDijkstra pins the half of the
-// rule the fix must not erase. On the identical fixture, with the
-// captured epoch in Conway, SNAP runs before POOLREAP, so the snapshot does
-// not carry a re-registration from its own epoch and the cutoff still lags by
-// one epoch. Resolving at the capture slot here is the wedge.
-func TestElectingVrfKeyHashStillLagsPoolParamsBeforeDijkstra(t *testing.T) {
+// TestElectingVrfKeyHashLagsPoolParamsBeforeDijkstra pins the same cutoff on the
+// identical fixture in Conway, where SNAP runs before the POOLREAP that merges
+// re-registrations.
+func TestElectingVrfKeyHashLagsPoolParamsBeforeDijkstra(t *testing.T) {
 	t.Parallel()
 
 	nonce := bytes.Repeat([]byte{0x07}, 32)
 	tb := createTestBlock(t, [32]byte{63}, 63, tamperNone)
-	tb.block.slot = musashiFailingSlot
+	tb.block.slot = musashiBlockSlot
 	ls, _ := newEligibilityTestLedger(t, nonce)
 	ls.epochCache = musashiEpochs(26, 31, conway.EraIdConway, nonce)
 	ls.publishSnapshotsLocked()
@@ -202,7 +190,7 @@ func TestElectingVrfKeyHashStillLagsPoolParamsBeforeDijkstra(t *testing.T) {
 
 	epochCache := ls.epochCacheSnapshot()
 	snap := ls.resolveElectingSnapshot(
-		tb.block, musashiFailingEpoch, pool, epochCache,
+		tb.block, musashiBlockEpoch, pool, epochCache,
 	)
 	cutoff, captured, ok, err := ls.electingPoolParamsCutoffSlotFromSnapshot(
 		snap, epochCache,
@@ -215,7 +203,7 @@ func TestElectingVrfKeyHashStillLagsPoolParamsBeforeDijkstra(t *testing.T) {
 	assert.Equal(t, uint64(musashiMark30Capture), captured)
 
 	gotKey, ok, err := ls.electingVrfKeyHash(
-		tb.block, musashiFailingEpoch, pool,
+		tb.block, musashiBlockEpoch, pool,
 	)
 	require.NoError(t, err)
 	require.True(t, ok)
@@ -224,15 +212,18 @@ func TestElectingVrfKeyHashStillLagsPoolParamsBeforeDijkstra(t *testing.T) {
 			"in Conway")
 }
 
-// TestElectingPoolParamsCutoffSlotUsesTheSnapshotEpochsEra pins the transition
-// boundary: CapturedSlot is in the outgoing Conway epoch, while mark(30) was
-// produced after translation by Dijkstra's EPOCH rule.
-func TestElectingPoolParamsCutoffSlotUsesTheSnapshotEpochsEra(t *testing.T) {
+// TestElectingPoolParamsCutoffSlotLagsAcrossTheDijkstraTransition pins the
+// transition boundary: CapturedSlot is in the outgoing Conway epoch, while
+// mark(30) was produced after translation by Dijkstra's EPOCH rule. Both rules
+// merge re-registrations after SNAP, so the cutoff lags here too.
+func TestElectingPoolParamsCutoffSlotLagsAcrossTheDijkstraTransition(
+	t *testing.T,
+) {
 	t.Parallel()
 
 	nonce := bytes.Repeat([]byte{0x07}, 32)
 	tb := createTestBlock(t, [32]byte{64}, 64, tamperNone)
-	tb.block.slot = musashiFailingSlot
+	tb.block.slot = musashiBlockSlot
 	ls, _ := newEligibilityTestLedger(t, nonce)
 
 	// Epoch 29 -- the epoch the electing snapshot is captured in -- is the
@@ -253,23 +244,209 @@ func TestElectingPoolParamsCutoffSlotUsesTheSnapshotEpochsEra(t *testing.T) {
 
 	epochCache := ls.epochCacheSnapshot()
 	snap := ls.resolveElectingSnapshot(
-		tb.block, musashiFailingEpoch, pool, epochCache,
+		tb.block, musashiBlockEpoch, pool, epochCache,
 	)
 	cutoff, _, ok, err := ls.electingPoolParamsCutoffSlotFromSnapshot(
 		snap, epochCache,
 	)
 	require.NoError(t, err)
 	require.True(t, ok)
-	assert.Equal(t, uint64(musashiMark30Capture), cutoff,
-		"translation precedes TICK, so Dijkstra merges pool parameters "+
-			"before freezing mark(30)")
+	assert.Equal(t, uint64(musashiLaggedCutoff), cutoff,
+		"mark(30) is frozen before epoch 29's re-registrations are merged")
 
 	gotKey, ok, err := ls.electingVrfKeyHash(
-		tb.block, musashiFailingEpoch, pool,
+		tb.block, musashiBlockEpoch, pool,
 	)
 	require.NoError(t, err)
 	require.True(t, ok)
-	assert.Equal(t, newKey, gotKey.Bytes())
+	assert.Equal(t, oldKey, gotKey.Bytes())
+}
+
+// TestElectingVrfKeyHashDefersFirstEpochRotation pins snapshots captured in the
+// genesis epoch (StartSlot == 0), where no parameter-merge boundary has run
+// before mark(1) is frozen at the end of epoch 0. Both a genesis pool at slot 0
+// and a pool first registered later in epoch 0 must resolve their initial key
+// when electing epoch 2 rather than falling back to a later live rotation.
+func TestElectingVrfKeyHashDefersFirstEpochRotation(t *testing.T) {
+	t.Parallel()
+
+	nonce := bytes.Repeat([]byte{0x07}, 32)
+	initialKey := bytes.Repeat([]byte{0x11}, 32)
+	epoch0RotationKey := bytes.Repeat([]byte{0x22}, 32)
+	epoch1RotationKey := bytes.Repeat([]byte{0x33}, 32)
+
+	for _, tc := range []struct {
+		name        string
+		initialSlot uint64
+	}{
+		{name: "genesis pool at slot 0", initialSlot: 0},
+		{name: "pool registered during epoch 0", initialSlot: 500},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			tb := createTestBlock(t, [32]byte{66}, 66, tamperNone)
+			tb.block.slot = 2*musashiEpochLength + 10 // epoch 2
+			ls, db := newEligibilityTestLedger(t, nonce)
+			ls.epochCache = musashiEpochs(0, 3, dijkstra.EraIdDijkstra, nonce)
+			ls.publishSnapshotsLocked()
+
+			pool := lcommon.PoolKeyHash(bytes.Repeat([]byte{0x42}, 28))
+			seedPoolRegistrationAtSlotAndIndex(
+				t, db, pool[:], initialKey, tc.initialSlot, 0,
+			)
+			seedPoolRegistrationAtSlotAndIndex(
+				t, db, pool[:], epoch0RotationKey, 1_000, 0,
+			)
+			seedPoolRegistrationAtSlotAndIndex(
+				t, db, pool[:], epoch1RotationKey, musashiEpochLength+500, 0,
+			)
+			// mark(1) is captured at the end of epoch 0 and elects epoch 2.
+			seedPoolStakeSnapshotOfTypeAtSlot(
+				t, db, 1, models.PoolStakeSnapshotTypeMark, pool[:],
+				1_000, 10_000, musashiEpochLength-1,
+			)
+
+			epochCache := ls.epochCacheSnapshot()
+			snap := ls.resolveElectingSnapshot(tb.block, 2, pool, epochCache)
+			cutoff, captured, ok, err := ls.electingPoolParamsCutoffSlotFromSnapshot(
+				snap, epochCache,
+			)
+			require.NoError(t, err)
+			require.True(t, ok)
+			assert.Equal(t, uint64(0), cutoff)
+			assert.Equal(t, uint64(musashiEpochLength-1), captured)
+
+			gotKey, ok, err := ls.electingVrfKeyHash(tb.block, 2, pool)
+			require.NoError(t, err)
+			require.True(t, ok)
+			assert.Equal(t, initialKey, gotKey.Bytes())
+		})
+	}
+}
+
+// TestElectingVrfKeyHashFollowsRetireAndReturn covers a pool that retires and
+// registers again inside the captured epoch. POOLREAP removed it from
+// psStakePools at the boundary into that epoch, so the POOL rule inserts the
+// returning registration immediately and the mark snapshot carries its key. A
+// further re-registration in the same epoch is deferred past SNAP.
+//
+// When the retirement has not taken effect by then, the pool never left
+// psStakePools: the same registration cancels the retirement and is deferred, so
+// the pool stays elected on its first key.
+func TestElectingVrfKeyHashFollowsRetireAndReturn(t *testing.T) {
+	t.Parallel()
+
+	const (
+		capturedEpoch   = 29
+		epochStart      = capturedEpoch * musashiEpochLength
+		initialSlot     = 334_940
+		retirementSlot  = epochStart - 1_000
+		returnSlot      = epochStart + 1_000
+		reRegisterSlot  = epochStart + 2_000
+		lateAppliedSlot = musashiMark30Capture + 100
+	)
+	initialKey := bytes.Repeat([]byte{0xA1}, 32)
+	returnKey := bytes.Repeat([]byte{0xB2}, 32)
+	reRegisterKey := bytes.Repeat([]byte{0xC3}, 32)
+	closureKey := bytes.Repeat([]byte{0xD4}, 32)
+
+	for _, era := range []struct {
+		name string
+		id   uint
+	}{
+		{name: "Conway", id: conway.EraIdConway},
+		{name: "Dijkstra", id: dijkstra.EraIdDijkstra},
+	} {
+		for _, tc := range []struct {
+			name          string
+			retiringEpoch uint64
+			want          []byte
+		}{
+			{
+				name:          "reaped before the captured epoch",
+				retiringEpoch: capturedEpoch - 1,
+				want:          returnKey,
+			},
+			{
+				name:          "reaped entering the captured epoch",
+				retiringEpoch: capturedEpoch,
+				want:          returnKey,
+			},
+			{
+				name:          "re-registered before the retirement took effect",
+				retiringEpoch: capturedEpoch + 1,
+				want:          initialKey,
+			},
+		} {
+			t.Run(era.name+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				nonce := bytes.Repeat([]byte{0x07}, 32)
+				tb := createTestBlock(t, [32]byte{67}, 67, tamperNone)
+				tb.block.slot = musashiBlockSlot
+				ls, db := newEligibilityTestLedger(t, nonce)
+				ls.epochCache = musashiEpochs(26, 31, era.id, nonce)
+				ls.publishSnapshotsLocked()
+
+				pool := lcommon.PoolKeyHash(bytes.Repeat([]byte{0x11}, 28))
+				retiredAt := uint64(retirementSlot)
+				if tc.retiringEpoch < capturedEpoch {
+					retiredAt -= musashiEpochLength
+				}
+				seedPoolRegistrationAtSlot(
+					t, db, pool[:], initialKey, initialSlot,
+				)
+				fxRetirePool(t, db, pool[:], tc.retiringEpoch, retiredAt)
+				seedPoolRegistrationAtSlot(
+					t, db, pool[:], returnKey, returnSlot,
+				)
+				fxReregisterPool(t, db, &models.PoolRegistration{
+					PoolKeyHash: pool[:],
+					VrfKeyHash:  reRegisterKey,
+					AddedSlot:   reRegisterSlot,
+				})
+				seedPoolStakeSnapshotOfTypeAtSlot(t, db, 30,
+					models.PoolStakeSnapshotTypeMark, pool[:], 1_000, 10_000,
+					musashiMark30Capture)
+
+				gotKey, ok, err := ls.electingVrfKeyHash(
+					tb.block, musashiBlockEpoch, pool,
+				)
+				require.NoError(t, err)
+				require.True(t, ok)
+				require.Equal(t, tc.want, gotKey.Bytes())
+
+				// A boundary-crossing Leios closure certified by the first
+				// ranking block after the capture executes on the unticked
+				// parent ledger before rollover, so a new or reaped pool
+				// first registered in that closure enters the mark snapshot.
+				closurePool := lcommon.PoolKeyHash(bytes.Repeat([]byte{0x22}, 28))
+				fxSeed(t, db, LedgerChanges{PoolEvents: []PoolEventChange{{
+					Pool: closurePool[:],
+					Event: PoolEvent{
+						Slot:          lateAppliedSlot,
+						EffectiveSlot: musashiMark30Capture,
+						Registration: &models.PoolRegistration{
+							PoolKeyHash: closurePool[:],
+							VrfKeyHash:  closureKey,
+							AddedSlot:   lateAppliedSlot,
+						},
+					},
+				}}})
+				seedPoolStakeSnapshotOfTypeAtSlot(t, db, 30,
+					models.PoolStakeSnapshotTypeMark, closurePool[:], 1_000,
+					10_000, musashiMark30Capture)
+				gotClosureKey, ok, err := ls.electingVrfKeyHash(
+					tb.block, musashiBlockEpoch, closurePool,
+				)
+				require.NoError(t, err)
+				require.True(t, ok)
+				require.Equal(t, closureKey, gotClosureKey.Bytes(),
+					"a boundary-crossing closure registration enters the mark snapshot")
+			})
+		}
+	}
 }
 
 // seedPoolRegistrationAtSlot adds one registration to a pool's history. Repeated
@@ -296,12 +473,22 @@ func seedPoolRegistrationAtSlotAndIndex(
 	registrationIndex uint,
 ) {
 	t.Helper()
-	require.NoError(t, fxImportPool(t, db, t.Context(), nil, &models.Pool{PoolKeyHash: poolKeyHash, VrfKeyHash: vrfKeyHash}, &models.PoolRegistration{
-		PoolKeyHash:       poolKeyHash,
-		VrfKeyHash:        vrfKeyHash,
-		AddedSlot:         addedSlot,
-		RegistrationIndex: registrationIndex,
-	}))
+	require.NoError(
+		t,
+		fxImportPool(
+			t,
+			db,
+			t.Context(),
+			nil,
+			&models.Pool{PoolKeyHash: poolKeyHash, VrfKeyHash: vrfKeyHash},
+			&models.PoolRegistration{
+				PoolKeyHash:       poolKeyHash,
+				VrfKeyHash:        vrfKeyHash,
+				AddedSlot:         addedSlot,
+				RegistrationIndex: registrationIndex,
+			},
+		),
+	)
 }
 
 // previewEpochs builds an epoch cache with Preview's 86400-slot epochs.
@@ -372,7 +559,8 @@ func TestElectingVrfKeyHashLagsPoolParamsByOneEpoch(t *testing.T) {
 				tb.block, tc.epoch, pool, epochCache,
 			)
 			gotCutoff, _, ok, err := ls.electingPoolParamsCutoffSlotFromSnapshot(
-				snap, epochCache,
+				snap,
+				epochCache,
 			)
 			require.NoError(t, err)
 			require.True(t, ok)
@@ -402,6 +590,142 @@ func TestElectingVrfKeyHashLagsPoolParamsByOneEpoch(t *testing.T) {
 	)
 }
 
+// TestDijkstraVrfRotationActivatesAfterTheNextFullEpochOnPreview is built from
+// the Preview rotation that wedged a node at slot 131944044. Epoch 1525 is the
+// network's first Dijkstra epoch. The pool re-registered on a new VRF key inside
+// it, after its other registrations, and the chain still elected the pool on
+// the earlier key in epoch 1527.
+//
+// Dijkstra's EPOCH rule runs SNAP before POOLUPDATE, so mark(1526), captured at
+// the end of epoch 1525, does not carry the re-registration. mark(1527) is the
+// first snapshot that does, and it elects epoch 1528.
+func TestDijkstraVrfRotationActivatesAfterTheNextFullEpochOnPreview(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	const (
+		firstDijkstraEpoch = 1_525
+		initialSlot        = 131_000_000 // epoch 1516
+		rotationSlot       = 131_809_840 // epoch 1525
+		mark1526Capture    = 131_846_399 // last slot of epoch 1525
+		mark1527Capture    = 131_932_799 // last slot of epoch 1526
+	)
+
+	for _, header := range []struct {
+		name    string
+		rotated bool
+	}{
+		{name: "header carries the pre-rotation key"},
+		{name: "header carries the rotated key", rotated: true},
+	} {
+		t.Run(header.name, func(t *testing.T) {
+			t.Parallel()
+
+			tb := createTestBlock(t, [32]byte{65}, 65, tamperNone)
+			ls, db := newEligibilityTestLedger(t, tb.epochNonce)
+			epochs := previewEpochs(1_515, 1_528, tb.epochNonce)
+			for i := range epochs {
+				epochs[i].EraId = conway.EraIdConway
+				if epochs[i].EpochId >= firstDijkstraEpoch {
+					epochs[i].EraId = dijkstra.EraIdDijkstra
+				}
+			}
+			ls.epochCache = epochs
+			ls.publishSnapshotsLocked()
+
+			headerVrfKey, ok, err := headerVrfKeyFromBodyCbor(
+				tb.block.Header(),
+			)
+			require.NoError(t, err)
+			require.True(t, ok)
+			headerKey := lcommon.Blake2b256Hash(headerVrfKey).Bytes()
+			preRotationKey, rotatedKey := headerKey, bytes.Repeat(
+				[]byte{0x44}, 32,
+			)
+			if header.rotated {
+				preRotationKey, rotatedKey = rotatedKey, preRotationKey
+			}
+
+			pool := lcommon.PoolKeyHash(tb.block.IssuerVkey().Hash())
+			seedPoolRegistrationAtSlot(
+				t, db, pool[:], preRotationKey, initialSlot,
+			)
+			seedPoolRegistrationAtSlot(
+				t, db, pool[:], rotatedKey, rotationSlot,
+			)
+			seedPoolStakeSnapshotOfTypeAtSlot(t, db, 1_526,
+				models.PoolStakeSnapshotTypeMark, pool[:], 1_000, 10_000,
+				mark1526Capture)
+			seedPoolStakeSnapshotOfTypeAtSlot(t, db, 1_527,
+				models.PoolStakeSnapshotTypeMark, pool[:], 1_000, 10_000,
+				mark1527Capture)
+
+			for _, tc := range []struct {
+				epoch    uint64
+				slot     uint64
+				cutoff   uint64
+				captured uint64
+				key      []byte
+				accepted bool
+			}{
+				{
+					epoch:    1_527,
+					slot:     131_944_044,
+					cutoff:   131_759_999,
+					captured: mark1526Capture,
+					key:      preRotationKey,
+					accepted: !header.rotated,
+				},
+				{
+					epoch:    1_528,
+					slot:     132_020_000,
+					cutoff:   mark1526Capture,
+					captured: mark1527Capture,
+					key:      rotatedKey,
+					accepted: header.rotated,
+				},
+			} {
+				tb.block.slot = tc.slot
+				require.Equal(t, tc.epoch, blockEpochId(t, ls, tb.block))
+				epochCache := ls.epochCacheSnapshot()
+				snap := ls.resolveElectingSnapshot(
+					tb.block, tc.epoch, pool, epochCache,
+				)
+
+				cutoff, captured, ok, err :=
+					ls.electingPoolParamsCutoffSlotFromSnapshot(
+						snap, epochCache,
+					)
+				require.NoError(t, err)
+				require.True(t, ok)
+				assert.Equal(t, tc.cutoff, cutoff,
+					"parameter cutoff electing epoch %d", tc.epoch)
+				assert.Equal(t, tc.captured, captured)
+
+				gotKey, ok, err := ls.electingVrfKeyHashFromSnapshotWithContext(
+					t.Context(), pool, epochCache, snap,
+				)
+				require.NoError(t, err)
+				require.True(t, ok)
+				assert.Equal(t, tc.key, gotKey.Bytes(),
+					"VRF key electing epoch %d", tc.epoch)
+
+				err = ls.verifyRegisteredVrfKeyFromSnapshot(
+					t.Context(), tb.block, epochCache, snap,
+				)
+				if tc.accepted {
+					assert.NoError(t, err, "header in epoch %d", tc.epoch)
+				} else {
+					assert.ErrorContains(t, err,
+						"does not match registered VRF key",
+						"header in epoch %d", tc.epoch)
+				}
+			}
+		})
+	}
+}
+
 // blockEpochId resolves the epoch a block falls in, the way
 // header verification resolves it before calling verifyRegisteredVrfKey.
 // Tests use it rather than a literal so they keep matching the harness's epoch
@@ -426,13 +750,10 @@ func blockEpochId(
 // which POOLREAP merges only after SNAP has run, so the snapshot still carries
 // the parameters in force before it.
 //
-// Three registrations, not two, so the assertion distinguishes which lookup
-// answered. The first-registration fallback resolves the EARLIEST registration
-// at or before the capture; the cutoff lookup resolves the LATEST at or before
-// the cutoff. With a registration before both, those differ — the fallback
-// would yield originalKey and only the cutoff lookup yields cutoffKey. A
-// two-registration fixture makes them coincide, so it would pass whichever
-// path ran.
+// Three registrations, not two, so the assertion distinguishes which
+// registration was selected: the LATEST before the captured epoch, cutoffKey,
+// rather than the pool's EARLIEST, originalKey. With only one registration
+// before the captured epoch those coincide, so either selection would pass.
 func TestElectingVrfKeyHashResolvesTheEarlierKeyWhenAReRegistrationFollowsTheCutoff(
 	t *testing.T,
 ) {
@@ -773,7 +1094,7 @@ func TestElectingVrfKeyHashDefersImportedRotationInDijkstra(t *testing.T) {
 
 	nonce := bytes.Repeat([]byte{0x07}, 32)
 	ls, db := newEligibilityTestLedger(t, nonce)
-	ls.epochCache = musashiEpochs(29, 33, dijkstra.EraIdDijkstra, nonce)
+	ls.epochCache = musashiEpochs(29, 34, dijkstra.EraIdDijkstra, nonce)
 	const anchorSlot = 31*musashiEpochLength + 100
 	ls.mithrilLedgerSlot = anchorSlot
 	ls.publishSnapshotsLocked()
@@ -801,22 +1122,35 @@ func TestElectingVrfKeyHashDefersImportedRotationInDijkstra(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.True(t, ok)
-	require.Equal(t, uint64(anchorSlot), cutoff)
+	require.Equal(t, uint64(31*musashiEpochLength-1), cutoff)
 	require.Equal(t, uint64(anchorSlot), captured)
 	gotKey, ok, err := ls.electingVrfKeyHash(tb.block, 31, pool)
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.Equal(t, currentKey, gotKey.Bytes())
 
-	// A later boundary promotes the staged registration before Dijkstra SNAP.
+	// The boundary into epoch 32 promotes the staged registration after
+	// Dijkstra's SNAP, so mark(32) still carries the current key and mark(33)
+	// is the first snapshot with the rotated one.
 	seedPoolStakeSnapshotWithVrfKeyAtSlot(t, db, 32,
-		models.PoolStakeSnapshotTypeMark, pool[:], futureKey, 1_000, 10_000,
+		models.PoolStakeSnapshotTypeMark, pool[:], currentKey, 1_000, 10_000,
 		32*musashiEpochLength-1)
-	tb.block.slot = 33*musashiEpochLength + 1
-	gotKey, ok, err = ls.electingVrfKeyHash(tb.block, 33, pool)
-	require.NoError(t, err)
-	require.True(t, ok)
-	require.Equal(t, futureKey, gotKey.Bytes())
+	seedPoolStakeSnapshotWithVrfKeyAtSlot(t, db, 33,
+		models.PoolStakeSnapshotTypeMark, pool[:], futureKey, 1_000, 10_000,
+		33*musashiEpochLength-1)
+	for _, tc := range []struct {
+		epoch uint64
+		key   []byte
+	}{
+		{epoch: 33, key: currentKey},
+		{epoch: 34, key: futureKey},
+	} {
+		tb.block.slot = tc.epoch*musashiEpochLength + 1
+		gotKey, ok, err = ls.electingVrfKeyHash(tb.block, tc.epoch, pool)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, tc.key, gotKey.Bytes(), "epoch %d", tc.epoch)
+	}
 }
 
 // TestElectingVrfKeyHashStillRejectsAPoolWithNoRegistrationAtAll pins the
@@ -1037,8 +1371,7 @@ func TestStartupVrfKeyUsesElectingSnapshot(t *testing.T) {
 			)
 			for _, epoch := range []uint64{31, 32, 33} {
 				snapshotKey := currentKey
-				if (era == conway.EraIdConway && epoch >= 33) ||
-					(era == dijkstra.EraIdDijkstra && epoch >= 32) {
+				if epoch >= 33 {
 					snapshotKey = futureKey
 				}
 				seedPoolStakeSnapshotWithVrfKeyAtSlot(
@@ -1057,8 +1390,7 @@ func TestStartupVrfKeyUsesElectingSnapshot(t *testing.T) {
 				ls.currentTip.Point.Slot = slot
 				ls.publishSnapshotsLocked()
 				want := currentKey
-				if slot >= 34*musashiEpochLength ||
-					(era == dijkstra.EraIdDijkstra && slot >= 33*musashiEpochLength) {
+				if slot >= 34*musashiEpochLength {
 					want = futureKey
 				}
 				got, found, err := ls.PoolRegistrationVRFKeyHash([28]byte(pool))
