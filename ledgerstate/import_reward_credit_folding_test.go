@@ -71,9 +71,11 @@ func TestImportFoldsCoveredRewardCredits(t *testing.T) {
 		output(1, other, 100),
 	}, nil))
 
+	keyDeposit := uint64(2_000_000)
 	require.NoError(t, importAccounts(context.Background(), cfg, []ParsedAccount{{
 		StakingKey: Credential{Type: CredentialTypeKey, Hash: key},
 		Reward:     75,
+		Deposit:    &keyDeposit,
 		Active:     true,
 	}}, 250))
 	require.NoError(t, foldImportedRewardCredits(context.Background(), cfg, 250))

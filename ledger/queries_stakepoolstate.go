@@ -192,6 +192,10 @@ func (ls *LedgerState) queryShelleyStakePoolState(
 		if err != nil {
 			return nil, err
 		}
+		deposit, ok := deposits[string(reg.PoolKeyHash)]
+		if !ok {
+			return nil, registeredDepositMissing("pool", reg.PoolKeyHash)
+		}
 		entry := olocalstatequery.StakePoolStateEntry{
 			Vrf:    params.VrfKeyHash,
 			Pledge: params.Pledge,
@@ -205,7 +209,7 @@ func (ls *LedgerState) queryShelleyStakePoolState(
 			},
 			Relays:        params.Relays,
 			Metadata:      params.Metadata,
-			Deposit:       deposits[string(reg.PoolKeyHash)],
+			Deposit:       deposit,
 			NumDelegators: int(delegatorCounts[string(reg.PoolKeyHash)]), // #nosec G115 -- bounded by the account table
 		}
 		if params.Owners != nil {

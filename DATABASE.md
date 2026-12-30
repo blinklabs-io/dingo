@@ -3556,10 +3556,10 @@ UTxO changes. Their tags and markers are declared in
 | `y` + pool length (1 byte) + pool key hash + slot (8 bytes, big-endian) + position (8 bytes, big-endian) | a pool registration or retirement certificate: a retirement flag, the registration (as in `w`, with its added slot) and the retirement epoch; the position orders events inside a slot |
 | `mpoolhist2` | set once every pool certificate event is loaded with its effective slot; the earlier `mpoolhist` marked events without it and makes the set reload them |
 | `mesummary` | set once every `epoch_summary` row is loaded |
-| `h` + tag (1 byte) + key length (1 byte) + stake key + slot (8 bytes, big-endian) + position (8 bytes, big-endian) | a stake registration or deregistration certificate: a registered flag, the deposit (absent when unknown), the transaction and block hashes, the transaction slot and which table a registration belongs to; the position orders events inside a slot |
-| `i` + tag (1 byte) + credential length (1 byte) + DRep credential | a DRep's latest registration: the slot and the deposit (absent when unknown) |
+| `h` + tag (1 byte) + key length (1 byte) + stake key + slot (8 bytes, big-endian) + position (8 bytes, big-endian) | a stake registration or deregistration certificate: a registered flag, the deposit (absent only for a row loaded from a legacy metadata store), the transaction and block hashes, the transaction slot and which table a registration belongs to; the position orders events inside a slot |
+| `i` + tag (1 byte) + credential length (1 byte) + DRep credential | a DRep's latest registration: the slot and the deposit (absent only for a row loaded from a legacy metadata store) |
 | `mreghist2` | set once every stake registration event and DRep deposit is loaded, each event with its effective slot; the earlier `mreghist` marked events without it and makes the set reload them |
-| `B` + credential tag (1 byte) + key | an account's import baseline: an active flag (1 byte), the baseline slot (8 bytes, big-endian), a deposit-known flag (1 byte) and the deposit (8 bytes, big-endian) |
+| `B` + credential tag (1 byte) + key | an account's import baseline: an active flag (1 byte), the baseline slot (8 bytes, big-endian), a deposit-known flag (1 byte) and the deposit (8 bytes, big-endian); the flag is unset only for a baseline loaded from a legacy metadata store or written inactive |
 | `mbaseline` | set once every import baseline is loaded |
 | `K` + credential tag (1 byte) + key length (1 byte) + key + slot (8 bytes, big-endian) | a slot at which a credential was witnessed by an account certificate or a reward withdrawal; empty value. A witness of a Leios closure takes effect at the closure's context slot, before the slot it was applied at, and appends that effective slot (8 bytes, big-endian) to the key; the applied-slot reads (`LastWitnessSlot`) count it at the applied slot and `LastWitnessEffectiveSlot` at the effective slot. A reward withdrawal of such a closure also writes a row of its own, the witness's key with one marker byte (`01`) appended, so a certificate of the closure that witnesses the credential at the same slots does not stand for it (`EachWithdrawalWitness`); the set loads these rows with `IterateAccountWithdrawalEffectiveSlots`, which lists the withdrawals whose transaction context slot differs from their applied slot |
 | `mwitness2` | set once every witness slot is loaded with its effective slot; the earlier `mwitness` marked rows without it and makes the set reload them |
@@ -3910,8 +3910,7 @@ rollbacks. Each stake or
 account registration and deregistration certificate a valid transaction
 applies is one `h` row, ordered by slot, the transaction's index in the block
 and the certificate's index, as the metadata store orders its registration
-tables. A registration's deposit is the one computed for the certificate
-(absent when none was), a `Deregistration` certificate carries its refund and
+tables. A registration's deposit is the one computed for the certificate, a `Deregistration` certificate carries its refund and
 a legacy stake deregistration records zero. History is only added to and
 never pruned: the readers need every row of a credential and the metadata
 store keeps them all. A rollback removes the rows after its target through the
@@ -4000,7 +3999,7 @@ marker loads each DRep's latest deposit from
 the virtual registration a snapshot import, Shelley genesis staking or a
 catch-up import's `DeactivateAccounts` established with no certificate. The set
 keeps it as one `B` row per credential: an active flag, the baseline slot and
-the deposit, absent when unknown. An inactive row, the state a newer snapshot
+the deposit. An inactive row, the state a newer snapshot
 leaves an account in, reads as no registration, as the metadata store's read
 does. Shelley genesis staking stages each delegating account's baseline at slot
 0, with the key deposit; a Conway genesis delegation writes none, as the
@@ -4012,6 +4011,40 @@ snapshot lacks, baselines included, through
 loads every row from `MetadataStore.IterateAccountImportBaselines`. A rollback
 restores a staged baseline through the `k` journal. The set answers the read
 once it holds the rows.
+
+Every registered stake account, stake pool and DRep has a deposit in the set,
+as the reference ledger holds one for each, or reads of it fail. A snapshot
+import (`ImportLedgerState`, which a catch-up import also runs with
+`Reconcile` set, through the same `importAccounts`, `importPools` and
+`importDReps`) fails on an active account whose snapshot entry carries no
+deposit and on a pool the snapshot names without one; a pool taken from the
+stake snapshots, whose parameters carry no deposit, keeps the deposit the set
+already holds for it and fails the import when the set holds none. DReps are
+imported with the deposit the snapshot holds; a DRep the set already holds
+keeps the deposit it recorded and takes the snapshot's only when it has none.
+A held pool is rewritten with the snapshot's deposit and an account's import
+baseline is always rewritten, so neither keeps a missing one. Genesis staking and
+governance stage theirs with the entity. A DRep that vote processing finds
+missing from the set is not recreated, as the deposit it paid is not
+recoverable: the vote fails with `ledger.ErrRegisteredDepositMissing`. The
+optional deposit in the `h`, `i`, `B` and `w` rows therefore stays absent only
+for rows loaded from a metadata store that predates deposit tracking
+(migration `v7` baselines, unknown `deposit_held`) and for inactive baselines.
+Live block application computes a registration certificate's deposit under the
+era of the protocol parameters the ledger applies the block with, so the block
+that opens an epoch and is of the era before the ledger's is charged by the
+ledger's era, and a registration certificate that still has no deposit fails
+the block. Reading such a registered entity fails with
+`ledger.ErrRegisteredDepositMissing` instead of reporting zero: POOLREAP's
+retirement refund, the epoch-boundary DRep state, `GetDRepState`,
+`GetStakeDelegDeposits`, `GetPoolState`, `GetStakePoolState` and
+`LedgerView.DRepRegistration` return the error, and the database must be
+resynced. The one remaining tolerance is validation of legacy data:
+`LedgerView.StakeCredentialDeposit` reports a stake account whose baseline or
+registration has no deposit as absent, and gouroboros settles a legacy stake
+deregistration for it at the current `KeyDeposit`. It reports no zero, and it
+exists because failing there would halt a node holding legacy NULL baselines
+instead of asking for a resync.
 
 `AccountLastWitnessSlots` takes, per credential, the greatest slot at or below
 a bound at which a stake-witnessing certificate or a reward withdrawal names
@@ -12733,9 +12766,10 @@ the caller as a nil `AccountRegistrationHistoryRow.Deposit` meaning the recorded
 deposit is *unknown* — distinct from a recorded zero. A registration records
 NULL when its deposit could not be computed at ingest: the certificate index is
 absent from the `certDeposits` map that `MetadataStore.SetTransaction` receives,
-which is how `ledger.calculateCertificateDeposit` and `internal/node.Backfill`'s
-`calculateCertDeposits` report an era with no `CertDepositFunc` or an
-`ErrIncompatibleProtocolParams` mismatch. This distinction is
+which is how `internal/node.Backfill`'s `calculateCertDeposits` reports an era
+with no `CertDepositFunc` or an `ErrIncompatibleProtocolParams` mismatch, and
+how `ledger.calculateCertificateDeposit` reports the former; live block
+application fails the block instead of recording a registration without one. This distinction is
 consensus-relevant: `LedgerView.StakeCredentialDeposit` returns the nil
 unchanged, and gouroboros' `UtxoValidateValueNotConservedUtxo` refunds a legacy
 stake deregistration at the current `KeyDeposit` only when the state reports
@@ -12747,9 +12781,9 @@ a non-nil zero, which is the normal case on the devnet, whose
 rule as `account_import_baseline.deposit_amount`: substituting today's protocol
 parameter for a value the ingest never knew would invent history.
 
-Surfaces with no representation for an unknown deposit render it as `0` and are
-unchanged: the Blockfrost account registration-history response and the
-`StakeDelegDeposits` local-state query.
+The Blockfrost account registration-history response has no representation for
+an unknown deposit and renders it as `0`. The `StakeDelegDeposits` local-state
+query reports the deposit of a registered account and fails when there is none.
 
 `GetLatestAccountRegistrationAtOrBefore(credentialTag, stakingKey, slot, txn)`
 returns the single newest row of that same union whose `added_slot` is at or

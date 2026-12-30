@@ -912,6 +912,7 @@ func TestImportSnapShotsSeedsAfterEveryPoolImportStage(t *testing.T) {
 
 	// No importCertState: this is the resume the fallback exists for, where
 	// the only pools this run learns about come from the fallback itself.
+	seedFallbackPoolDeposits(t, cfg, state.SnapShotsData, state.Tip.Slot)
 	require.NoError(t, importSnapShots(
 		context.Background(),
 		cfg,
@@ -2016,6 +2017,7 @@ func TestImportSnapShotsFallbackPopulatesReconcileKeys(t *testing.T) {
 	// The fixture's pool carries no reward account and the state no protocol
 	// parameters, so its reward basis cannot be seeded and the import fails
 	// there. The fallback pool import, and its key recording, run before it.
+	seedFallbackPoolDeposits(t, cfg, data, 999)
 	err = importSnapShots(
 		context.Background(), cfg, 999, func(ImportProgress) {}, true,
 	)
@@ -2199,17 +2201,25 @@ func TestImportAccountsPreservesCredentialTag(t *testing.T) {
 				Deposit: &zeroDeposit,
 				Active:  true,
 			},
-			{
-				StakingKey: Credential{
-					Type: CredentialTypeKey,
-					Hash: bytes.Repeat([]byte{0xA6}, 28),
-				},
-				Reward: 4,
-				Active: true,
-			},
 		},
 		123,
 	))
+
+	// A registered account has a deposit, so the snapshot entry without one
+	// fails the import rather than write an unknown deposit.
+	require.ErrorContains(t, importAccounts(
+		context.Background(),
+		cfg,
+		[]ParsedAccount{{
+			StakingKey: Credential{
+				Type: CredentialTypeKey,
+				Hash: bytes.Repeat([]byte{0xA6}, 28),
+			},
+			Reward: 4,
+			Active: true,
+		}},
+		123,
+	), "no stake deposit")
 
 	keyAcct, err := ledgerDBFor(t, db).GetAccountByCredential(
 		context.Background(),
@@ -2266,16 +2276,6 @@ func TestImportAccountsPreservesCredentialTag(t *testing.T) {
 	require.NotNil(t, zeroRegistration)
 	require.NotNil(t, zeroRegistration.Deposit)
 	require.Zero(t, *zeroRegistration.Deposit)
-
-	unknownRegistration, err := ledgerDBFor(t, db).GetAccountImportRegistrationByCredential(
-		context.Background(),
-		0,
-		bytes.Repeat([]byte{0xA6}, 28),
-		nil,
-	)
-	require.NoError(t, err)
-	require.NotNil(t, unknownRegistration)
-	require.Nil(t, unknownRegistration.Deposit)
 }
 
 // TestImportPoolsPreservesRewardAccountCredentialTag verifies snapshot
@@ -3246,4 +3246,203 @@ func TestImportPoolsAppliesFutureParamsAtNextBoundary(t *testing.T) {
 	accounts := [][]byte{regs[0].RewardAccount[:], regs[1].RewardAccount[:]}
 	require.Contains(t, accounts, oldAccount)
 	require.Contains(t, accounts, newAccount)
+}
+
+// A pool the snapshot names without a deposit is not imported with a zero
+// one: the parser marks the deposit unknown and the import fails.
+func TestImportPoolsFailsWithoutPoolDeposit(t *testing.T) {
+	t.Parallel()
+
+	known := bytes.Repeat([]byte{0x11}, 28)
+	unknown := bytes.Repeat([]byte{0x21}, 28)
+	// A pool record carries its deposit at index 8; the first eight fields
+	// leave it to the PState deposits map.
+	poolParams := encodeCborMap(
+		t,
+		known, testPoolParams(0x11)[:8],
+		unknown, testPoolParams(0x21)[:8],
+	)
+	emptyMap := encodeCborMap(t)
+	deposits := encodeCborMap(t, known, testPoolDeposit)
+
+	pools, _, err := parsePStateWithRetirements(
+		encodeTestPState(t, poolParams, emptyMap, emptyMap, deposits),
+	)
+	require.NoError(t, err)
+	require.Len(t, pools, 2)
+	require.False(t, poolByHash(pools, known).DepositUnknown)
+	require.Equal(t, testPoolDeposit, poolByHash(pools, known).Deposit)
+	require.True(t, poolByHash(pools, unknown).DepositUnknown)
+
+	db, err := dbtest.NewDatabase(t, &database.Config{DataDir: ""})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, dbtest.CloseDatabase(db))
+	})
+	cfg := importTargetForTest(t, ImportConfig{
+		UtxoSet:  importSetFor(t, db),
+		Database: db,
+		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	require.ErrorContains(t, importPools(
+		context.Background(), cfg,
+		[]ParsedPool{*poolByHash(pools, unknown)}, 456, nil,
+	), "no pool deposit")
+}
+
+// A Shelley PState's deposits map is read by its position, so a network whose
+// pool deposit is zero imports its pools with that deposit rather than failing
+// them as having none.
+func TestImportPoolsReadsZeroDepositsOfShelleyPState(t *testing.T) {
+	t.Parallel()
+
+	first := bytes.Repeat([]byte{0x31}, 28)
+	second := bytes.Repeat([]byte{0x41}, 28)
+	poolParams := encodeCborMap(
+		t,
+		first, testPoolParams(0x31)[:8],
+		second, testPoolParams(0x41)[:8],
+	)
+	emptyMap := encodeCborMap(t)
+	deposits := encodeCborMap(t, first, uint64(0), second, uint64(0))
+
+	pools, _, err := parsePStateWithRetirements(
+		encodeTestPState(t, poolParams, emptyMap, emptyMap, deposits),
+	)
+	require.NoError(t, err)
+	require.Len(t, pools, 2)
+	for _, hash := range [][]byte{first, second} {
+		require.False(t, poolByHash(pools, hash).DepositUnknown)
+		require.Zero(t, poolByHash(pools, hash).Deposit)
+	}
+
+	db, err := dbtest.NewDatabase(t, &database.Config{DataDir: ""})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, dbtest.CloseDatabase(db))
+	})
+	cfg := importTargetForTest(t, ImportConfig{
+		UtxoSet:  importSetFor(t, db),
+		Database: db,
+		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	require.NoError(t, importPools(context.Background(), cfg, pools, 456, nil))
+}
+
+// seedFallbackPoolDeposits writes the pools of the snapshots into the set
+// with a deposit, as an earlier run of the same import would have, because the
+// snapshots' pool parameters carry none for the fallback import to use.
+func seedFallbackPoolDeposits(
+	t *testing.T,
+	cfg ImportConfig,
+	snapshotsData []byte,
+	slot uint64,
+) {
+	t.Helper()
+	snapshots, err := ParseSnapShots(snapshotsData)
+	require.NoError(t, err)
+	require.NoError(t, cfg.LedgerDB.Run(nil, func(txn ledgerdb.Txn) error {
+		for _, pool := range collectPoolsFromSnapshots(snapshots) {
+			_, reg := poolImportModels(pool, slot)
+			reg.DepositAmount = types.Uint64(500_000_000)
+			if err := cfg.LedgerDB.ImportPool(reg, false, txn); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+}
+
+// A pool the snapshot carries without a deposit keeps the deposit the set
+// already holds for it instead of being rewritten with zero.
+func TestImportPoolsKeepsHeldDepositForUnknownDeposit(t *testing.T) {
+	t.Parallel()
+
+	db, err := dbtest.NewDatabase(t, &database.Config{DataDir: ""})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, dbtest.CloseDatabase(db))
+	})
+	cfg := importTargetForTest(t, ImportConfig{
+		UtxoSet:  importSetFor(t, db),
+		Database: db,
+		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	hash := bytes.Repeat([]byte{0x61}, 28)
+	pool := ParsedPool{
+		PoolKeyHash:    hash,
+		VrfKeyHash:     bytes.Repeat([]byte{0x62}, 32),
+		RewardAccount:  bytes.Repeat([]byte{0x63}, 28),
+		MarginDen:      1,
+		DepositUnknown: true,
+	}
+	_, reg := poolImportModels(pool, 100)
+	reg.DepositAmount = types.Uint64(500_000_000)
+	require.NoError(t, cfg.LedgerDB.Run(nil, func(txn ledgerdb.Txn) error {
+		return cfg.LedgerDB.ImportPool(reg, false, txn)
+	}))
+
+	require.NoError(t, importPools(
+		context.Background(), cfg, []ParsedPool{pool}, 200, nil,
+	))
+
+	held, err := ledgerDBFor(t, db).GetPoolDepositsHeld(
+		[]lcommon.PoolKeyHash{lcommon.PoolKeyHash(lcommon.NewBlake2b224(hash))},
+		nil,
+	)
+	require.NoError(t, err)
+	require.Equal(t, uint64(500_000_000), held[string(hash)])
+}
+
+// The stake snapshots' pool parameters carry no deposit, so a pool the
+// fallback import takes from them and the set does not hold has none to
+// import and fails the import rather than record zero.
+func TestImportSnapShotsFallbackFailsWithoutPoolDeposit(t *testing.T) {
+	t.Parallel()
+
+	db, err := dbtest.NewDatabase(t, &database.Config{DataDir: ""})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, dbtest.CloseDatabase(db)) })
+
+	poolHash := toFixed28([]byte("fallback pool without deposit"))
+	poolMap := encodeCredentialMapEntry(
+		t,
+		poolHash[:],
+		[]any{
+			uint64(0),
+			[]any{uint64(0), uint64(1)},
+			[]any{},
+			uint64(0),
+			bytes.Repeat([]byte{0x44}, 32),
+			uint64(0),
+			uint64(0),
+			[]any{uint64(0), uint64(1)},
+			uint64(0),
+			[]any{},
+		},
+	)
+	emptyMap, err := cbor.Encode(map[uint64]uint64{})
+	require.NoError(t, err)
+	snapshot, err := cbor.Encode([]any{
+		cbor.RawMessage(emptyMap),
+		cbor.RawMessage(poolMap),
+	})
+	require.NoError(t, err)
+	data, err := cbor.Encode([]any{
+		cbor.RawMessage(snapshot),
+		cbor.RawMessage(snapshot),
+		cbor.RawMessage(snapshot),
+	})
+	require.NoError(t, err)
+
+	cfg := importTargetForTest(t, ImportConfig{
+		UtxoSet:  importSetFor(t, db),
+		Database: db,
+		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+		State:    &RawLedgerState{Epoch: 2, SnapShotsData: data},
+	})
+	err = importSnapShots(
+		context.Background(), cfg, 999, func(ImportProgress) {}, true,
+	)
+	require.ErrorContains(t, err, "no pool deposit")
 }
