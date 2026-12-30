@@ -276,17 +276,19 @@ func CalculateBaseRewards(
 	}
 	if params.FullPotRewardsEnabled {
 		scaled := ApportionFullPot(baseTotals, availableRewards)
+		var leaderWork leaderRewardWorkspace
 		for i := range poolRewards {
 			if scaled[i] == poolRewards[i].PoolReward {
 				continue
 			}
 			poolRewards[i].PoolReward = scaled[i]
-			leader, err := leaderRewardChecked(
+			leader, err := leaderRewardCheckedWithWorkspace(
 				scaled[i],
 				params.effectiveCost(pools[i].Cost),
 				params.effectiveMargin(pools[i].Margin),
 				pools[i].OwnerStake,
 				pools[i].DelegatedStake,
+				&leaderWork,
 			)
 			if err != nil {
 				return RoundTotals{}, nil, fmt.Errorf(

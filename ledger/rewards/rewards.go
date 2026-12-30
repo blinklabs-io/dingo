@@ -468,17 +468,19 @@ func Calculate(
 	// so the two paths cannot drift.
 	if params.FullPotRewardsEnabled {
 		scaled := ApportionFullPot(baseTotals, availableRewards)
+		var leaderWork leaderRewardWorkspace
 		for i := range poolRewards {
 			if scaled[i] == poolRewards[i].PoolReward {
 				continue
 			}
 			poolRewards[i].PoolReward = scaled[i]
-			leader, err := leaderRewardChecked(
+			leader, err := leaderRewardCheckedWithWorkspace(
 				scaled[i],
 				params.effectiveCost(pools[i].Cost),
 				params.effectiveMargin(pools[i].Margin),
 				pools[i].OwnerStake,
 				pools[i].DelegatedStake,
+				&leaderWork,
 			)
 			if err != nil {
 				return nil, fmt.Errorf(
@@ -1718,6 +1720,25 @@ func leaderRewardChecked(
 	ownerStake uint64,
 	poolStake uint64,
 ) (uint64, error) {
+	var work leaderRewardWorkspace
+	return leaderRewardCheckedWithWorkspace(
+		poolReward, cost, margin, ownerStake, poolStake, &work,
+	)
+}
+
+// A leaderRewardWorkspace belongs to one sequential pool-reward pass.
+type leaderRewardWorkspace struct {
+	owner, pool, numerator, denominator, temp big.Int
+}
+
+func leaderRewardCheckedWithWorkspace(
+	poolReward uint64,
+	cost uint64,
+	margin *big.Rat,
+	ownerStake uint64,
+	poolStake uint64,
+	work *leaderRewardWorkspace,
+) (uint64, error) {
 	if poolReward <= cost {
 		return poolReward, nil
 	}
@@ -1726,27 +1747,26 @@ func leaderRewardChecked(
 	}
 	// Combine margin + (1-margin)*owner/pool before flooring the variable
 	// reward; flooring either term separately changes the payout.
-	var owner, pool, numerator, denominator, scratch big.Int
-	owner.SetUint64(ownerStake)
-	pool.SetUint64(poolStake)
-	numerator.Mul(margin.Num(), &pool)
-	scratch.Sub(margin.Denom(), margin.Num())
-	scratch.Mul(&scratch, &owner)
-	numerator.Add(&numerator, &scratch)
+	work.owner.SetUint64(ownerStake)
+	work.pool.SetUint64(poolStake)
+	work.numerator.Mul(margin.Num(), &work.pool)
+	work.temp.Sub(margin.Denom(), margin.Num())
+	work.temp.Mul(&work.temp, &work.owner)
+	work.numerator.Add(&work.numerator, &work.temp)
 	var marginReward uint64
-	if numerator.Sign() > 0 {
-		scratch.SetUint64(poolReward - cost)
-		numerator.Mul(&numerator, &scratch)
-		denominator.Mul(margin.Denom(), &pool)
-		scratch.Quo(&numerator, &denominator)
-		if !scratch.IsUint64() {
+	if work.numerator.Sign() > 0 {
+		work.temp.SetUint64(poolReward - cost)
+		work.numerator.Mul(&work.numerator, &work.temp)
+		work.denominator.Mul(margin.Denom(), &work.pool)
+		work.temp.Quo(&work.numerator, &work.denominator)
+		if !work.temp.IsUint64() {
 			return 0, fmt.Errorf(
 				"%w: floor %s",
 				ErrRewardAmountOverflow,
-				scratch.String(),
+				work.temp.String(),
 			)
 		}
-		marginReward = scratch.Uint64()
+		marginReward = work.temp.Uint64()
 	}
 	ret, overflow := addUint64(cost, marginReward)
 	if overflow {
