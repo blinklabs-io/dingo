@@ -4347,7 +4347,10 @@ option some account delegates to is listed, at 0 when its delegators hold
 nothing, and one nobody delegates to is absent; delegator inactivity removes
 no registered DRep from it), the post-ENACT committee, quorum, constitution,
 purpose roots and encoded protocol parameters, then the ordered ratified and
-expired action references, the remaining treasury and the delayed flag, and,
+expired action references (only actions RATIFY found expired by time, not the
+siblings, subtrees and descendants the boundary removes with an enactment, a
+drop or an expiry, though it marks those expired too), the remaining treasury
+and the delayed flag, and,
 when a proposal is pending, the pulser's pool distribution: the `mark` stake
 of each pool some credential delegates to (a `delegator_count` above zero, or
 stake), at 0 when its delegators hold nothing, with every pending proposal's

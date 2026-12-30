@@ -945,10 +945,11 @@ func classifyLeiosAnnouncementValidationError(err error) error {
 }
 
 type mempoolTxView struct {
-	Hash    string
-	Cbor    []byte
-	Type    uint
-	Decoded gledger.Transaction
+	Hash                  string
+	Cbor                  []byte
+	Type                  uint
+	Decoded               gledger.Transaction
+	ReferenceScriptsBytes uint64
 }
 
 type mempoolTransactionSource interface {
@@ -975,9 +976,10 @@ func mempoolTransactions(source mempoolTransactionSource) []mempoolTxView {
 	result := make([]mempoolTxView, len(txs))
 	for i, tx := range txs {
 		result[i] = mempoolTxView{
-			Hash: tx.Hash,
-			Cbor: tx.Cbor,
-			Type: tx.Type,
+			Hash:                  tx.Hash,
+			Cbor:                  tx.Cbor,
+			Type:                  tx.Type,
+			ReferenceScriptsBytes: tx.ReferenceScriptsBytes,
 		}
 	}
 	return result
@@ -1021,7 +1023,12 @@ func (a *forgingMempoolAdapter) Transactions() []forging.MempoolTransaction {
 		ordered, decoded := candidates.BlockCandidatesForForging()
 		txs = make([]mempoolTxView, len(ordered))
 		for i, tx := range ordered {
-			txs[i] = mempoolTxView{Hash: tx.Hash, Cbor: tx.Cbor, Type: tx.Type}
+			txs[i] = mempoolTxView{
+				Hash:                  tx.Hash,
+				Cbor:                  tx.Cbor,
+				Type:                  tx.Type,
+				ReferenceScriptsBytes: tx.ReferenceScriptsBytes,
+			}
 			if i < len(decoded) {
 				txs[i].Decoded = decoded[i]
 			}
@@ -1032,10 +1039,11 @@ func (a *forgingMempoolAdapter) Transactions() []forging.MempoolTransaction {
 	result := make([]forging.MempoolTransaction, len(txs))
 	for i, tx := range txs {
 		result[i] = forging.MempoolTransaction{
-			Hash:    tx.Hash,
-			Cbor:    tx.Cbor,
-			Type:    tx.Type,
-			Decoded: tx.Decoded,
+			Hash:                  tx.Hash,
+			Cbor:                  tx.Cbor,
+			Type:                  tx.Type,
+			Decoded:               tx.Decoded,
+			ReferenceScriptsBytes: tx.ReferenceScriptsBytes,
 		}
 	}
 	return result
