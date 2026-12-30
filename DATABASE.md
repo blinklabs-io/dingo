@@ -13038,34 +13038,30 @@ their existing contracts. This is a read projection with no schema change.
 
 ### `GetPoolVrfKeyHashAtSlot` and `GetPoolEarliestVrfKeyHashAtSlot`
 
-Two lookups over the same rows, differing only in direction, used by header
-VRF-key verification to reconstruct the key a stake snapshot froze.
+Two point-in-time lookups over the same rows, differing only in direction.
 
 `GetPoolVrfKeyHashAtSlot` returns the **latest** registration at or before a
-slot, ordered by `(added_slot, block_index, cert_index)` descending.
-`GetPoolEarliestVrfKeyHashAtSlot` returns the **earliest** at or before a slot,
-with the same ordering ascending. Both LEFT JOIN `certs` and `"transaction"`,
-so a registration synthesized by a Mithril import — which has no `certs` row —
-still ranks via `COALESCE(..., 0)`.
+slot, ordered by `(added_slot, block_index, cert_index)` descending (used by
+the fork-intersection VRF lookup). `GetPoolEarliestVrfKeyHashAtSlot` returns
+the **earliest** at or before a slot, with the same ordering ascending (retained
+on the store interface with no current production caller). Both LEFT JOIN
+`certs` and `applied_transaction`, so a registration synthesized by a Mithril
+import — which has no `certs` row — still ranks via `COALESCE(..., 0)`.
 
-The pair exists because cardano-ledger's POOL rule treats a first registration
-and a re-registration differently: a first registration is inserted into
-`psStakePools` immediately, while a re-registration goes to
-`psFutureStakePoolParams` and is merged only after SNAP has run. So the
-parameters a snapshot carries are those in force one epoch before its capture,
-and the key is resolved at that parameter cutoff with the *latest* lookup. A
-pool that first registered inside the captured epoch has no registration at
-that cutoff but is nonetheless in `psStakePools`; its key is then resolved with
-the *earliest* lookup at or before the capture slot. Earliest rather than
-latest, because a pool that also re-registered within that same epoch had the
-re-registration deferred, so the snapshot still carries the first one.
+Header VRF-key verification reconstructs the key a stake snapshot froze with
+`GetPoolRegistrationsEffectiveForEpoch` over the captured epoch, matching the
+snapshot rotation query. That query accounts for Leios execution-context slots
+and pool retirements as well as cardano-ledger's POOL rule, which inserts a
+pool's first or post-retirement registration into `psStakePools` immediately
+while deferring in-epoch re-registrations through `psFutureStakePoolParams`
+until after `SNAP` (`POOLREAP` in Conway and earlier, `POOLUPDATE` in Dijkstra).
 
 A Mithril snapshot import writes a pool's registration (`ImportPool`) stamped
 at the import slot, because the snapshot carries only the pool's current
-parameters, not the certificate history that produced them. Both historical
-lookups filter `added_slot <= slot`, so they cannot reconstruct the VRF key
-frozen in a snapshot captured before that anchor. The imported Mark/Set/Go and
-active-distribution rows therefore store that key directly in
+parameters, not the certificate history that produced them. Historical
+registration lookups filter by the snapshot window, so they cannot reconstruct
+the VRF key frozen in a snapshot captured before that anchor. The imported
+Mark/Set/Go and active-distribution rows therefore store that key directly in
 `pool_stake_snapshot.vrf_key_hash`, and header validation reads it before
 registration history. A legacy imported row with no frozen key and no
 historical registration fails with

@@ -268,9 +268,7 @@ func TestCommitteeHotCredentialRejectsMalformedStoredHash(t *testing.T) {
 
 // TestElectingVrfKeyHashRejectsMalformedCutoffRegistration covers the
 // registration in force at the electing snapshot's parameter cutoff. Read as
-// a miss, a malformed key there falls through to the earliest-registration
-// lookup and resolves an older registration's key, so a header signed with a
-// retired VRF key would verify.
+// a miss, a malformed key there would fail to report storage corruption.
 func TestElectingVrfKeyHashRejectsMalformedCutoffRegistration(t *testing.T) {
 	t.Parallel()
 	nonce := bytes.Repeat([]byte{0x07}, 32)
