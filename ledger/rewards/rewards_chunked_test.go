@@ -158,6 +158,20 @@ func TestApplyPoolMemberRewardsAllocations(t *testing.T) {
 	}
 }
 
+func TestSortedPoolDelegatorsStorage(t *testing.T) {
+	pool := genChunkedPool(rand.New(rand.NewSource(1)), 1, 1000)
+	result := testing.Benchmark(func(b *testing.B) {
+		for b.Loop() {
+			if _, err := sortedPoolDelegators(pool); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	if bytes := result.AllocedBytesPerOp(); bytes > 16*1024 {
+		t.Fatalf("sorted delegators used %d temporary bytes, want at most 16 KiB", bytes)
+	}
+}
+
 func TestApplyPoolMemberRewardsRejectsInvalidDelegators(t *testing.T) {
 	t.Parallel()
 	delegator := func(index uint64, tag uint8, stake uint64) Delegator {
