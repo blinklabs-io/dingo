@@ -98,8 +98,8 @@
 //   - EvictionWatermark  — above this fill level, oldest pending txs are
 //     evicted from the front of the queue; a value of 0
 //     disables eviction entirely
-//   - RejectionWatermark — above this fill level, new submissions are
-//     rejected outright
+//   - RejectionWatermark — above this fill level, a new submission does not
+//     fit: a client's waits for room, any other is rejected
 //
 // Fill level charges each pending transaction its CBOR plus the CBOR of the
 // decoded outputs the UTxO overlay keeps for it, since decoding copies them.
@@ -110,7 +110,12 @@
 // invalidated, or expired.
 // DAG ignores EvictionWatermark, preserves admitted transactions, and exposes
 // admission headroom so network intake pauses before the rejection watermark.
-// Direct submissions above that watermark receive MempoolFullError.
+// A client submission (WithAPISubmission or WithClientSubmission) that does
+// not fit waits for room, bounded only by its context, and is then validated,
+// as cardano-node holds a LocalTxSubmission reply; it gives up its validation
+// slot while it waits. Only a transaction larger than the whole admission
+// capacity is refused with MempoolFullError at once. Any other submission
+// above the watermark receives MempoolFullError.
 //
 // # Events
 //

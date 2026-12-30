@@ -138,7 +138,12 @@ func (o *Ouroboros) localtxsubmissionServerSubmitTx(
 			}
 		}()
 	}
-	admissionCtx, submission := group.Submission(valCtx, "")
+	// A full mempool holds the submission until it has room or the
+	// connection ends, as cardano-node does.
+	admissionCtx, submission := group.Submission(
+		mempool.WithClientSubmission(valCtx),
+		"",
+	)
 	err := o.admitObservedTx(
 		admissionCtx,
 		sdkchain.NewPayload(sdkchain.TxView{Type: uint(tx.EraId)}, rawTx),

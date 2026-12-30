@@ -1251,6 +1251,23 @@ func isAPISubmission(ctx context.Context) bool {
 	return ok
 }
 
+type clientSubmissionKey struct{}
+
+// WithClientSubmission marks ctx as belonging to a transaction a
+// node-to-client LocalTxSubmission client submitted. Like an API submission,
+// it waits for room in a full pool rather than being refused, until ctx ends.
+func WithClientSubmission(ctx context.Context) context.Context {
+	return context.WithValue(ctx, clientSubmissionKey{}, struct{}{})
+}
+
+// waitsForRoom reports whether a submission waits for room in a full pool, as
+// cardano-node holds a client's submission until a block frees room. Peer
+// relay waits for headroom itself before it requests the body.
+func waitsForRoom(ctx context.Context) bool {
+	_, client := ctx.Value(clientSubmissionKey{}).(struct{})
+	return client || isAPISubmission(ctx)
+}
+
 // WithPeerSubmission marks ctx as belonging to a transaction relayed by a
 // peer. Admission uses the marker only to classify a ledger rejection for a
 // transaction already applied in the validation snapshot.
@@ -3279,7 +3296,7 @@ func (m *Mempool) AddTransaction(
 	if err != nil {
 		return err
 	}
-	defer release()
+	defer func() { release() }()
 	// Decode transaction outside the lock (CPU-bound, no shared state)
 	tmpTx, err := safedecode.Transaction(txType, txBytes)
 	if err != nil {
@@ -3396,6 +3413,22 @@ func (m *Mempool) AddTransaction(
 			}
 			admission.EndValidationAttempt(attemptedAt, validationOutcome)
 		}
+		if full, ok := errors.AsType[*MempoolFullError](err); ok &&
+			waitsForRoom(ctx) {
+			// The validation slot is given up while waiting, so a client
+			// waiting for room never holds back validation of others.
+			release()
+			if err = m.waitForRoom(ctx, full); err != nil {
+				release = func() {}
+				return err
+			}
+			release, err = m.waitSubmissionSlot(ctx, slots)
+			if err != nil {
+				release = func() {}
+				return err
+			}
+			continue
+		}
 		if !errors.Is(err, ErrPendingStateMoved) {
 			break
 		}
@@ -3444,6 +3477,32 @@ func (m *Mempool) AddTransaction(
 		}
 	}
 	return nil
+}
+
+// waitForRoom waits until the pool has room for the transaction full refused,
+// bounded only by ctx and the pool's lifetime. A transaction larger than the
+// whole admission capacity can never fit, so full is returned at once:
+// cardano-node relies on the ledger's MaxTxSize to keep such a transaction
+// out, and would otherwise wait on it forever.
+func (m *Mempool) waitForRoom(ctx context.Context, full *MempoolFullError) error {
+	need := int64(full.TxSize)
+	if need > m.MaxAdmissionHeadroomBytes() {
+		return full
+	}
+	if m.waitForAdmissionHeadroom(need, ctx.Done()) {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("wait for mempool room: %w", err)
+	}
+	m.RLock()
+	stopped := m.stopped
+	m.RUnlock()
+	if stopped {
+		return ErrMempoolStopped
+	}
+	// The capacity shrank below the transaction while it waited.
+	return full
 }
 
 func admissionRetryExpired(deadline time.Time) bool {
