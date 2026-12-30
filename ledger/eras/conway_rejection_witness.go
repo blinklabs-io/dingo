@@ -178,10 +178,13 @@ func skippedMissingWitnesses(
 }
 
 // withSkippedMissingWitnesses adds the missing input witness failure the
-// signature rule did not report to a pre-Conway rejection, after the invalid
-// signature. Before Conway, cardano-node lists InvalidWitnessesUTXOW ahead of
-// MissingVKeyWitnessesUTXOW, the order the UTXOW rule runs validateVerifiedWits
-// and validateNeededWitnesses; Conway reports them the other way round.
+// signature rule did not report to a pre-Conway rejection, and lists every
+// missing witness failure after the invalid signature. Before Conway,
+// cardano-node lists InvalidWitnessesUTXOW ahead of MissingVKeyWitnessesUTXOW,
+// the order the UTXOW rule runs validateVerifiedWits and
+// validateNeededWitnesses, whichever witness is missing; Conway reports them
+// the other way round. gouroboros checks required signers in a rule that runs
+// before the signature rule, so their failure would otherwise come first.
 func withSkippedMissingWitnesses(
 	errs []error,
 	tx lcommon.Transaction,
@@ -189,14 +192,29 @@ func withSkippedMissingWitnesses(
 	ls lcommon.LedgerState,
 	pp lcommon.ProtocolParameters,
 ) []error {
-	missing := skippedMissingWitnesses(errs, tx, ls)
-	if missing == nil {
+	at := slices.IndexFunc(errs, isInvalidSignatureFailure)
+	if at < 0 {
 		return errs
 	}
-	at := slices.IndexFunc(errs, isInvalidSignatureFailure)
-	return slices.Insert(
-		errs, at+1, preConwayRuleFailureDetail(missing, tx, slot, ls, pp),
-	)
+	ret := make([]error, 0, len(errs)+1)
+	var missing []error
+	for i, err := range errs {
+		if i < at && isMissingVKeyWitnessFailure(err) {
+			missing = append(missing, err)
+			continue
+		}
+		ret = append(ret, err)
+		if i != at {
+			continue
+		}
+		ret = append(ret, missing...)
+		if skipped := skippedMissingWitnesses(errs, tx, ls); skipped != nil {
+			ret = append(
+				ret, preConwayRuleFailureDetail(skipped, tx, slot, ls, pp),
+			)
+		}
+	}
+	return ret
 }
 
 type witnessKey struct {

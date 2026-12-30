@@ -498,3 +498,64 @@ func TestValidateTxBabbageReportsInvalidSignaturesBeforeMissingWitnesses(
 
 	requireWitnessFailureOrder(t, err, owner, false)
 }
+
+// A required signer's missing witness comes from a rule that runs before the
+// signature rule, with or without a key-locked input that also lacks one.
+func TestValidateTxBabbageReportsInvalidSignaturesBeforeMissingSigners(
+	t *testing.T,
+) {
+	t.Parallel()
+	signer := rejectionTestHash28(0x55)
+	owner := rejectionTestHash28(0x44)
+	for _, tc := range []struct {
+		name     string
+		owned    bool
+		expected []lcommon.Blake2b224
+	}{
+		{name: "signer only", expected: []lcommon.Blake2b224{signer}},
+		{
+			name:     "signer and input",
+			owned:    true,
+			expected: []lcommon.Blake2b224{owner, signer},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			spent := rejectionTestInput(0x01)
+			ls := newMockLedgerState()
+			if tc.owned {
+				ls.addUtxo(spent, rejectionTestOutput(t, owner, 10_000_000, nil))
+			}
+			vkey, key := witnessTestKey(0x01)
+			conwayTx := witnessTestTx(t, map[uint]any{
+				0:  cbor.NewSetType([]any{spent}, false),
+				1:  []any{},
+				2:  uint64(200_000),
+				14: cbor.NewSetType([]lcommon.Blake2b224{signer}, false),
+			}, nil, []ed25519.PublicKey{vkey}, func([]byte, int) []byte {
+				return ed25519.Sign(key, []byte("not the body"))
+			})
+			tx, err := babbage.NewBabbageTransactionFromCbor(conwayTx.Cbor())
+			require.NoError(t, err)
+
+			err = ValidateTxBabbage(
+				tx, 0, ls, &babbage.BabbageProtocolParameters{},
+			)
+
+			missingAt := ruleFailureIndex(t, err, func(failure error) bool {
+				_, ok := errors.AsType[*MissingVKeyWitnessesError](failure)
+				return ok
+			})
+			invalidAt := ruleFailureIndex(t, err, func(failure error) bool {
+				_, ok := errors.AsType[*InvalidWitnessesError](failure)
+				return ok
+			})
+			require.GreaterOrEqual(t, missingAt, 0, "no missing-witness failure in %v", err)
+			require.GreaterOrEqual(t, invalidAt, 0, "no signature failure in %v", err)
+			assert.Less(t, invalidAt, missingAt)
+			missing, ok := errors.AsType[*MissingVKeyWitnessesError](err)
+			require.True(t, ok)
+			assert.Equal(t, tc.expected, missing.KeyHashes)
+		})
+	}
+}
