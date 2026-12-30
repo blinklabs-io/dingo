@@ -178,9 +178,10 @@ func skippedMissingWitnesses(
 }
 
 // withSkippedMissingWitnesses adds the missing input witness failure the
-// signature rule did not report to a pre-Conway rejection, before the
-// invalid signature: cardano-node lists MissingVKeyWitnessesUTXOW ahead of
-// InvalidWitnessesUTXOW.
+// signature rule did not report to a pre-Conway rejection, after the invalid
+// signature. Before Conway, cardano-node lists InvalidWitnessesUTXOW ahead of
+// MissingVKeyWitnessesUTXOW, the order the UTXOW rule runs validateVerifiedWits
+// and validateNeededWitnesses; Conway reports them the other way round.
 func withSkippedMissingWitnesses(
 	errs []error,
 	tx lcommon.Transaction,
@@ -194,7 +195,7 @@ func withSkippedMissingWitnesses(
 	}
 	at := slices.IndexFunc(errs, isInvalidSignatureFailure)
 	return slices.Insert(
-		errs, at, preConwayRuleFailureDetail(missing, tx, slot, ls, pp),
+		errs, at+1, preConwayRuleFailureDetail(missing, tx, slot, ls, pp),
 	)
 }
 
