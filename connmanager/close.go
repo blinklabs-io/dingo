@@ -59,10 +59,12 @@ func BeginOuroborosClose(conn *ouroboros.Connection) {
 // OuroborosCloser adapts an Ouroboros connection to io.Closer for helpers
 // that close an io.Closer. By default Close waits like CloseOuroborosConn
 // with a background context; with Begin set it only starts the shutdown, as
-// BeginOuroborosClose does.
+// BeginOuroborosClose does; with Unbounded set it waits for the callbacks
+// without ouroborosCloseTimeout, so only the caller's own lifetime bounds it.
 type OuroborosCloser struct {
-	Conn  *ouroboros.Connection
-	Begin bool
+	Conn      *ouroboros.Connection
+	Begin     bool
+	Unbounded bool
 }
 
 // Close closes the connection as described on OuroborosCloser.
@@ -70,6 +72,12 @@ func (c OuroborosCloser) Close() error {
 	if c.Begin {
 		BeginOuroborosClose(c.Conn)
 		return nil
+	}
+	if c.Unbounded {
+		if c.Conn == nil {
+			return nil
+		}
+		return c.Conn.Close(context.Background())
 	}
 	return CloseOuroborosConn(context.Background(), c.Conn)
 }

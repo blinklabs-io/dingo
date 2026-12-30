@@ -15,6 +15,7 @@
 package leios
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
@@ -343,4 +344,53 @@ func TestVerifyLeiosKeyProofOfPossessionRejectsVoteSignatureAsProof(
 		PublicKey:       pub,
 		PossessionProof: voteSig,
 	}))
+}
+
+func TestTrustedLeiosKeyAcceptsAKeyWithoutProof(t *testing.T) {
+	t.Parallel()
+
+	for name, key := range map[string]*lcommon.LeiosKey{
+		"compressed": {PublicKey: testLeiosKey(t, 7).PublicKey},
+		"uncompressed": {
+			PublicKey: testUncompressedLeiosKey(t, 8).PublicKey,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			pub, err := trustedLeiosKey(key)
+			require.NoError(t, err)
+			require.NotNil(t, pub)
+			require.False(t, pub.IsInfinity())
+		})
+	}
+}
+
+func TestTrustedLeiosKeyRejectsWhatItMustNotTrust(t *testing.T) {
+	t.Parallel()
+
+	_, err := trustedLeiosKey(nil)
+	require.Error(t, err)
+
+	// A key that carries a proof is not state-origin: it has to take the
+	// verifying path.
+	_, err = trustedLeiosKey(testLeiosKey(t, 7))
+	require.Error(t, err)
+
+	_, err = trustedLeiosKey(&lcommon.LeiosKey{
+		PublicKey: bytes.Repeat([]byte{0x01}, 96),
+	})
+	require.ErrorIs(t, err, ErrInvalidPublicKey)
+
+	// The compressed point at infinity.
+	infinity := make([]byte, 96)
+	infinity[0] = 0xc0
+	_, err = trustedLeiosKey(&lcommon.LeiosKey{PublicKey: infinity})
+	require.ErrorIs(t, err, ErrInvalidPublicKey)
+
+	// The strict path still refuses a key with no proof.
+	_, err = verifiedLeiosKey(
+		&lcommon.LeiosKey{PublicKey: testLeiosKey(t, 7).PublicKey},
+		lcommon.DijkstraBlsProofDomainPop,
+	)
+	require.Error(t, err)
 }

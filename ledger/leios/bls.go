@@ -248,6 +248,44 @@ type verifiedLeiosKeyID struct {
 	proof     [lcommon.LeiosBlsUncompressedPossessionProofSize]byte
 }
 
+// decodeLeiosPublicKey decodes a registered Leios public key. SetBytes
+// validates curve membership and subgroup order, matching
+// ParseVoterPublicKey's checks.
+func decodeLeiosPublicKey(data []byte) (*bls12381.G2Affine, error) {
+	var pub bls12381.G2Affine
+	n, err := pub.SetBytes(data)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidPublicKey, err)
+	}
+	if n != len(data) {
+		return nil, fmt.Errorf(
+			"%w: public key has %d trailing bytes",
+			ErrInvalidPublicKey,
+			len(data)-n,
+		)
+	}
+	if pub.IsInfinity() {
+		return nil, fmt.Errorf("%w: point is infinity", ErrInvalidPublicKey)
+	}
+	return &pub, nil
+}
+
+// trustedLeiosKey returns the decoded public key of a registered key whose
+// possession proof was checked when it was registered, which is how a key read
+// from ledger state arrives: the state keeps the key and the epoch it was
+// registered in, and drops the proof. No proof is checked here, so it must
+// only be given keys that come from ledger state, never a certificate or any
+// other unverified input.
+func trustedLeiosKey(key *lcommon.LeiosKey) (*bls12381.G2Affine, error) {
+	if key == nil {
+		return nil, errors.New("nil leios key")
+	}
+	if len(key.PossessionProof) != 0 {
+		return nil, errors.New("leios key carries a proof of possession")
+	}
+	return decodeLeiosPublicKey(key.PublicKey)
+}
+
 // verifiedLeiosKey returns key's decoded public key once its proof of
 // possession verifies under domain. The returned point is shared and must not
 // be modified. The cache is keyed by domain: a proof verified under one domain
@@ -276,25 +314,12 @@ func verifiedLeiosKey(
 	if ok {
 		return cached, nil
 	}
-	var pub bls12381.G2Affine
-	// SetBytes validates curve membership and subgroup order, matching
-	// ParseVoterPublicKey's checks.
-	n, err := pub.SetBytes(key.PublicKey)
+	pub, err := decodeLeiosPublicKey(key.PublicKey)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrInvalidPublicKey, err)
-	}
-	if n != len(key.PublicKey) {
-		return nil, fmt.Errorf(
-			"%w: public key has %d trailing bytes",
-			ErrInvalidPublicKey,
-			len(key.PublicKey)-n,
-		)
-	}
-	if pub.IsInfinity() {
-		return nil, fmt.Errorf("%w: point is infinity", ErrInvalidPublicKey)
+		return nil, err
 	}
 	var proof bls12381.G1Affine
-	n, err = proof.SetBytes(key.PossessionProof)
+	n, err := proof.SetBytes(key.PossessionProof)
 	if err != nil {
 		return nil, fmt.Errorf(
 			"leios key proof of possession: decoding proof point: %w",
@@ -314,7 +339,7 @@ func verifiedLeiosKey(
 	}
 	compressed := pub.Bytes()
 	if err := verifySignaturePointWithDST(
-		&pub,
+		pub,
 		compressed[:],
 		&proof,
 		dst,
@@ -327,9 +352,9 @@ func verifiedLeiosKey(
 			map[verifiedLeiosKeyID]*bls12381.G2Affine,
 		)
 	}
-	verifiedLeiosKeys.keys[id] = &pub
+	verifiedLeiosKeys.keys[id] = pub
 	verifiedLeiosKeys.Unlock()
-	return &pub, nil
+	return pub, nil
 }
 
 // AggregateSignatures sums the given 48-byte compressed G1 signatures into

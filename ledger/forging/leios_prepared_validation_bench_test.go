@@ -15,6 +15,7 @@
 package forging
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"testing"
@@ -23,6 +24,37 @@ import (
 	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 )
+
+func BenchmarkPreparedLeiosSelectionEarlyCapacity(b *testing.B) {
+	txs := preparationCandidates(b, 8192)
+	for _, test := range []struct {
+		name     string
+		provider PreparedLeiosSelectionProvider
+	}{
+		{"serial", serialPartitionTestProvider{}},
+		{"parallel", parallelPartitionTestProvider{}},
+	} {
+		b.Run(test.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				ranking, selected, _, _, err := selectPreparedLeiosTransactions(
+					context.Background(),
+					txs,
+					test.provider,
+					leiosSelectionLimits{caps: leiosEBCaps{maxRefs: 1}},
+					leiosSelectionBasis{},
+				)
+				if err != nil || len(ranking) != 0 || len(selected) != 1 {
+					b.Fatalf(
+						"selection: ranking=%d selected=%d err=%v",
+						len(ranking), len(selected), err,
+					)
+				}
+			}
+		})
+	}
+}
 
 func dijkstraRankingCapacityFixture(
 	tb testing.TB,

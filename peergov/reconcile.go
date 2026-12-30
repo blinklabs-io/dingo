@@ -166,8 +166,10 @@ func (p *PeerGovernor) reconcile(ctx context.Context) {
 				if p.countEligibleUpstreamsLocked() == 0 {
 					continue
 				}
-				p.denyList[peer.NormalizedAddress] = now.
-					Add(p.config.DenyDuration)
+				if !p.liveConnectionReachesLocked(i, peer) {
+					p.denyList[peer.NormalizedAddress] = now.
+						Add(p.config.DenyDuration)
+				}
 				knownRemoved++
 				p.config.Logger.Debug(
 					"removing failed peer",

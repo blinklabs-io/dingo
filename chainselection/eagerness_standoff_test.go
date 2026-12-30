@@ -348,6 +348,35 @@ func BenchmarkEagernessLimit(b *testing.B) {
 	}
 }
 
+func BenchmarkEagernessAnchorUnchanged(b *testing.B) {
+	cs, _, _ := newLoEScenario(true, 20, 12)
+	if limit := cs.EagernessLimit(); !limit.Intersected {
+		b.Fatalf("limit not exercised: %+v", limit)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		cs.mutex.Lock()
+		cs.computeEagernessLimitLocked(nil, cs.localTip)
+		cs.mutex.Unlock()
+	}
+}
+
+func TestEagernessAnchorUnchangedAllocations(t *testing.T) {
+	cs, _, _ := newLoEScenario(true, 20, 12)
+	if limit := cs.EagernessLimit(); !limit.Intersected {
+		t.Fatalf("limit not exercised: %+v", limit)
+	}
+	allocs := testing.AllocsPerRun(100, func() {
+		cs.mutex.Lock()
+		cs.computeEagernessLimitLocked(nil, cs.localTip)
+		cs.mutex.Unlock()
+	})
+	if allocs > 10 {
+		t.Fatalf("unchanged anchor allocated on recomputation: %.0f allocations", allocs)
+	}
+}
+
 // A peer that delivered a short dead fork and went idle stays live on
 // keepalive traffic, so it never ages out. It must not hold the honest peer at
 // the limit until the stall recycler removes it: the honest peer is held with

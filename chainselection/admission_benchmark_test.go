@@ -15,8 +15,11 @@
 package chainselection
 
 import (
+	"bytes"
+	"strconv"
 	"testing"
 
+	"github.com/blinklabs-io/gouroboros"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
@@ -124,6 +127,23 @@ func BenchmarkRebuildPendingPeerTipAdmissions(b *testing.B) {
 }
 
 func BenchmarkRebuildPendingPeerTipAdmissionsMaxBacklog(b *testing.B) {
+	benchmarkRebuildPendingPeerTipAdmissions(b, maxBacklogAdmissionFixture(b))
+}
+
+func BenchmarkRebuildPendingPeerTipAdmissionsMaxBacklogNonzeroGeneration(b *testing.B) {
+	cs := maxBacklogAdmissionFixture(b)
+	for _, pending := range cs.pendingPeerTips {
+		for i := range pending {
+			pending[i].update.HeaderCryptoVerificationGeneration = 1
+		}
+	}
+	cs.config.HeaderCryptoVerificationGenerationCurrent = func(generation uint64) bool {
+		return generation == 1
+	}
+	benchmarkRebuildPendingPeerTipAdmissions(b, cs)
+}
+
+func maxBacklogAdmissionFixture(b *testing.B) *ChainSelector {
 	cs, _ := admissionCostFixture(2161)
 	cs.mutex.RLock()
 	maxAdmissions := cs.pendingPeerTipAdmissionLimitLocked()
@@ -150,7 +170,7 @@ func BenchmarkRebuildPendingPeerTipAdmissionsMaxBacklog(b *testing.B) {
 			}
 		}
 	}
-	benchmarkRebuildPendingPeerTipAdmissions(b, cs)
+	return cs
 }
 
 func benchmarkRebuildPendingPeerTipAdmissions(b *testing.B, cs *ChainSelector) {
@@ -161,4 +181,40 @@ func benchmarkRebuildPendingPeerTipAdmissions(b *testing.B, cs *ChainSelector) {
 		cs.rebuildPendingAdmissionStateLocked()
 		cs.mutex.Unlock()
 	}
+}
+
+func BenchmarkCloneFarTipClaims(b *testing.B) {
+	for _, count := range []int{1, 50, 200} {
+		b.Run(strconv.Itoa(count), func(b *testing.B) {
+			claims := make(map[ouroboros.ConnectionId]farTipClaim, count)
+			for i := range count {
+				claims[newTestConnectionId(i+300)] = farTipClaim{
+					hash: bytes.Repeat([]byte{byte(i)}, 32),
+				}
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				if len(cloneFarTipClaims(claims)) != count {
+					b.Fatal("claim count changed")
+				}
+			}
+		})
+	}
+}
+
+func TestCloneFarTipClaimsAllocationBound(t *testing.T) {
+	const count = 50
+	claims := make(map[ouroboros.ConnectionId]farTipClaim, count)
+	for i := range count {
+		claims[newTestConnectionId(i+300)] = farTipClaim{
+			hash: bytes.Repeat([]byte{byte(i)}, 32),
+		}
+	}
+	allocs := testing.AllocsPerRun(100, func() {
+		if len(cloneFarTipClaims(claims)) != count {
+			t.Fatal("claim count changed")
+		}
+	})
+	require.LessOrEqual(t, allocs, float64(10))
 }

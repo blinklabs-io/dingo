@@ -740,6 +740,106 @@ func TestExtractPraosNonces_LastEpochBlockNonceIs7FieldShape(t *testing.T) {
 	require.Equal(t, lastEpochBlock, got.LastEpochBlockNonce)
 }
 
+// TestExtractPraosNonces_LastEpochBlockNonceIs9FieldShape covers the
+// PraosState shape of snapshots taken once the Dijkstra era has begun: the
+// eight fields of the earlier shape followed by praosStateLeiosAnnouncement.
+// That final element is not lastEpochBlockNonce, so reading the last index
+// returns the wrong nonce, and it is not always shaped like a nonce.
+func TestExtractPraosNonces_LastEpochBlockNonceIs9FieldShape(t *testing.T) {
+	t.Parallel()
+
+	announcements := map[string][]any{
+		"nothing announced":           {uint64(0)},
+		"announced in previous era":   {uint64(1)},
+		"announced in previous epoch": {uint64(3)},
+		"announcement to certify":     {uint64(2), []byte{0x01, 0x02}},
+	}
+	for name, announcement := range announcements {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			evolving := bytes.Repeat([]byte{0xee}, 32)
+			candidate := bytes.Repeat([]byte{0xcc}, 32)
+			epoch := bytes.Repeat([]byte{0xee, 0x09}, 16)
+			previous := bytes.Repeat([]byte{0xa0}, 32)
+			lab := bytes.Repeat([]byte{0xab}, 32)
+			lastEpochBlock := bytes.Repeat([]byte{0xfe}, 32)
+
+			lastSlot, err := cbor.Encode(uint64(123456))
+			require.NoError(t, err)
+			encoded, err := cbor.Encode(announcement)
+			require.NoError(t, err)
+			praosState := [][]byte{
+				lastSlot,
+				encodeTestOpCertCounters(t, nil),
+				encodeTestNonce(t, evolving),
+				encodeTestNonce(t, candidate),
+				encodeTestNonce(t, epoch),
+				encodeTestNonce(t, previous),
+				encodeTestNonce(t, lab),
+				encodeTestNonce(t, lastEpochBlock),
+				encoded,
+			}
+
+			got, err := extractPraosNonces(praosState)
+			require.NoError(t, err)
+			require.Equal(t, evolving, got.EvolvingNonce)
+			require.Equal(t, candidate, got.CandidateNonce)
+			require.Equal(t, epoch, got.EpochNonce)
+			require.Equal(
+				t, lastEpochBlock, got.LastEpochBlockNonce,
+				"lastEpochBlockNonce stays at index 7 when the Leios "+
+					"announcement follows it",
+			)
+		})
+	}
+}
+
+func TestExtractPraosNonces_RejectsUnknownShapes(t *testing.T) {
+	t.Parallel()
+
+	lastSlot, err := cbor.Encode(uint64(1))
+	require.NoError(t, err)
+	nonce := encodeTestNonce(t, bytes.Repeat([]byte{0x01}, 32))
+	state := func(extra ...[]byte) [][]byte {
+		base := [][]byte{
+			lastSlot, encodeTestOpCertCounters(t, nil),
+			nonce, nonce, nonce, nonce, nonce, nonce,
+		}
+		return append(base, extra...)
+	}
+
+	_, err = extractPraosNonces(state(nonce, nonce))
+	require.ErrorContains(t, err, "unsupported PraosState length 10")
+
+	for name, item := range map[string]any{
+		"integer":                          uint64(7),
+		"unknown tag":                      []any{uint64(7)},
+		"announcement tag without a value": []any{uint64(2)},
+		"reason tag with a value":          []any{uint64(0), uint64(1)},
+	} {
+		encoded, err := cbor.Encode(item)
+		require.NoError(t, err)
+		_, err = extractPraosNonces(state(encoded))
+		require.ErrorContains(t, err, "Leios announcement", name)
+	}
+
+	// null and undefined decode into a uint64 without error, so they must
+	// be refused on their major type rather than read as tag 0.
+	for name, encoded := range map[string][]byte{
+		"null tag":      {0x81, 0xf6},
+		"undefined tag": {0x81, 0xf7},
+	} {
+		_, err = extractPraosNonces(state(encoded))
+		require.ErrorContains(t, err, "Leios announcement", name)
+	}
+
+	// Control: the valid reason tag [0] is still accepted.
+	valid, err := cbor.Encode([]any{uint64(0)})
+	require.NoError(t, err)
+	_, err = extractPraosNonces(state(valid))
+	require.NoError(t, err)
+}
+
 func encodeTestOpCertCounters(
 	t *testing.T,
 	counters map[string]uint64,

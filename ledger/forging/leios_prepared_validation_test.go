@@ -196,6 +196,61 @@ func TestPreparedLeiosPartitionOffersRankingLimitMissToEndorser(
 	}
 }
 
+func TestPreparedLeiosPartitionResultIsolation(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name     string
+		provider PreparedLeiosSelectionProvider
+	}{
+		{"serial", serialPartitionTestProvider{refScriptBytes: 1}},
+		{"parallel", parallelPartitionTestProvider{refScriptBytes: 1}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			txs := leiosCandidateTxs(t, 2)
+			var rankingBodies, endorserBodies [][]byte
+			basis := leiosSelectionBasis{
+				rankingBodies:  &rankingBodies,
+				preparedBodies: &endorserBodies,
+			}
+			ranking, endorser, _, _, err := selectPreparedLeiosTransactions(
+				t.Context(),
+				txs,
+				test.provider,
+				leiosSelectionLimits{ranking: testDijkstraRankingLimits(
+					t, 1<<20, 1,
+				)},
+				basis,
+			)
+			require.NoError(t, err)
+			require.Equal(t, txs[:1], ranking)
+			require.Equal(t, txs[1:], endorser)
+			require.Len(t, rankingBodies, 1)
+			require.Len(t, endorserBodies, 1)
+			wantRanking, err := leiosBlockTransactionCbor(txs[0].Cbor)
+			require.NoError(t, err)
+			wantEndorser, err := leiosBlockTransactionCbor(txs[1].Cbor)
+			require.NoError(t, err)
+			require.Equal(t, wantRanking, rankingBodies[0])
+			require.Equal(t, wantEndorser, endorserBodies[0])
+
+			ranking = append(ranking, MempoolTransaction{Hash: "other"})
+			rankingBodies = append(rankingBodies, []byte("other"))
+			require.Equal(t, txs[1], endorser[0])
+			require.Equal(t, wantEndorser, endorserBodies[0])
+
+			ranking, endorser, _, _, err = selectPreparedLeiosTransactions(
+				t.Context(), nil, test.provider, leiosSelectionLimits{}, basis,
+			)
+			require.NoError(t, err)
+			require.NotNil(t, ranking)
+			require.NotNil(t, endorser)
+			require.NotNil(t, rankingBodies)
+			require.NotNil(t, endorserBodies)
+		})
+	}
+}
+
 func TestPreparedLeiosPartitionEnforcesRankingReferenceScriptBudget(
 	t *testing.T,
 ) {

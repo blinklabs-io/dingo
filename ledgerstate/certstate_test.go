@@ -701,16 +701,35 @@ func TestParsePStateDijkstraLeiosKeyField(t *testing.T) {
 		bytes.Repeat([]byte{0x66}, 48),
 	}
 	effectiveEpoch := uint64(7)
+	stateKeyEpoch := uint64(1527)
 
 	for _, tc := range []struct {
-		name      string
-		leiosKey  any
-		wantEpoch *uint64
-		wantError bool
+		name          string
+		leiosKey      any
+		wantEpoch     *uint64
+		wantPublicLen int
+		wantError     bool
 	}{
 		{name: "registered key", leiosKey: leiosKey},
 		{name: "registered key with effective epoch", leiosKey: []any{leiosKey, uint64(7)}, wantEpoch: &effectiveEpoch},
 		{name: "explicit null", leiosKey: nil},
+		{
+			// A pool state record stores the proven key alone, with the
+			// epoch it was registered in and no possession proof.
+			name: "state key without proof",
+			leiosKey: []any{
+				[]any{bytes.Repeat([]byte{0x67}, 192), stateKeyEpoch},
+			},
+			wantEpoch:     &stateKeyEpoch,
+			wantPublicLen: 192,
+		},
+		{
+			name: "malformed state key",
+			leiosKey: []any{
+				[]any{bytes.Repeat([]byte{0x67}, 95), stateKeyEpoch},
+			},
+			wantError: true,
+		},
 		{
 			name: "malformed key",
 			leiosKey: []any{
@@ -775,6 +794,21 @@ func TestParsePStateDijkstraLeiosKeyField(t *testing.T) {
 				}
 			} else if pool.LeiosKeyRegistrationEpoch == nil || *pool.LeiosKeyRegistrationEpoch != *tc.wantEpoch {
 				t.Fatalf("registration epoch mismatch: %v", pool.LeiosKeyRegistrationEpoch)
+			}
+			if tc.wantPublicLen > 0 {
+				if len(pool.LeiosKeyPublic) != tc.wantPublicLen {
+					t.Fatalf(
+						"Leios public key is %d bytes, want %d",
+						len(pool.LeiosKeyPublic),
+						tc.wantPublicLen,
+					)
+				}
+				if len(pool.LeiosKeyPossessionProof) != 0 {
+					t.Fatalf(
+						"unexpected possession proof: %x",
+						pool.LeiosKeyPossessionProof,
+					)
+				}
 			}
 			if pool.Pledge != 500_000_000 {
 				t.Fatalf("pledge mismatch: %d", pool.Pledge)

@@ -2141,7 +2141,14 @@ func (m *VoteManager) resolveOnChainKeys(
 	pubs := make([]*bls12381.G2Affine, len(pools))
 	errs := make([]error, len(pools))
 	parallelFor(len(pools), func(i int) {
-		pubs[i], errs[i] = verifiedLeiosKey(raw[pools[i]], m.keyProofDomain)
+		key := raw[pools[i]]
+		if key != nil && len(key.PossessionProof) == 0 {
+			// A key from a snapshot import: its proof was checked when it
+			// was registered and the ledger state does not keep it.
+			pubs[i], errs[i] = trustedLeiosKey(key)
+			return
+		}
+		pubs[i], errs[i] = verifiedLeiosKey(key, m.keyProofDomain)
 	})
 	for i, poolHashHex := range pools {
 		if errs[i] != nil {

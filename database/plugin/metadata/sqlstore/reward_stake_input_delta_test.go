@@ -413,3 +413,26 @@ func BenchmarkRewardStakeInputPoolRange(b *testing.B) {
 		require.Len(b, got, total/100)
 	}
 }
+
+func BenchmarkRewardStakeInputFullDeltaRead(b *testing.B) {
+	store := newBenchmarkStore(b)
+	const total = 100_000
+	rows := make([]*models.RewardStakeInput, total)
+	for i := range rows {
+		rows[i] = &models.RewardStakeInput{
+			Epoch:       414,
+			StakingKey:  deltaCredKey(i),
+			PoolKeyHash: deltaPoolKey(i % 100),
+			Stake:       1000,
+			Registered:  true,
+		}
+	}
+	require.NoError(b, store.SaveRewardStakeInputSet(414, rows, nil))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		got, err := store.GetRewardStakeInputs(414, nil)
+		require.NoError(b, err)
+		require.Len(b, got, total)
+	}
+}

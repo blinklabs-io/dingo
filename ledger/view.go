@@ -3399,8 +3399,10 @@ func (lv *LedgerView) GetLeiosKeys(
 	// applies to that committee epoch.
 	committeeEpoch := epoch + 1
 	for _, snapshot := range snapshots {
-		if len(snapshot.LeiosKeyPublic) == 0 ||
-			len(snapshot.LeiosKeyPossessionProof) == 0 {
+		// A key imported from a snapshot has no proof: the ledger state
+		// keeps the key and its registration epoch and drops the proof it
+		// checked at registration.
+		if len(snapshot.LeiosKeyPublic) == 0 {
 			continue
 		}
 		// Reference ledger state carries a registration epoch with each BLS key.
