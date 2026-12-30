@@ -895,6 +895,9 @@ func applyPoolRegistrationCertificate(
 	deposit *uint64,
 ) (uint, error) {
 	slot := at.slot
+	if err := models.CheckCertificateLeiosKey(cert); err != nil {
+		return 0, err
+	}
 	rewardTag, rewardAccount, err := certutil.PoolRewardAccount(cert)
 	if err != nil {
 		return 0, err

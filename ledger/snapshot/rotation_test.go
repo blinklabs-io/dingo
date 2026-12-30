@@ -1031,3 +1031,79 @@ func TestRewardPoolBlockCountsUnknownWithoutImportedCounts(t *testing.T) {
 	assert.Nil(t, counts)
 	assert.Nil(t, total)
 }
+
+// A registered key imported from a ledger state snapshot has the epoch it was
+// registered in and no proof. The boundary snapshot must still freeze it, or
+// the committee computed from that snapshot would leave the pool keyless.
+func TestSaveSnapshotCapturesAKeyImportedWithoutProof(t *testing.T) {
+	t.Parallel()
+
+	db := setupTestDB(t)
+	seedEpochs(t, db, []models.Epoch{{
+		EpochId:       6,
+		StartSlot:     0,
+		LengthInSlots: 100,
+	}, {
+		EpochId:       7,
+		StartSlot:     100,
+		LengthInSlots: 100,
+	}})
+
+	poolKeyHash := bytes.Repeat([]byte{0x41}, 28)
+	public := bytes.Repeat([]byte{0x51}, 192)
+	registeredIn := uint64(5)
+	require.NoError(t, db.ImportPool(
+		context.Background(),
+		nil,
+		&models.Pool{
+			PoolKeyHash:    append([]byte(nil), poolKeyHash...),
+			VrfKeyHash:     bytes.Repeat([]byte{0x71}, 32),
+			LeiosKeyPublic: append([]byte(nil), public...),
+		},
+		&models.PoolRegistration{
+			PoolKeyHash:               append([]byte(nil), poolKeyHash...),
+			VrfKeyHash:                bytes.Repeat([]byte{0x71}, 32),
+			AddedSlot:                 50,
+			LeiosKeyPublic:            append([]byte(nil), public...),
+			LeiosKeyRegistrationEpoch: &registeredIn,
+		},
+	))
+
+	var poolHash lcommon.PoolKeyHash
+	copy(poolHash[:], poolKeyHash)
+	mgr := NewManager(dbadapter.New(db), event.NewEventBus(nil, nil), nil)
+	require.NoError(t, mgr.saveSnapshot(
+		context.Background(),
+		8,
+		models.PoolStakeSnapshotTypeMark,
+		&StakeDistribution{
+			Slot:           199,
+			PoolStakes:     map[lcommon.PoolKeyHash]uint64{poolHash: 100},
+			DelegatorCount: map[lcommon.PoolKeyHash]uint64{poolHash: 1},
+			TotalStake:     100,
+			TotalPools:     1,
+		},
+		event.EpochTransitionEvent{
+			PreviousEpoch: 7,
+			NewEpoch:      8,
+			BoundarySlot:  200,
+			SnapshotSlot:  199,
+		},
+		false,
+		false,
+	))
+
+	stored, err := db.Metadata().GetPoolStakeSnapshot(
+		8,
+		models.PoolStakeSnapshotTypeMark,
+		poolKeyHash,
+		nil,
+	)
+	require.NoError(t, err)
+	require.NotNil(t, stored)
+	require.Equal(t, public, stored.LeiosKeyPublic,
+		"the key must be frozen with the snapshot")
+	require.Empty(t, stored.LeiosKeyPossessionProof)
+	require.NotNil(t, stored.LeiosKeyRegistrationEpoch)
+	require.Equal(t, registeredIn, *stored.LeiosKeyRegistrationEpoch)
+}

@@ -156,3 +156,57 @@ func TestLedgerViewGetLeiosKeysUsesRequestedSnapshotAfterPoolRotation(
 	require.NotContains(t, unknownAge, hex.EncodeToString(poolKeyHash),
 		"the reference requires a known registration epoch to establish key eligibility")
 }
+
+func TestLedgerViewGetLeiosKeysReturnsKeyImportedWithoutProof(t *testing.T) {
+	t.Parallel()
+
+	db := newTestDB(t)
+	OpenLiveSetForTest(t, db)
+	poolKeyHash := bytes.Repeat([]byte{0x41}, 28)
+	public := bytes.Repeat([]byte{0x51}, 192)
+	keyRegistrationEpoch := uint64(7)
+
+	require.NoError(t, seedDB(t, db).SetEpoch(0, 6, nil, nil, nil, nil, 3, 1, 100, nil))
+	require.NoError(t, seedDB(t, db).SetEpoch(100, 7, nil, nil, nil, nil, 3, 1, 100, nil))
+	// A key read from a ledger state snapshot carries the epoch it was
+	// registered in and no proof: the proof was checked at registration and
+	// the state does not keep it.
+	require.NoError(t, seedDB(t, db).SavePoolStakeSnapshots(
+		[]*models.PoolStakeSnapshot{{
+			Epoch:                         8,
+			SnapshotType:                  models.PoolStakeSnapshotTypeMark,
+			PoolKeyHash:                   append([]byte(nil), poolKeyHash...),
+			TotalStake:                    dbtypes.Uint64(100),
+			CapturedSlot:                  199,
+			LeiosKeyPublic:                append([]byte(nil), public...),
+			LeiosKeyRegistrationEpoch:     &keyRegistrationEpoch,
+			CalculationVersion:            1,
+			RewardAccountAutoVote:         models.PoolRewardAccountAutoVoteNone,
+			RewardAccountAutoVoteResolved: true,
+		}},
+		nil,
+	))
+
+	txn := db.Transaction(context.Background(), false)
+	defer txn.Release()
+	ls := &LedgerState{
+		db: db,
+		config: LedgerStateConfig{
+			CardanoNodeConfig: newTestShelleyGenesisCfg(t),
+		},
+	}
+	attachTestLiveSet(t, ls)
+	ls.consensus.Store(&consensusSnapshot{currentEra: eras.ShelleyEraDesc})
+	ls.slotsPerKESPeriod.Store(ls.loadSlotsPerKESPeriod())
+	var poolHash lcommon.PoolKeyHash
+	copy(poolHash[:], poolKeyHash)
+	keys, err := ls.NewView(txn).GetLeiosKeys(
+		8,
+		[]lcommon.PoolKeyHash{poolHash},
+	)
+	require.NoError(t, err)
+	key := keys[hex.EncodeToString(poolKeyHash)]
+	require.NotNil(t, key, "a key imported without a proof must reach the committee")
+	require.Equal(t, public, key.PublicKey)
+	require.Empty(t, key.PossessionProof)
+}

@@ -126,10 +126,9 @@ func selectPreparedLeiosTransactions(
 			basis,
 		)
 	}
-	ranking := make([]MempoolTransaction, 0, len(txs))
-	selected := make([]MempoolTransaction, 0, len(txs))
-	rankingBodies := make([][]byte, 0, len(txs))
-	endorserBodies := make([][]byte, 0, len(txs))
+	chosen := make([]MempoolTransaction, 0, len(txs))
+	bodies := make([][]byte, 0, len(txs))
+	rankingCount := 0
 	truncated := false
 	capacity := leiosEBCapacity{caps: limits.caps}
 	rankingCapacity, err := newDijkstraRankingBlockCapacity(limits.ranking)
@@ -205,8 +204,9 @@ func selectPreparedLeiosTransactions(
 						if err := admit(raw); err != nil {
 							return err
 						}
-						ranking = append(ranking, candidate)
-						rankingBodies = append(rankingBodies, raw)
+						chosen = append(chosen, candidate)
+						bodies = append(bodies, raw)
+						rankingCount++
 						updateLeiosSelectionOverlay(tx, consumed, created)
 						continue
 					}
@@ -228,8 +228,8 @@ func selectPreparedLeiosTransactions(
 				if err := admit(raw); err != nil {
 					return err
 				}
-				selected = append(selected, candidate)
-				endorserBodies = append(endorserBodies, raw)
+				chosen = append(chosen, candidate)
+				bodies = append(bodies, raw)
 				updateLeiosSelectionOverlay(tx, consumed, created)
 			}
 			if err := ctx.Err(); err != nil {
@@ -241,6 +241,12 @@ func selectPreparedLeiosTransactions(
 			return nil
 		},
 	)
+	// Cap the ranking views at the partition so appends cannot overwrite
+	// endorser entries in the shared result storage.
+	ranking := chosen[:rankingCount:rankingCount]
+	selected := chosen[rankingCount:]
+	rankingBodies := bodies[:rankingCount:rankingCount]
+	endorserBodies := bodies[rankingCount:]
 	if err == nil {
 		if basis.preparedBodies != nil {
 			*basis.preparedBodies = endorserBodies
@@ -260,10 +266,9 @@ func selectParallelPreparedLeiosTransactions(
 	basis leiosSelectionBasis,
 ) ([]MempoolTransaction, []MempoolTransaction, bool, LeiosValidationReceipt, error) {
 	ctx = withClosureBinding(ctx, basis)
-	ranking := make([]MempoolTransaction, 0, len(txs))
-	selected := make([]MempoolTransaction, 0, len(txs))
-	rankingBodies := make([][]byte, 0, len(txs))
-	endorserBodies := make([][]byte, 0, len(txs))
+	chosen := make([]MempoolTransaction, 0, len(txs))
+	bodies := make([][]byte, 0, len(txs))
+	rankingCount := 0
 	truncated := false
 	capacity := leiosEBCapacity{caps: limits.caps}
 	rankingCapacity, err := newDijkstraRankingBlockCapacity(limits.ranking)
@@ -380,11 +385,9 @@ func selectParallelPreparedLeiosTransactions(
 						if err := admit(candidate.prepared); err != nil {
 							return err
 						}
-						ranking = append(ranking, candidate.mempool)
-						rankingBodies = append(
-							rankingBodies,
-							candidate.blockTx,
-						)
+						chosen = append(chosen, candidate.mempool)
+						bodies = append(bodies, candidate.blockTx)
+						rankingCount++
 						updateLeiosSelectionOverlay(tx, consumed, created)
 						continue
 					}
@@ -409,8 +412,8 @@ func selectParallelPreparedLeiosTransactions(
 				if err := admit(candidate.prepared); err != nil {
 					return err
 				}
-				selected = append(selected, candidate.mempool)
-				endorserBodies = append(endorserBodies, candidate.blockTx)
+				chosen = append(chosen, candidate.mempool)
+				bodies = append(bodies, candidate.blockTx)
 				updateLeiosSelectionOverlay(tx, consumed, created)
 			}
 			if err := ctx.Err(); err != nil {
@@ -422,6 +425,12 @@ func selectParallelPreparedLeiosTransactions(
 			return nil
 		},
 	)
+	// Cap the ranking views at the partition so appends cannot overwrite
+	// endorser entries in the shared result storage.
+	ranking := chosen[:rankingCount:rankingCount]
+	selected := chosen[rankingCount:]
+	rankingBodies := bodies[:rankingCount:rankingCount]
+	endorserBodies := bodies[rankingCount:]
 	if err == nil {
 		if basis.preparedBodies != nil {
 			*basis.preparedBodies = endorserBodies
