@@ -26,6 +26,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -35,6 +36,7 @@ import (
 	"github.com/blinklabs-io/dingo/internal/apiconfig"
 	dingoversion "github.com/blinklabs-io/dingo/internal/version"
 	"github.com/blinklabs-io/dingo/peergov"
+	hostplugin "github.com/blinklabs-io/dingo/plugin"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 )
 
@@ -784,6 +786,8 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 			c.StorageMode, storageModeCore, storageModeAPI,
 		))
 	}
+
+	errs = append(errs, c.PluginStore.validate()...)
 
 	if c.LedgerUtxoCheckpointEpochs < 0 {
 		errs = append(errs, errors.New(
@@ -1718,7 +1722,8 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 			errs = append(errs, errors.New(
 				"invalid databaseLifecycle.snapshotCloudDestination: must be a URI like s3://bucket/prefix or gcs://bucket/prefix",
 			))
-		} else if !snapshotCloudSchemeSupported(u.Scheme) && u.Scheme != c.Plugins.Storage.Backup.Provider {
+		} else if !snapshotCloudSchemeSupported(u.Scheme) &&
+			u.Scheme != backupProviderName(c.Plugins.Storage.Backup.Provider) {
 			errs = append(errs, fmt.Errorf(
 				"invalid databaseLifecycle.snapshotCloudDestination: cloud scheme %q is unavailable in this build (configure plugins.storage.backup or build with -tags dingo_extra_plugins for s3/gcs)",
 				u.Scheme,
@@ -2181,4 +2186,37 @@ func (c *Config) validateMithrilSigner() []error {
 		))
 	}
 	return errs
+}
+
+// Validate reports every problem with the plugin store settings.
+func (p PluginStoreConfig) Validate() error {
+	return errors.Join(p.validate()...)
+}
+
+func (p PluginStoreConfig) validate() []error {
+	var errs []error
+	for i, id := range p.Trust.Identities {
+		if id.Issuer == "" || id.Subject == "" {
+			errs = append(errs, fmt.Errorf(
+				"pluginStore.trust.identities[%d] needs both issuer and subject", i,
+			))
+			continue
+		}
+		if _, err := regexp.Compile(id.Subject); err != nil {
+			errs = append(errs, fmt.Errorf(
+				"pluginStore.trust.identities[%d].subject is not a valid pattern: %w",
+				i, err,
+			))
+		}
+	}
+	return errs
+}
+
+// backupProviderName is the name a backup provider registers its URI scheme
+// under: a file:// development provider takes it from the executable's name.
+func backupProviderName(provider string) string {
+	if name, ok := hostplugin.DevProviderName(provider); ok {
+		return name
+	}
+	return provider
 }

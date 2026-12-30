@@ -4210,6 +4210,13 @@ set's proposals and epoch records with `database.ComputeClassicPParamEnactmentFr
 over a copy of the current parameters, and stages the `pparams` row that
 results. A set that does not hold the proposals refuses the enactment. The
 set's result is returned.
+Every reader that decodes a stored Dijkstra `pparams` row (the epoch engine,
+the indexer and backfill carry-forward, and the Blockfrost epoch parameters
+endpoint) completes it through `eras.RehydratePersistedPParams`: an absent
+Plutus V4 cost-model entry is supplied from the configured Dijkstra genesis. Cost-model
+updates merge individual language entries, so this fallback preserves every
+explicitly stored model, including an empty model, and all other enacted
+parameters. Loading does not rewrite the stored row it read.
 The selection is a function of the proposals and the epoch records, so the
 proposals are also compared: for each genesis key the same proposals in the same order, newest
 first, as the store's row IDs give. The order between keys is not compared,
@@ -4348,7 +4355,10 @@ option some account delegates to is listed, at 0 when its delegators hold
 nothing, and one nobody delegates to is absent; delegator inactivity removes
 no registered DRep from it), the post-ENACT committee, quorum, constitution,
 purpose roots and encoded protocol parameters, then the ordered ratified and
-expired action references, the remaining treasury and the delayed flag, and,
+expired action references (only actions RATIFY found expired by time, not the
+siblings, subtrees and descendants the boundary removes with an enactment, a
+drop or an expiry, though it marks those expired too), the remaining treasury
+and the delayed flag, and,
 when a proposal is pending, the pulser's pool distribution: the `mark` stake
 of each pool some credential delegates to (a `delegator_count` above zero, or
 stake), at 0 when its delegators hold nothing, with every pending proposal's
@@ -4842,7 +4852,12 @@ Invariants:
   Without one it leaves the read of every credential to a job after the boundary
   commits; the write that stores the mark finishes the capture, so the stored
   set is the base of the next one and the `&` rows below the cutoff are
-  dropped.
+  dropped. A boundary that turns out to enact a hard fork, other than one into
+  Dijkstra, makes that read itself in its own transaction after POOLREAP
+  (`ResolveEpochBoundaryCapture`), the same way the job does: the live rows less
+  the post-snapshot credits, plus the rows of the retired pools that the capture
+  read before POOLREAP cleared them. That transaction already sees those pools
+  as retired, so the read counts them as active, as the SNAP point did.
 - `LoadRewardInputs` drops the `*` rows with the stake spans and clears
   `mspanindex`, which the next open builds from the spans it loaded.
 

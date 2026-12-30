@@ -168,6 +168,11 @@ var logProviderConfigFields = []string{
 // pass through Config at all.
 var logPlainConfigFields = []string{
 	"ServerCoreNamespace",
+	"PluginStore.Dir",
+	"PluginStore.LockFile",
+	"PluginStore.AllowDev",
+	"PluginStore.Trust.Identities",
+	"PluginStore.Trust.TrustedRoot",
 	"API.TLS.CertFilePath",
 	"API.TLS.KeyFilePath",
 	"API.TLS.Mode",

@@ -23,6 +23,7 @@ import (
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/ledger"
+	olocalstatequery "github.com/blinklabs-io/gouroboros/protocol/localstatequery"
 )
 
 // queryRatio is a plain Rational in a query reply. The ledger writes a plain
@@ -66,11 +67,24 @@ type poolStakeEntry struct {
 	Fraction queryRatio
 	Stake    uint64
 	VrfHash  ledger.Blake2b256
+	// WithBlsKey adds the fourth element GetPoolDistr2 carries from the
+	// Dijkstra era, the pool's optional BLS key state: [] when it has none,
+	// [BlsKey] when it has one.
+	WithBlsKey bool
+	BlsKey     *olocalstatequery.BlsKeyState
 }
 
-// MarshalCBOR writes the three-element array.
+// MarshalCBOR writes the three-element array, or the four-element one when
+// WithBlsKey is set.
 func (e poolStakeEntry) MarshalCBOR() ([]byte, error) {
-	return cbor.Encode([]any{e.Fraction, e.Stake, e.VrfHash})
+	if !e.WithBlsKey {
+		return cbor.Encode([]any{e.Fraction, e.Stake, e.VrfHash})
+	}
+	maybe := []any{}
+	if e.BlsKey != nil {
+		maybe = []any{e.BlsKey}
+	}
+	return cbor.Encode([]any{e.Fraction, e.Stake, e.VrfHash, maybe})
 }
 
 // poolFractionEntry is a legacy GetPoolDistr or GetStakeDistribution entry:
@@ -98,8 +112,20 @@ func (ls *LedgerState) queryRatioTagged(
 	at QueryPoint,
 	txn ledgerdb.Txn,
 ) (bool, error) {
+	return ls.queryReplyEraAtLeast(ctx, at, txn, eras.ConwayEraDesc.Id)
+}
+
+// queryReplyEraAtLeast reports whether the era a reply at at is encoded in,
+// read as queryRatioTagged describes, is eraID or later. A ledger that has
+// published no state reports true.
+func (ls *LedgerState) queryReplyEraAtLeast(
+	ctx context.Context,
+	at QueryPoint,
+	txn ledgerdb.Txn,
+	eraID uint,
+) (bool, error) {
 	if era, ok := ctx.Value(queryEraKey{}).(*eras.EraDesc); ok {
-		return era.Id >= eras.ConwayEraDesc.Id, nil
+		return era.Id >= eraID, nil
 	}
 	era, err := ls.queryLedgerEra(ctx, at, txn)
 	if errors.Is(err, errNoLedgerEra) {
@@ -108,7 +134,7 @@ func (ls *LedgerState) queryRatioTagged(
 	if err != nil {
 		return false, err
 	}
-	return era.Id >= eras.ConwayEraDesc.Id, nil
+	return era.Id >= eraID, nil
 }
 
 // queryEraKey is the context key for the era a Shelley-based query was

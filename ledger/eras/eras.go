@@ -71,6 +71,10 @@ func praosNonceContribution(slot uint64, vrfOutput []byte) []byte {
 
 var ErrIncompatibleProtocolParams = errors.New("pparams are not expected type")
 
+// ErrNilLedgerState is returned when a transaction is validated without the
+// ledger state its rules read.
+var ErrNilLedgerState = errors.New("transaction validation has no ledger state")
+
 // ErrNoCostModelForPlutusV2 is returned when a transaction's PlutusV2
 // redeemer is evaluated against HardForkBabbage's fabricated cost model
 // rather than real governance/protocol-update data.

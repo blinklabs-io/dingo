@@ -34,6 +34,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/indexerdb"
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
@@ -1014,6 +1015,18 @@ func (a *NodeAdapter) EpochProtocolParams(
 			"get protocol parameters for epoch %d: %w",
 			epoch,
 			ErrEpochNotFound,
+		)
+	}
+	var nodeCfg *cardano.CardanoNodeConfig
+	if a.ledgerState != nil {
+		nodeCfg = a.ledgerState.CardanoNodeConfig()
+	}
+	pparams, err = eras.RehydratePersistedPParams(nodeCfg, pparams)
+	if err != nil {
+		return ProtocolParamsInfo{}, fmt.Errorf(
+			"restore protocol parameters for epoch %d: %w",
+			epoch,
+			err,
 		)
 	}
 	if a.ledgerState != nil {

@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"math"
@@ -257,12 +258,22 @@ func TestCaip2FromNetworkMagic_KnownNetworks(t *testing.T) {
 	}
 }
 
-func TestCaip2FromNetworkMagic_UnknownNetwork(t *testing.T) {
+// TestCaip2FromNetworkMagic_OtherNamedNetworksUseMagic checks that, as in
+// cardano-node, only mainnet, preprod and preview are named and every other
+// network, including the testnets gouroboros knows by name, is its magic.
+func TestCaip2FromNetworkMagic_OtherNamedNetworksUseMagic(t *testing.T) {
 	t.Parallel()
 
-	const devnetMagic uint32 = 42
-	got := caip2FromNetworkMagic(devnetMagic)
-	require.Equal(t, "cardano:devnet", got)
+	for _, magic := range []uint32{
+		ouroboros.NetworkSancho.NetworkMagic,
+		ouroboros.NetworkCardanoDijkstra.NetworkMagic,
+		ouroboros.NetworkCardanoMusashi.NetworkMagic,
+		ouroboros.NetworkDevnet.NetworkMagic,
+	} {
+		require.Equal(t,
+			fmt.Sprintf("cardano:%d", magic), caip2FromNetworkMagic(magic),
+		)
+	}
 }
 
 func TestCaip2FromNetworkMagic_CustomNetwork(t *testing.T) {

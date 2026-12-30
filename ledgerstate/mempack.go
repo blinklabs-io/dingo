@@ -83,6 +83,7 @@ import (
 	"sort"
 
 	"github.com/blinklabs-io/gouroboros/cbor"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 )
 
 // mempackReader is a cursor over a byte slice for reading MemPack
@@ -219,7 +220,7 @@ type decodedMempackTxOut struct {
 	DatumHash     []byte // 32 bytes, optional
 	Datum         []byte // inline datum bytes, optional
 	ScriptRef     []byte // reference script bytes, optional
-	ScriptRefType uint8  // 0=native, 1=Plutus V1, 2=Plutus V2, 3=Plutus V3
+	ScriptRefType uint8  // 0=native, 1=Plutus V1, 2=Plutus V2, 3=Plutus V3, 4=Plutus V4
 }
 
 // decodeMempackTxOut decodes a MemPack-encoded BabbageTxOut (also
@@ -388,7 +389,7 @@ func encodeMempackScriptRef(scriptType uint8, script []byte) ([]byte, error) {
 	if scriptType == alonzoScriptNative {
 		scriptValue = cbor.RawMessage(script)
 	} else {
-		if scriptType > 3 {
+		if scriptType > lcommon.ScriptRefTypePlutusV4 {
 			return nil, fmt.Errorf("unsupported MemPack script type %d", scriptType)
 		}
 		scriptValue = script
@@ -1118,6 +1119,7 @@ const (
 //	Tag 0 = PlutusV1
 //	Tag 1 = PlutusV2
 //	Tag 2 = PlutusV3
+//	Tag 3 = PlutusV4 (Dijkstra era)
 //
 // NativeScript (Timelock) stores its CBOR via MemoBytes, which
 // packs as a length-prefixed ShortByteString.
@@ -1153,7 +1155,7 @@ func decodeMempackScript(
 				err,
 			)
 		}
-		if versionTag > 2 {
+		if versionTag > 3 {
 			return 0, nil, fmt.Errorf(
 				"unknown PlutusScript version tag: %d",
 				versionTag,

@@ -311,6 +311,12 @@ type BoundaryEpochStateScenario struct {
 	// post-commit job prepares from the committed boundary, as a Conway
 	// node does.
 	DeferredBoundaryRows func(f BoundaryStakeFixture) []*models.PoolStakeSnapshot
+	// ResolvedBoundaryRows captures the fixture's boundary at its SNAP
+	// point, applies the boundary, then resolves the capture in a
+	// transaction that sees the applied boundary and returns the mark rows
+	// that boundary would tally and persist, as a Conway boundary that finds
+	// it enacts a hard fork does.
+	ResolvedBoundaryRows func(f BoundaryStakeFixture) []*models.PoolStakeSnapshot
 	// HideStoreReads makes the named LedgerDB reads fail against the
 	// metadata store from now on, and returns the count of reads that
 	// reached it and a switch for the hiding. A read the live UTxO set
@@ -611,6 +617,13 @@ type BoundaryEpochStateScenario struct {
 	DijkstraBoundary func(f BoundaryStakeFixture)
 	// ApplyDijkstraBoundary runs the production rollover in Dijkstra.
 	ApplyDijkstraBoundary func()
+	// ApplyHardForkBoundary runs the production rollover in Conway at
+	// protocol major 9, with the deferred mark snapshot hooks wired to the
+	// harness's snapshot manager as the node wires them. When major is
+	// non-zero, a HardForkInitiation to major, ratified at the previous
+	// boundary, is enacted at this one. It waits for the boundary's
+	// background job.
+	ApplyHardForkBoundary func(major uint) HardForkBoundaryEffects
 	// ReadBoundaryStake makes the five epoch-boundary stake reads for the
 	// fixture's boundary through the ledger's LedgerDB.
 	ReadBoundaryStake func(f BoundaryStakeFixture) BoundaryStakeAnswers
@@ -634,6 +647,15 @@ type BoundaryStakeFixture struct {
 	Pointed, Dereg, Late, Gone             models.StakeCredentialRef
 	Slot, Boundary                         uint64
 	PointedBase, PointedPointer, PointedRw uint64
+}
+
+// HardForkBoundaryEffects records what ApplyHardForkBoundary's rollover asked
+// of the snapshot manager: the epochs whose SNAP-point capture it resolved or
+// discarded, and the current-boundary SPO stake rows the manager returned for
+// the new epoch, which RATIFY tallies.
+type HardForkBoundaryEffects struct {
+	Resolved, Discarded []uint64
+	RatifyStake         [][]*models.PoolStakeSnapshot
 }
 
 // BoundaryStakeAnswers are the answers of the five epoch-boundary stake reads
@@ -1394,6 +1416,80 @@ func NewSeededBoundaryEpochStateScenarioForTest(
 			h.next.EraId = eras.DijkstraEraDesc.Id
 			h.applyBoundary()
 		},
+		ApplyHardForkBoundary: func(major uint) HardForkBoundaryEffects {
+			var effects HardForkBoundaryEffects
+			mgr := h.mgr
+			ls := h.ls
+			ls.SetCurrentBoundarySPOStakeHook(
+				func(
+					txn ledgerdb.Txn,
+					evt event.EpochTransitionEvent,
+					incomingEraID uint,
+				) ([]*models.PoolStakeSnapshot, error) {
+					rows, err := mgr.CurrentBoundarySPOStakeRows(
+						t.Context(), txn, evt, incomingEraID,
+					)
+					if err == nil && evt.NewEpoch == h.next.EpochId {
+						effects.RatifyStake = append(effects.RatifyStake, rows)
+					}
+					return rows, err
+				},
+			)
+			ls.SetDeferredEpochBoundarySnapshotHooks(
+				mgr.DeferEpochBoundaryCapture,
+				func(epoch uint64) {
+					effects.Discarded = append(effects.Discarded, epoch)
+					mgr.DiscardEpochBoundaryCapture(epoch)
+				},
+				func(txn ledgerdb.Txn, evt event.EpochTransitionEvent) error {
+					effects.Resolved = append(effects.Resolved, evt.NewEpoch)
+					return mgr.ResolveEpochBoundaryCapture(t.Context(), txn, evt)
+				},
+				func(
+					txn ledgerdb.Txn,
+					evt event.EpochTransitionEvent,
+				) (DeferredBoundarySnapshot, error) {
+					return mgr.PrepareEpochBoundarySnapshot(t.Context(), txn, evt)
+				},
+			)
+			if major != 0 {
+				action := &lcommon.HardForkInitiationGovAction{Type: 1}
+				action.ProtocolVersion.Major = major
+				actionCbor, err := cbor.Encode(action)
+				require.NoError(t, err)
+				ratifiedEpoch := ls.currentEpoch.EpochId
+				ratifiedSlot := ls.currentEpoch.StartSlot
+				ldb := ls.LedgerDB()
+				txn := ldb.Begin(t.Context(), true)
+				require.NoError(t, ldb.SetGovernanceProposal(
+					t.Context(),
+					&models.GovernanceProposal{
+						TxHash:        bytes.Repeat([]byte{0x49}, 32),
+						ActionType:    uint8(lcommon.GovActionTypeHardForkInitiation),
+						ProposedEpoch: ratifiedEpoch,
+						ExpiresEpoch:  ratifiedEpoch + 30,
+						RatifiedEpoch: &ratifiedEpoch,
+						RatifiedSlot:  &ratifiedSlot,
+						Deposit:       1_000,
+						ReturnAddress: append(
+							[]byte{0xe1}, bytes.Repeat([]byte{0}, 28)...,
+						),
+						AnchorURL:     "https://example.invalid/hard-fork",
+						AnchorHash:    bytes.Repeat([]byte{0x4a}, 32),
+						GovActionCbor: actionCbor,
+						AddedSlot:     ratifiedSlot,
+					},
+					txn,
+				))
+				require.NoError(t, txn.Commit())
+			}
+			ls.currentEra = eras.ConwayEraDesc
+			ls.currentPParams = donationTestConwayPParams(9)
+			h.next.EraId = eras.ConwayEraDesc.Id
+			h.applyBoundary()
+			require.NoError(t, ls.WaitEpochBoundaryJob(t.Context()))
+			return effects
+		},
 		ReadBoundaryStake: func(f BoundaryStakeFixture) BoundaryStakeAnswers {
 			db := h.ls.LedgerDB()
 			pools := [][]byte{f.Pool, f.Idle}
@@ -1464,6 +1560,33 @@ func NewSeededBoundaryEpochStateScenarioForTest(
 			)
 			require.NoError(t, err)
 			return prepared.SPOStakeRows()
+		},
+		ResolvedBoundaryRows: func(f BoundaryStakeFixture) []*models.PoolStakeSnapshot {
+			conwayID := eras.ConwayEraDesc.Id
+			evt := event.EpochTransitionEvent{
+				PreviousEpoch: f.Boundary/2 - 1,
+				NewEpoch:      f.Boundary / 2,
+				BoundarySlot:  f.Boundary,
+				SnapshotSlot:  f.Slot,
+				IncomingEraID: &conwayID,
+			}
+			ldb := h.ls.LedgerDB()
+			txn := ldb.Begin(t.Context(), true)
+			deferred, err := h.mgr.DeferEpochBoundaryCapture(txn, evt)
+			require.NoError(t, err)
+			require.True(t, deferred)
+			txn.Release()
+			h.applyBoundary()
+			txn = ldb.Begin(t.Context(), true)
+			defer txn.Release()
+			require.NoError(t, h.mgr.ResolveEpochBoundaryCapture(
+				t.Context(), txn, evt,
+			))
+			rows, err := h.mgr.CurrentBoundarySPOStakeRows(
+				t.Context(), txn, evt, conwayID,
+			)
+			require.NoError(t, err)
+			return rows
 		},
 		HideStoreReads: func(names ...string) (func() int64, func(bool)) {
 			blind := h.blind

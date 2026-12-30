@@ -337,6 +337,34 @@ func TestEncodeMempackTxOutReferenceScript(t *testing.T) {
 	require.NotNil(t, parsedPlutus.ScriptRef())
 }
 
+func TestDecodeMempackTxOutPlutusV4ReferenceScript(t *testing.T) {
+	t.Parallel()
+
+	address := buildShelleyAddr(
+		7, 1, bytes.Repeat([]byte{0x11}, 28), nil,
+	)
+	// Tag 5 stores CompactAddr, ADA-only CompactValue, no datum, then
+	// AlonzoScript's Plutus tag, the Plutus V4 version tag (3) and the
+	// length-prefixed script bytes.
+	mempack := []byte{babbageTxOutCompactRefScript, byte(len(address))}
+	mempack = append(mempack, address...)
+	mempack = append(mempack, 0, 1, 0, alonzoScriptPlutus, 3, 2, 0x41, 0x00)
+
+	decoded, err := decodeMempackTxOut(mempack)
+	require.NoError(t, err)
+	require.Equal(t, uint8(lcommon.ScriptRefTypePlutusV4), decoded.ScriptRefType)
+	encoded, err := encodeMempackTxOut(decoded)
+	require.NoError(t, err)
+	parsed, err := ledger.NewTransactionOutputFromCbor(encoded)
+	require.NoError(t, err)
+	require.NotNil(t, parsed.ScriptRef())
+
+	unknown := bytes.Clone(mempack)
+	unknown[len(unknown)-4] = 4
+	_, err = decodeMempackTxOut(unknown)
+	require.ErrorContains(t, err, "unknown PlutusScript version tag: 4")
+}
+
 func TestVarLenDecoding(t *testing.T) {
 	t.Parallel()
 

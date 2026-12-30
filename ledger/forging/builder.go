@@ -53,6 +53,10 @@ type MempoolTransaction struct {
 	// Decoded may carry the transaction parsed while ordering a forging snapshot.
 	// Its CBOR must match Cbor; otherwise the builder decodes Cbor itself.
 	Decoded ledger.Transaction
+	// ReferenceScriptsBytes is the transaction's non-distinct
+	// reference-script size as the mempool measured it at admission. It
+	// counts against the block's reference-script limit.
+	ReferenceScriptsBytes uint64
 }
 
 // MempoolProvider provides access to mempool transactions.
@@ -814,6 +818,12 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 		maxBlockSize     = limits.maxBlockSize
 		maxExUnits       = limits.maxExUnits
 	)
+	// totalRefScripts sums the selected transactions' admission
+	// measures. That measure resolves every input and reference
+	// input against the pool's view, so it is never below what the
+	// ledger's block rule counts for a transaction that passed
+	// re-validation, and the sum keeps the block within the rule.
+	var totalRefScripts uint64
 	if limits.era != eraDijkstra {
 		// Earlier eras encode body, witness, and metadata components
 		// separately, including empty arrays and maps.
@@ -836,6 +846,7 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 	// left of the slot -- and the empty-body fallback in particular runs
 	// only because the slot budget has already run out.
 	var mempoolTxs []MempoolTransaction
+	boundRefScripts := false
 	endContext()
 	endSnapshot := beginForgePhase(ctx, "block.forge.mempool_snapshot")
 	switch {
@@ -876,6 +887,10 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 		}
 	default:
 		mempoolTxs = b.mempool.Transactions()
+		// A prepared ranking prefix was bounded by the exact block
+		// measure when it was partitioned; mempool candidates are bounded
+		// here by their admission measures.
+		boundRefScripts = limits.era.limitsRefScripts()
 	}
 	if tracing.Enabled() {
 		endSnapshot(attribute.Int("mempool.snapshot_count", len(mempoolTxs)))
@@ -1161,6 +1176,25 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 				continue
 			}
 
+			// Check the block's reference-script limit - skip this tx
+			// but continue trying others, matching the ExUnits behavior
+			// above.
+			candidateRefScripts := totalRefScripts +
+				mempoolTx.ReferenceScriptsBytes
+			if boundRefScripts &&
+				(candidateRefScripts < totalRefScripts ||
+					candidateRefScripts > limits.maxRefScriptSize) {
+				b.logger.Debug(
+					"tx exceeds remaining reference script budget, skipping",
+					"component", "forging",
+					"tx_hash", mempoolTx.Hash,
+					"current_ref_script_bytes", totalRefScripts,
+					"tx_ref_script_bytes", mempoolTx.ReferenceScriptsBytes,
+					"max_ref_script_bytes", limits.maxRefScriptSize,
+				)
+				continue
+			}
+
 			var metadataCbor cbor.RawMessage
 			if aux := fullTx.AuxiliaryData(); aux != nil {
 				ac := aux.Cbor()
@@ -1239,6 +1273,7 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 			// via SafeAddExUnits when computing
 			// candidateExUnits above.
 			totalExUnits = candidateExUnits
+			totalRefScripts = candidateRefScripts
 
 			// Record consumed inputs so later transactions in this
 			// block cannot spend the same UTxOs.

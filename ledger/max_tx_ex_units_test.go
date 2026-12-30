@@ -15,8 +15,10 @@
 package ledger
 
 import (
+	"bytes"
 	"testing"
 
+	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
@@ -25,6 +27,7 @@ import (
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
+	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/blinklabs-io/plutigo/data"
 	"github.com/stretchr/testify/require"
 )
@@ -172,4 +175,69 @@ func TestLedgerStateCheckTxExUnitsDefersWhenLedgerSkipsRule(t *testing.T) {
 	}
 	ls.publishSnapshotsLocked()
 	require.NoError(t, ls.CheckTxExUnits(dijkstra.EraIdDijkstra, over))
+}
+
+// The per-transaction reference-script limit is Conway's fixed value, and in
+// Dijkstra the protocol parameter; any case the ledger would not reach its
+// rule with reports no limit.
+func TestLedgerStateMaxRefScriptSizePerTx(t *testing.T) {
+	t.Parallel()
+
+	ls := exUnitsTestLedger(t)
+	limit, ok := ls.MaxRefScriptSizePerTx(conway.EraIdConway)
+	require.True(t, ok)
+	require.Equal(t, conway.MaxRefScriptSizePerTx, limit)
+	_, ok = ls.MaxRefScriptSizePerTx(babbage.EraIdBabbage)
+	require.False(t, ok, "wrong-era submission")
+
+	conwayEra := eraDesc(t, eras.Eras, conway.EraIdConway)
+	ls = &LedgerState{
+		currentEra:     conwayEra,
+		currentPParams: (*conway.ConwayProtocolParameters)(nil),
+	}
+	ls.publishSnapshotsLocked()
+	_, ok = ls.MaxRefScriptSizePerTx(conway.EraIdConway)
+	require.False(t, ok, "typed-nil parameters")
+
+	dpp := &dijkstra.DijkstraProtocolParameters{}
+	dpp.MaxRefScriptSizePerTx = 300_000
+	active := eras.ActiveEras(true)
+	ls = &LedgerState{
+		activeEras:     active,
+		currentEra:     eraDesc(t, active, dijkstra.EraIdDijkstra),
+		currentPParams: dpp,
+	}
+	ls.publishSnapshotsLocked()
+	limit, ok = ls.MaxRefScriptSizePerTx(dijkstra.EraIdDijkstra)
+	require.True(t, ok)
+	require.Equal(t, uint64(300_000), limit)
+
+	ls = &LedgerState{
+		activeEras:     active,
+		currentEra:     eraDesc(t, active, dijkstra.EraIdDijkstra),
+		currentPParams: dpp,
+		config:         LedgerStateConfig{SkipDijkstraTxValidation: true},
+	}
+	ls.publishSnapshotsLocked()
+	_, ok = ls.MaxRefScriptSizePerTx(dijkstra.EraIdDijkstra)
+	require.False(t, ok, "skipped Dijkstra validation")
+
+	// The tip on the epoch's last slot: the session validates with the next
+	// epoch's parameters, which the published state does not know.
+	ls = &LedgerState{
+		activeEras:     active,
+		currentEra:     eraDesc(t, active, dijkstra.EraIdDijkstra),
+		currentPParams: dpp,
+		currentEpoch: models.Epoch{
+			EpochId: 3, StartSlot: 300, LengthInSlots: 100,
+		},
+	}
+	ls.currentTip.Point = ocommon.NewPoint(398, bytes.Repeat([]byte{0x01}, 32))
+	ls.publishSnapshotsLocked()
+	_, ok = ls.MaxRefScriptSizePerTx(dijkstra.EraIdDijkstra)
+	require.True(t, ok, "the next slot stays in the epoch")
+	ls.currentTip.Point = ocommon.NewPoint(399, bytes.Repeat([]byte{0x01}, 32))
+	ls.publishSnapshotsLocked()
+	_, ok = ls.MaxRefScriptSizePerTx(dijkstra.EraIdDijkstra)
+	require.False(t, ok, "the next slot opens an epoch")
 }

@@ -229,7 +229,7 @@ func (c *Calculator) calculateStakeDistributionForEraInTxn(
 	incomingEraID *uint,
 ) (*StakeDistribution, error) {
 	dist, err := c.calculateAdjustedLiveStakeDistributionInTxn(
-		ctx, txn, slot, boundarySlot, expiryEpoch, incomingEraID, nil,
+		ctx, txn, slot, boundarySlot, expiryEpoch, incomingEraID, nil, nil,
 	)
 	if err != nil {
 		return nil, err
@@ -327,6 +327,9 @@ func (c *Calculator) calculateHistoricalBoundaryStakeDistributionInTxn(
 
 // calculateAdjustedLiveStakeDistributionInTxn is the live SNAP-point read
 // with adjust applied to the per-credential rows before they are summed.
+// snapPointPools are pools active at the SNAP point that the read may no
+// longer see as active: inside the boundary transaction, POOLREAP has already
+// retired them, and adjust restores their delegations.
 func (c *Calculator) calculateAdjustedLiveStakeDistributionInTxn(
 	ctx context.Context,
 	txn ledgerdb.Txn,
@@ -334,6 +337,7 @@ func (c *Calculator) calculateAdjustedLiveStakeDistributionInTxn(
 	boundarySlot uint64,
 	expiryEpoch uint64,
 	incomingEraID *uint,
+	snapPointPools []lcommon.PoolKeyHash,
 	adjust func(
 		[]*models.RewardStakeInput,
 	) ([]*models.RewardStakeInput, error),
@@ -354,6 +358,7 @@ func (c *Calculator) calculateAdjustedLiveStakeDistributionInTxn(
 	if err != nil {
 		return nil, fmt.Errorf("get active pools: %w", err)
 	}
+	pools = append(pools, snapPointPools...)
 	// Fetch the stake of every delegated credential, not only those whose pool
 	// is still active, so TotalActiveStake is the ledger's credential-first
 	// sigma_a denominator. Only activePools gets buckets below.

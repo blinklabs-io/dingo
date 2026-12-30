@@ -708,7 +708,15 @@ func TestGenerateReportDijkstra(t *testing.T) {
 	if report.ProtocolVersion != "12.0" {
 		t.Fatalf("protocol version = %q, want 12.0", report.ProtocolVersion)
 	}
-	requireResult(t, report, "hash28/valid/chunked.input.cbor", "")
+	// The reference decodes a byte string in definite-length form only,
+	// from protocol version 12 as before it.
+	requireFailure(
+		t,
+		report,
+		"hash28/valid/chunked.input.cbor",
+		"decode: ",
+		"indefinite-length",
+	)
 	if _, ok := report.Results["block-body/invalid-zap-1/complete.input.cbor"]; !ok {
 		t.Fatal("report omits a Dijkstra rule")
 	}

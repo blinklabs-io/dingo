@@ -378,6 +378,9 @@ func (c *boundaryHookCalls) install(ls *LedgerState, deferred bool) {
 			return true, nil
 		},
 		func(uint64) { c.discard++ },
+		func(ledgerdb.Txn, event.EpochTransitionEvent) error {
+			return errors.New("unexpected resolve")
+		},
 		func(ledgerdb.Txn, event.EpochTransitionEvent) (
 			DeferredBoundarySnapshot, error,
 		) {

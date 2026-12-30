@@ -68,6 +68,39 @@
 # Can be overridden with CARDANO_DATABASE_PATH or --data-dir.
 # databasePath: ".dingo"
 
+# Signed external plugins installed with `dingo plugin install`. See
+# docs/plugins.md.
+# pluginStore:
+  # Directory holding installed plugins as <dir>/<name>/<digest>/.
+  # Default: ".dingo-plugins"
+  # CLI: --plugin-dir
+  # Env: DINGO_PLUGIN_STORE_DIR
+  # dir: ".dingo-plugins"
+  # Path of plugins.lock, which pins each plugin to a digest, file hashes and
+  # granted permissions. The node starts only plugins whose files match it.
+  # Default: "<dir>/plugins.lock"
+  # CLI: --plugin-lock-file
+  # Env: DINGO_PLUGIN_STORE_LOCK_FILE
+  # lockFile: ""
+  # Allow `provider: file:///path/to/dingo-plugin-name`, which runs a local
+  # executable with no installation, signature check or lock. Development only.
+  # Default: false
+  # CLI: --plugin-allow-dev
+  # Env: DINGO_PLUGIN_STORE_ALLOW_DEV
+  # allowDev: false
+  # trust:
+    # Signers an install accepts. Empty accepts only Blink Labs' release
+    # signing identity: the dingo-plugins release workflow on a vX.Y.Z tag.
+    # subject is a pattern the certificate's subject must match in full.
+    # identities:
+      # - issuer: "https://token.actions.githubusercontent.com"
+      #   subject: "^https://github\\.com/example/plugins/\\.github/workflows/release\\.yml@refs/tags/v[0-9]+\\.[0-9]+\\.[0-9]+$"
+    # Sigstore trusted_root.json for offline signature verification. Empty
+    # fetches the public-good root over TUF, which needs network access.
+    # CLI: --plugin-trusted-root
+    # Env: DINGO_PLUGIN_STORE_TRUSTED_ROOT
+    # trustedRoot: ""
+
 # Compiled-in plugin selection and provider configuration.
 # plugins:
   # consensus:

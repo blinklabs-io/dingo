@@ -1343,6 +1343,18 @@ func WithPluginSelection(
 	}
 }
 
+// WithPluginStore sets where installed plugins live, which lock pins them,
+// which signers an install trusts, and whether development plugins may run.
+// The node checks every plugin selection against it before starting anything.
+func WithPluginStore(store internalconfig.PluginStoreConfig) ConfigOptionFunc {
+	return func(c *Config) {
+		if c.cfg == nil {
+			*c = NewConfig()
+		}
+		c.cfg.PluginStore = store
+	}
+}
+
 func clonePluginConfig(in map[string]any) map[string]any {
 	out := make(map[string]any, len(in))
 	for k, v := range in {

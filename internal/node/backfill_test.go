@@ -24,6 +24,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
@@ -1379,4 +1380,36 @@ func TestBackfillProcessBlockTxsBatchedLeavesSnapshotBalanceForDirectDeposit(
 
 func closeTestDB(db *database.Database) error {
 	return dbtest.CloseDatabase(db)
+}
+
+// Stored Dijkstra parameters carried forward by backfill include the genesis
+// Plutus V4 cost model when the row has none.
+func TestStoredEpochPParamsRestoresGenesisV4CostModel(t *testing.T) {
+	t.Parallel()
+
+	cfg, err := cardano.NewCardanoNodeConfigFromEmbedFS(
+		cardano.EmbeddedConfigFS,
+		cardano.EmbeddedConfigPath("preview"),
+	)
+	require.NoError(t, err)
+	genesisV4 := cfg.DijkstraGenesis().PlutusV4CostModel
+	require.NotEmpty(t, genesisV4)
+	conwayParams := mockledger.NewMockConwayProtocolParams()
+	translated, err := eras.HardForkDijkstra(cfg, &conwayParams)
+	require.NoError(t, err)
+	stored := translated.(*dijkstra.DijkstraProtocolParameters)
+	stored.CostModels = map[uint][]int64{2: {71, 72}}
+	raw, err := cbor.Encode(stored)
+	require.NoError(t, err)
+
+	db := newIndexerTestDB(t)
+	require.NoError(t, db.SetPParams(raw, 7*86400, 7, eras.DijkstraEraDesc.Id, nil))
+	bf := NewBackfill(db, cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	pp, ok, err := bf.storedEpochPParams(7, eras.DijkstraEraDesc.Id, nil)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(
+		t, genesisV4,
+		pp.(*dijkstra.DijkstraProtocolParameters).CostModels[3],
+	)
 }

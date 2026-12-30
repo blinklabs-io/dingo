@@ -271,12 +271,11 @@ func TestDijkstraScriptContainersAcceptDijkstraForms(t *testing.T) {
 		make([]byte, 28)...,
 	)
 	indefiniteKeyHashScripts = append(indefiniteKeyHashScripts, 0xff)
-	// The reference ledger's decodeBytes reads only a definite-length byte
-	// string, so a chunked key hash in an auxiliary script is refused in
-	// Dijkstra as it is in Conway.
-	for _, era := range []Era{EraDijkstra, EraConway} {
+	// The ledger decodes a key hash as a definite-length byte string in
+	// every era, Dijkstra included.
+	for _, era := range []Era{EraConway, EraDijkstra} {
 		if _, err := reencode(era, "auxiliary-scripts", indefiniteKeyHashScripts); err == nil {
-			t.Errorf("%s accepted an indefinite key hash in an auxiliary script", era)
+			t.Errorf("%s accepted an indefinite-length key hash", era)
 		}
 	}
 	for _, test := range []struct {
@@ -324,25 +323,42 @@ func TestDijkstraScriptContainersAcceptDijkstraForms(t *testing.T) {
 	}
 }
 
-func TestDijkstraTextRulesAcceptIndefiniteStrings(t *testing.T) {
+// From protocol version 12 as before it, the reference decodeString and
+// decodeBytes read only the definite-length form.
+func TestTextRulesRejectIndefiniteStrings(t *testing.T) {
 	t.Parallel()
 	chunked := []byte{0x7f, 0x61, 0x61, 0x61, 0x62, 0xff}
 	for _, rule := range []string{"dns-name", "url"} {
-		encoded, err := reencode(EraDijkstra, rule, chunked)
-		if err != nil {
-			t.Errorf("%s: rejected an indefinite text string: %v", rule, err)
-		} else if !bytes.Equal(encoded, []byte{0x62, 0x61, 0x62}) {
-			t.Errorf("%s: re-encoding %x, want 626162", rule, encoded)
-		}
-		if _, err := reencode(EraConway, rule, chunked); err == nil {
-			t.Errorf("%s: accepted an indefinite text string in Conway", rule)
+		for _, era := range []Era{EraConway, EraDijkstra} {
+			if _, err := reencode(era, rule, chunked); err == nil {
+				t.Errorf("%s: %s accepted an indefinite text string", rule, era)
+			}
 		}
 	}
 }
 
-func TestDijkstraByteRulesAcceptIndefiniteStrings(t *testing.T) {
+func TestByteRulesRejectIndefiniteStrings(t *testing.T) {
 	t.Parallel()
-	for rule, bounds := range dijkstraByteRules {
+	for rule, bounds := range map[string][2]int{
+		"addr-keyhash":           {28, 28},
+		"guardrails-script-hash": {28, 28},
+		"hash28":                 {28, 28},
+		"policy-id":              {28, 28},
+		"pool-keyhash":           {28, 28},
+		"script-hash":            {28, 28},
+		"auxiliary-data-hash":    {32, 32},
+		"hash32":                 {32, 32},
+		"script-data-hash":       {32, 32},
+		"transaction-id":         {32, 32},
+		"vrf-keyhash":            {32, 32},
+		"kes-vkey":               {32, 32},
+		"vrf-vkey":               {32, 32},
+		"vkey":                   {32, 32},
+		"signature":              {64, 64},
+		"asset-name":             {0, 32},
+		"ipv4":                   {4, 4},
+		"ipv6":                   {16, 16},
+	} {
 		// The shortest valid value, split into two chunks when it has bytes.
 		value := bytes.Repeat([]byte{0x01}, bounds[0])
 		chunked := []byte{0x5f}
@@ -354,23 +370,16 @@ func TestDijkstraByteRulesAcceptIndefiniteStrings(t *testing.T) {
 			chunked = append(chunked, head...)
 		}
 		chunked = append(chunked, 0xff)
-		want, err := cbor.Encode(value)
-		if err != nil {
-			t.Fatal(err)
-		}
-		encoded, err := reencode(EraDijkstra, rule, chunked)
-		if err != nil {
-			t.Errorf("%s: rejected an indefinite byte string: %v", rule, err)
-		} else if !bytes.Equal(encoded, want) {
-			t.Errorf("%s: re-encoding %x, want %x", rule, encoded, want)
-		}
-		if _, err := reencode(EraConway, rule, chunked); err == nil {
-			t.Errorf("%s: accepted an indefinite byte string in Conway", rule)
+		for _, era := range []Era{EraConway, EraDijkstra} {
+			if _, err := reencode(era, rule, chunked); err == nil {
+				t.Errorf("%s: %s accepted an indefinite byte string", rule, era)
+			}
 		}
 	}
 }
 
-func TestDijkstraRulesAcceptIndefiniteForms(t *testing.T) {
+// Strings inside these rules are definite-only in every era.
+func TestRulesRejectIndefiniteStringsInside(t *testing.T) {
 	t.Parallel()
 	join := func(parts ...[]byte) []byte {
 		return bytes.Join(parts, nil)
@@ -433,11 +442,10 @@ func TestDijkstraRulesAcceptIndefiniteForms(t *testing.T) {
 	} {
 		t.Run(test.rule, func(t *testing.T) {
 			t.Parallel()
-			if _, err := reencode(EraDijkstra, test.rule, test.raw); err != nil {
-				t.Fatalf("rejected in Dijkstra: %v", err)
-			}
-			if _, err := reencode(EraConway, test.rule, test.raw); err == nil {
-				t.Fatal("accepted in Conway")
+			for _, era := range []Era{EraConway, EraDijkstra} {
+				if _, err := reencode(era, test.rule, test.raw); err == nil {
+					t.Errorf("accepted in %s", era)
+				}
 			}
 		})
 	}

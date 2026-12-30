@@ -162,7 +162,7 @@ func CalculateEtaVConway(
 	}
 	// Praos (Babbage+) uses domain separation + double hash,
 	// unlike TPraos which uses the raw VRF output directly.
-	vrfNonce := praosNonceContribution(block.SlotNumber(), vrfOutput)
+	vrfNonce := praosVRFNonceValue(vrfOutput)
 	tmpNonce, err := CombineNonceBytes(
 		prevBlockNonce,
 		vrfNonce,
@@ -220,10 +220,10 @@ func ValidateTxConway(
 	tx = normalizedTx
 	// The rules below share one transaction-scoped state: UTxO lookups and
 	// the transaction's script view are computed once instead of once per
-	// rule. Dingo's capability lookups unwrap it (stateCapability). A nil
-	// state comes back as nil, so the caller's state is kept in that case.
-	if scoped := lcommon.NewTransactionScopedLedgerState(ls); scoped != nil {
-		ls = scoped
+	// rule. Dingo's capability lookups unwrap it (stateCapability).
+	ls = lcommon.NewTransactionScopedLedgerState(ls)
+	if ls == nil {
+		return ErrNilLedgerState
 	}
 	// Validate TX through ledger validation rules (Phase-1).
 	// These must run even for isValid=false transactions, which still

@@ -47,6 +47,12 @@ const (
 	eraDijkstra
 )
 
+// limitsRefScripts reports whether blocks of the era carry a reference-script
+// size limit: they do from Conway on.
+func (e eraKind) limitsRefScripts() bool {
+	return e >= eraConway
+}
+
 // isTPraos reports whether the era runs on TPraos (Shelley→Alonzo).
 // TPraos eras carry two VRF proofs (nonce + leader) in flat header
 // fields; Praos eras (Babbage/Conway) carry a single combined VRF
@@ -73,10 +79,12 @@ func (e eraKind) usesIndefInvalidList() bool {
 // It is filled by extractPParamsLimits via per-era type-switch so the
 // builder does not depend on a single era's pparams struct.
 type pparamsLimits struct {
-	era              eraKind
-	maxTxSize        uint64
-	maxBlockSize     uint64
-	maxExUnits       lcommon.ExUnits // zero for pre-Alonzo eras (no Plutus)
+	era          eraKind
+	maxTxSize    uint64
+	maxBlockSize uint64
+	maxExUnits   lcommon.ExUnits // zero for pre-Alonzo eras (no Plutus)
+	// maxRefScriptSize bounds a block's reference-script bytes from Conway
+	// on; earlier eras have no such limit and leave it zero.
 	maxRefScriptSize uint64
 	protoMajor       uint64
 	protoMinor       uint64
@@ -120,12 +128,13 @@ func extractPParamsLimits(p lcommon.ProtocolParameters) (pparamsLimits, error) {
 		}, nil
 	case *conway.ConwayProtocolParameters:
 		return pparamsLimits{
-			era:          eraConway,
-			maxTxSize:    uint64(pp.MaxTxSize),
-			maxBlockSize: uint64(pp.MaxBlockBodySize),
-			maxExUnits:   pp.MaxBlockExUnits,
-			protoMajor:   headerMajorAtLeast(pp.ProtocolVersion.Major, conway.MinProtocolVersionConway),
-			protoMinor:   uint64(pp.ProtocolVersion.Minor),
+			era:              eraConway,
+			maxTxSize:        uint64(pp.MaxTxSize),
+			maxBlockSize:     uint64(pp.MaxBlockBodySize),
+			maxExUnits:       pp.MaxBlockExUnits,
+			maxRefScriptSize: conway.MaxRefScriptSizePerBlock,
+			protoMajor:       headerMajorAtLeast(pp.ProtocolVersion.Major, conway.MinProtocolVersionConway),
+			protoMinor:       uint64(pp.ProtocolVersion.Minor),
 		}, nil
 	case *babbage.BabbageProtocolParameters:
 		return pparamsLimits{

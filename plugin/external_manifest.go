@@ -40,19 +40,19 @@ var hostServices = []string{"log", "metrics"}
 type Permissions struct {
 	// FilesystemRead and FilesystemWrite are paths. An operator path narrows
 	// a manifest path when it is that path or lies beneath it.
-	FilesystemRead  []string `yaml:"filesystemRead"`
-	FilesystemWrite []string `yaml:"filesystemWrite"`
+	FilesystemRead  []string `yaml:"filesystemRead" json:"filesystemRead,omitempty"`
+	FilesystemWrite []string `yaml:"filesystemWrite" json:"filesystemWrite,omitempty"`
 	// NetworkConnect and NetworkListen are host:port addresses, matched
 	// exactly.
-	NetworkConnect []string `yaml:"networkConnect"`
-	NetworkListen  []string `yaml:"networkListen"`
+	NetworkConnect []string `yaml:"networkConnect" json:"networkConnect,omitempty"`
+	NetworkListen  []string `yaml:"networkListen" json:"networkListen,omitempty"`
 	// Exec lists executables, matched exactly.
-	Exec []string `yaml:"exec"`
+	Exec []string `yaml:"exec" json:"exec,omitempty"`
 	// MaxMemoryBytes and MaxOpenFiles are ceilings; zero in a manifest
 	// declares no limit, and zero in operator configuration keeps the
 	// manifest's value.
-	MaxMemoryBytes uint64 `yaml:"maxMemoryBytes"`
-	MaxOpenFiles   uint32 `yaml:"maxOpenFiles"`
+	MaxMemoryBytes uint64 `yaml:"maxMemoryBytes" json:"maxMemoryBytes,omitempty"`
+	MaxOpenFiles   uint32 `yaml:"maxOpenFiles" json:"maxOpenFiles,omitempty"`
 }
 
 func permissionsFromProto(p *pluginrpc.Permissions) Permissions {
@@ -83,6 +83,12 @@ func (p Permissions) isZero() bool {
 	return len(p.FilesystemRead) == 0 && len(p.FilesystemWrite) == 0 &&
 		len(p.NetworkConnect) == 0 && len(p.NetworkListen) == 0 &&
 		len(p.Exec) == 0 && p.MaxMemoryBytes == 0 && p.MaxOpenFiles == 0
+}
+
+// Narrow returns the permissions a plugin whose manifest allows p receives
+// under the operator's request, or an error if the request exceeds p.
+func (p Permissions) Narrow(request *Permissions) (Permissions, error) {
+	return p.narrow(request)
 }
 
 // narrow returns the permissions a plugin whose manifest allows p receives
