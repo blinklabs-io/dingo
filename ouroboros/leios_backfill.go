@@ -248,9 +248,8 @@ const leiosBackfillAffinityWindow = 2 * time.Minute
 // leios-fetch and caches it, so EndorserBlockTxsByHash subsequently returns it.
 //
 // Unlike the tip path (which waits for the relay to diffuse an endorser block
-// it is already pushing), this requests the block by point. The prototype relay
-// serves any endorser block by point on demand (MsgLeiosBlockRequest /
-// MsgLeiosBlockTxsRequest), including deeply historical ones, so this backfills
+// it is already pushing), this requests the block by point. A node serves the
+// endorser blocks its chain certifies however old they are, so this backfills
 // the endorser-resident outputs of older ranking blocks during catch-up rather
 // than leaving the UTxO set incomplete and trusting the chain. It satisfies
 // ledger.EndorserBlockFetcherFunc.
@@ -275,10 +274,16 @@ const leiosBackfillAffinityWindow = 2 * time.Minute
 //   - transient: escalating per-connection cooldown.
 //
 // The leios-fetch protocol has no absence reply for a Block or BlockTxs
-// request, so a peer that cannot serve this endorser block never answers.
-// Its attempt ends at the attempt deadline as transient and the next candidate
-// is tried; the unanswered request leaves that connection's request slot
-// abandoned, so the next request on it is classified dead.
+// request, and cardano-node closes the connection of a peer that requests an
+// endorser block or transactions it does not hold. Only peers known to hold
+// this endorser block are asked (leiosPeerHoldsEndorserBlock); when there is
+// none the fetch fails with ledger.ErrEndorserBlockFetchNoPeer and the caller
+// retries.
+//
+// A peer that is asked and never answers ends its attempt at the attempt
+// deadline as transient and the next candidate is tried; the unanswered
+// request leaves that connection's request slot abandoned, so the next request
+// on it is classified dead.
 func (o *Ouroboros) FetchEndorserBlockByPoint(
 	ctx context.Context, //nolint:contextcheck // literal-nil fallback
 	ebSlot uint64,
@@ -326,6 +331,24 @@ func (o *Ouroboros) FetchEndorserBlockByPoint(
 	)
 }
 
+// leiosPeerHoldsEndorserBlock reports whether the peer on connId is known to
+// hold the whole endorser block at point: it offered the transactions, or its
+// chain has the ranking block that certifies the endorser block, which a node
+// selects only once it holds them. An announcement or a body offer does not
+// show that the peer holds the transactions.
+func (o *Ouroboros) leiosPeerHoldsEndorserBlock(
+	ctx context.Context,
+	connId ouroboros.ConnectionId,
+	point ocommon.Point,
+) bool {
+	if o.leiosPeerOfferedClosure(leiosConnectionIdString(connId), point) {
+		return true
+	}
+	certifier, ok := ledger.CertifyingBlock(ctx)
+	return ok && o.chainsyncState != nil &&
+		o.chainsyncState.ClientProtocolChainReaches(connId, certifier)
+}
+
 func (o *Ouroboros) fetchEndorserBlockByPointWithConnections(
 	ctx context.Context,
 	ebSlot uint64,
@@ -356,6 +379,22 @@ func (o *Ouroboros) fetchEndorserBlockWithCandidates(
 		overall = time.Now().Add(leiosBackfillTotalBudget)
 	}
 	point := ocommon.Point{Slot: ebSlot, Hash: ebHash}
+	holders := make([]ouroboros.ConnectionId, 0, len(connIds))
+	for _, connId := range connIds {
+		if o.leiosPeerHoldsEndorserBlock(ctx, connId, point) {
+			holders = append(holders, connId)
+		}
+	}
+	connIds = holders
+	if len(connIds) == 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return fmt.Errorf(
+			"leios backfill: no connected peer is known to hold the endorser block: %w",
+			ledger.ErrEndorserBlockFetchNoPeer,
+		)
+	}
 	//nolint:gosec // bounded by len(connIds), so it fits in int
 	start := int(leiosBackfillConnCursor.Add(1) % uint64(len(connIds)))
 	// Order the connections for this attempt: recently-successful ones first
@@ -438,6 +477,11 @@ func (o *Ouroboros) fetchEndorserBlockWithCandidates(
 		}
 		if conn == nil || conn.LeiosFetch() == nil ||
 			conn.LeiosFetch().Client == nil || !o.leiosPeerSpeaks(conn) {
+			continue
+		}
+		// The connection may have been replaced since the sweep began, and a
+		// promoted one was not filtered above.
+		if !o.leiosPeerHoldsEndorserBlock(ctx, connId, point) {
 			continue
 		}
 		usableConnection = true

@@ -1213,15 +1213,32 @@ func (s *State) ClientProtocolChainContains(
 	s.clientConnIdMutex.RLock()
 	defer s.clientConnIdMutex.RUnlock()
 	tc := s.trackedClients[connId]
-	if tc == nil {
+	return tc != nil && tc.protocolChainContains(point)
+}
+
+// ClientProtocolChainReaches reports whether the chain connId has delivered
+// has point on it. The history is bounded and starts at the last intersection
+// or rollback it does not hold, so a point below its oldest entry counts as an
+// ancestor. A point the peer has not reached yet does not count, nor does one
+// whose slot the history covers with other blocks: that peer is on a fork.
+func (s *State) ClientProtocolChainReaches(
+	connId ouroboros.ConnectionId,
+	point ocommon.Point,
+) bool {
+	s.clientConnIdMutex.RLock()
+	defer s.clientConnIdMutex.RUnlock()
+	tc := s.trackedClients[connId]
+	if tc == nil || len(tc.protocolHeaders) == 0 {
 		return false
 	}
-	for _, h := range tc.protocolHeaders {
-		if h.parent.Slot == point.Slot && bytes.Equal(h.hash, point.Hash) {
-			return true
-		}
-	}
-	return false
+	return tc.protocolHeaders[0].parent.Slot > point.Slot ||
+		tc.protocolChainContains(point)
+}
+
+func (tc *TrackedClient) protocolChainContains(point ocommon.Point) bool {
+	return slices.ContainsFunc(tc.protocolHeaders, func(h protocolHeader) bool {
+		return h.parent.Slot == point.Slot && bytes.Equal(h.hash, point.Hash)
+	})
 }
 
 // ClientObserverHeaderGap reports whether this session skipped observer headers.

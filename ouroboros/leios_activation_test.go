@@ -189,6 +189,11 @@ func TestLeiosRequestsSkipPeerWithoutLeios(t *testing.T) {
 	require.NoError(t, o.leiosnotifyClientStart(conn.Id()))
 	require.False(t, leiosNotifyStarted(o, conn))
 
+	// The peer counts as a holder, so only its version rules it out.
+	offerLeiosClosureForTest(
+		t, o, ocommon.NewPoint(100, make([]byte, 32)), conn.Id(),
+	)
+
 	ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 	defer cancel()
 	var requested bool

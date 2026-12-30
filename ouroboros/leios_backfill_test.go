@@ -26,6 +26,7 @@ import (
 	"github.com/blinklabs-io/dingo/chainsync"
 	"github.com/blinklabs-io/dingo/connmanager"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
+	"github.com/blinklabs-io/dingo/ledger"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	gouroboros_connection "github.com/blinklabs-io/gouroboros/connection"
 	"github.com/blinklabs-io/gouroboros/protocol"
@@ -640,6 +641,9 @@ func TestBackfillFinalRelayGetsRemainingBudgetAfterPromotion(t *testing.T) {
 	o := newOuroboros(OuroborosConfig{ConnManager: cm, ChainsyncState: state})
 	point := ocommon.NewPoint(200, []byte{1, 2})
 	o.recordLeiosBackfillSource(point, peers[0].Id(), peers[0].LeiosNotify().Client)
+	offerLeiosClosureForTest(
+		t, o, point, peers[0].Id(), peers[1].Id(), dropped.Id(),
+	)
 	o.leiosFetchGuardFor(peers[1].Id()).markFetchFailed(time.Now(), time.Minute)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
@@ -697,10 +701,14 @@ func TestBackfillLoopTriesReplacementAtFallbackPosition(t *testing.T) {
 	o := newOuroboros(OuroborosConfig{ConnManager: cm, ChainsyncState: state})
 	point := ocommon.NewPoint(200, []byte{1, 2})
 	o.recordLeiosBackfillSource(point, first.Id(), first.LeiosNotify().Client)
+	// The replacement made no offer of its own; its chain is what shows that
+	// it holds the endorser block.
+	certifier := ocommon.NewPoint(230, []byte{3, 4})
+	recordLeiosPeerChainForTest(t, state, first.Id(), certifier)
 	attempted := false
 	sentinel := errors.New("replacement attempted")
 	err := o.fetchEndorserBlockWithCandidates(
-		context.Background(),
+		ledger.WithCertifyingBlock(context.Background(), certifier),
 		point.Slot,
 		point.Hash,
 		[]ouroboros.ConnectionId{

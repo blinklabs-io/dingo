@@ -955,9 +955,13 @@ type dijkstraPlutusScriptLevel struct {
 }
 
 // validateDijkstraPlutusV4ReferenceInputOverlap supplies the Plutus V4
-// context-construction check missing from gOuroboros v0.208.0. It checks each
-// transaction level only when that level has a redeemer for an available V4
-// script, matching the script execution boundary in the ledger rules.
+// context-construction check that gOuroboros does not make: translating a
+// transaction level into a V4 TxInfo fails when the level spends and
+// references the same input. A level is translated when it has a redeemer for
+// an available V4 script. A top-level V4 guard script also receives the TxInfo
+// of every sub-transaction, so it translates them all, including those that
+// run no script. No other purpose does, and a sub-transaction's scripts never
+// see its siblings.
 func validateDijkstraPlutusV4ReferenceInputOverlap(
 	tx *gdijkstra.DijkstraTransaction,
 	ls lcommon.LedgerState,
@@ -1020,16 +1024,23 @@ func validateDijkstraPlutusV4ReferenceInputOverlap(
 		}
 	}
 
-	for _, level := range levels {
+	// The top level is last; the levels before it are the sub-transactions.
+	top := len(levels) - 1
+	overlappingSub := slices.IndexFunc(
+		levels[:top],
+		func(level dijkstraPlutusScriptLevel) bool { return level.hasOverlap },
+	)
+	for levelIndex, level := range levels {
 		if level.witnesses == nil || level.witnesses.Redeemers() == nil {
+			continue
+		}
+		translatesSubs := levelIndex == top && overlappingSub >= 0
+		if !level.hasOverlap && !translatesSubs {
 			continue
 		}
 		redeemers := make(map[lcommon.RedeemerKey]struct{})
 		for key := range level.witnesses.Redeemers().Iter() {
 			redeemers[key] = struct{}{}
-		}
-		if !level.hasOverlap {
-			continue
 		}
 		for _, needed := range script.ScriptPurposes(level.body, level.resolved) {
 			if _, ok := redeemers[needed.Key]; !ok {
@@ -1043,10 +1054,22 @@ func validateDijkstraPlutusV4ReferenceInputOverlap(
 			if !ok || version != 3 {
 				continue
 			}
+			if level.hasOverlap {
+				return conway.ScriptContextConstructionError{
+					Err: fmt.Errorf(
+						"plutus V4 reference input %s is also a regular input",
+						level.overlap.String(),
+					),
+				}
+			}
+			if _, ok := needed.Purpose.(script.ScriptPurposeGuarding); !ok {
+				continue
+			}
 			return conway.ScriptContextConstructionError{
 				Err: fmt.Errorf(
-					"plutus V4 reference input %s is also a regular input",
-					level.overlap.String(),
+					"sub-transaction %d: plutus V4 reference input %s is also a regular input",
+					overlappingSub,
+					levels[overlappingSub].overlap.String(),
 				),
 			}
 		}

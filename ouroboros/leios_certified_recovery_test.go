@@ -344,6 +344,11 @@ func TestFetchEndorserBlockByPointRecyclesDeadConnectionAndFailsOver(
 			leiosStoreAuthoritative,
 		),
 	)
+	for _, offered := range []ocommon.Point{point, point2} {
+		offerLeiosClosureForTest(
+			t, o, offered, deadConn.Id(), healthyConn.Id(),
+		)
+	}
 	poisonLeiosFetchBlockTxsSlot(t, deadConn, deadDone, point, bitmap)
 	// Synchronize with the mock accepting the unanswered request. The slot is
 	// now abandoned, but the connection remains live until the production fetch
@@ -506,6 +511,7 @@ func TestFetchEndorserBlockByPointFailsWhenSolePeerCannotAnswer(t *testing.T) {
 			leiosStoreAuthoritative,
 		),
 	)
+	offerLeiosClosureForTest(t, o, point, deadConn.Id())
 	poisonLeiosFetchBlockTxsSlot(t, deadConn, deadDone, point, bitmap)
 	requireLeiosFetchConversationDone(t, deadDone)
 
@@ -575,7 +581,10 @@ func TestFetchEndorserBlockByPointReportsNoPeerAfterDisconnect(t *testing.T) {
 		ConnManager: cm,
 		EnableLeios: true,
 	})
-	staleConnId := gouroboros.ConnectionId{}
+	staleConnId := namedConnId("stale")
+	offerLeiosClosureForTest(
+		t, o, ocommon.NewPoint(376040, []byte("eb-hash")), staleConnId,
+	)
 
 	err := o.fetchEndorserBlockByPointWithConnections(
 		t.Context(),
@@ -659,6 +668,8 @@ func TestFetchEndorserBlockByPointPrefersExactOfferSource(t *testing.T) {
 	// failure here proves the wrong peer received the first request.
 	wrongGuard := o.leiosFetchGuardFor(wrongConn.Id())
 	wrongGuard.markFetchOK()
+	// Both peers may be asked, so only the ordering keeps the wrong one out.
+	offerLeiosClosureForTest(t, o, point, wrongConn.Id())
 	o.leiosPeerAnnouncedForTest(offeredConn.Id(), nil, point)
 	require.NoError(t, o.leiosnotifyClientNotification(
 		oleiosnotify.CallbackContext{ConnectionId: offeredConn.Id()},
@@ -732,6 +743,8 @@ func TestFetchEndorserBlockByPointHonoursCallerBudget(t *testing.T) {
 		ConnManager: cm,
 		EnableLeios: true,
 	})
+
+	offerLeiosClosureForTest(t, o, point, stalledConn.Id())
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -848,6 +861,8 @@ func TestFetchEndorserBlockByPointDeadlineDoesNotCoolDownPeer(t *testing.T) {
 		ConnManager: cm,
 		EnableLeios: true,
 	})
+
+	offerLeiosClosureForTest(t, o, point, stalledConn.Id())
 
 	// The sole candidate is given the caller's whole budget, so its request
 	// derives from the caller's context and arms no timer of its own.
@@ -1137,6 +1152,7 @@ func TestFetchEndorserBlockByPointBusyCandidateIsNotCooledDown(
 			leiosStoreAuthoritative,
 		),
 	)
+	offerLeiosClosureForTest(t, o, point, deadConn.Id(), busyConn.Id())
 	poisonLeiosFetchBlockTxsSlot(t, deadConn, deadDone, point, bitmap)
 	requireLeiosFetchConversationDone(t, deadDone)
 
@@ -1243,6 +1259,7 @@ func TestFetchEndorserBlockByPointRotatesPastPeerThatNeverAnswers(
 			leiosStoreAuthoritative,
 		),
 	)
+	offerLeiosClosureForTest(t, o, point, silentConn.Id(), servingConn.Id())
 	// Recent success orders the silent peer first, so neither fetch can pass
 	// by simply preferring the serving one.
 	o.leiosFetchGuardFor(silentConn.Id()).markFetchOK()
