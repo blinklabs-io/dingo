@@ -51,6 +51,15 @@ type Config struct {
 // DefaultMaxConnections is the default SQLite connection pool size.
 const DefaultMaxConnections = 5
 
+// ResolveDataDir returns the directory containing the SQLite database file,
+// preferring cfg.DataDir over fallbackDataDir.
+func ResolveDataDir(cfg Config, fallbackDataDir string) string {
+	if cfg.DataDir != "" {
+		return cfg.DataDir
+	}
+	return fallbackDataDir
+}
+
 // RegisterProvider registers the SQLite metadata provider with host.
 func RegisterProvider(host *hostplugin.Host) error {
 	return hostplugin.Register(

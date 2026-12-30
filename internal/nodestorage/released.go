@@ -15,10 +15,14 @@
 package nodestorage
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
+	"path/filepath"
 
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/ledgerdb/dbadapter"
@@ -26,6 +30,8 @@ import (
 	"github.com/blinklabs-io/dingo/database/plugin/blob"
 	immplugin "github.com/blinklabs-io/dingo/database/plugin/immutable"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
+	"github.com/blinklabs-io/dingo/database/types"
+	"github.com/blinklabs-io/dingo/internal/fsyncdir"
 	"github.com/blinklabs-io/dingo/internal/utxoset"
 	"github.com/blinklabs-io/dingo/ledger"
 )
@@ -38,6 +44,25 @@ const (
 	ReleasedStepOutputs  = "outputs"
 	ReleasedStepLoaded   = "loaded"
 	ReleasedStepVerified = "verified"
+	ReleasedStepMigrated = "migrated"
+)
+
+const releasedSQLiteCleanupMarkerVersion = 1
+
+type releasedSQLiteCleanupMarker struct {
+	Version int    `json:"version"`
+	DataDir string `json:"data_dir"`
+}
+
+var (
+	releasedSQLiteCleanupPendingKey = []byte(
+		types.ChainStateKeyPrefix + "released_sqlite_cleanup_pending",
+	)
+	releasedSQLiteFiles = [...]string{
+		"metadata.sqlite",
+		"metadata.sqlite-wal",
+		"metadata.sqlite-shm",
+	}
 )
 
 // ReleasedMigration moves the ledger state of a v0.94.2 database out of its
@@ -74,6 +99,10 @@ type ReleasedMigration struct {
 	// volume the set must fit in, and its CardanoNodeConfig names the
 	// zero-coin Byron genesis outputs removed before the outputs are copied.
 	UtxoSet UtxoSetConfig
+	// MetadataDataDir is the resolved directory holding the v0.94.2 SQLite
+	// metadata database files when MetadataPlugin is "sqlite". When empty,
+	// cleanup falls back to UtxoSet.DataDir.
+	MetadataDataDir string
 	// Set, when non-nil, is the live UTxO set already open in
 	// UtxoSet.DataDir; the migration uses it and leaves it open.
 	Set    *utxoset.Set
@@ -88,7 +117,8 @@ type ReleasedMigration struct {
 	DelegatorInactivity        uint64
 	// Hook, when non-nil, runs after each step; an error it returns stops the
 	// migration there, as a crash would.
-	Hook func(step string) error
+	Hook           func(step string) error
+	syncCleanupDir func(string) error
 }
 
 // Run migrates the data directory when its block store says v0.94.2 opened
@@ -97,6 +127,12 @@ func (m ReleasedMigration) Run(ctx context.Context) (bool, error) {
 	state, err := database.ReadLedgerStoreState(m.Blob)
 	if err != nil {
 		return false, err
+	}
+	if state == database.LedgerStoreCurrent {
+		if err := m.ResumeSQLiteCleanup(); err != nil {
+			return false, err
+		}
+		return false, nil
 	}
 	if state != database.LedgerStoreReleased {
 		return false, nil
@@ -154,14 +190,244 @@ func (m ReleasedMigration) Run(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	var cleanupDir string
+	if m.shouldCleanSQLite() {
+		var resolveErr error
+		cleanupDir, resolveErr = m.resolvedMetadataCleanupDir()
+		if resolveErr != nil {
+			return false, resolveErr
+		}
+		if err := markReleasedSQLiteCleanupPending(m.Blob, cleanupDir); err != nil {
+			return false, err
+		}
+	}
 	if err := database.MarkLedgerMigrated(m.Blob); err != nil {
 		return false, err
+	}
+	if err := m.step(ReleasedStepMigrated); err != nil {
+		return true, err
+	}
+	if m.shouldCleanSQLite() {
+		if err := m.cleanupSQLiteFiles(logger, cleanupDir); err != nil {
+			return true, err
+		}
 	}
 	logger.Info(
 		"moved the ledger state out of the v0.94.2 metadata store",
 		"component", "database",
 	)
 	return true, nil
+}
+
+// ResumeSQLiteCleanup removes any obsolete v0.94.2 SQLite metadata files left
+// behind after a committed migration. The persisted cleanup marker is the
+// authority, so recovery proceeds even if the current MetadataPlugin changed.
+func (m ReleasedMigration) ResumeSQLiteCleanup() error {
+	persistedDir, pending, err := readReleasedSQLiteCleanupPending(m.Blob)
+	if err != nil || !pending {
+		return err
+	}
+	cleanupDir := persistedDir
+	if cleanupDir == "" {
+		cleanupDir, err = m.resolvedMetadataCleanupDir()
+		if err != nil {
+			return err
+		}
+	}
+	if cleanupDir == "" {
+		return errors.New(
+			"the database has pending SQLite cleanup and has no data directory",
+		)
+	}
+	logger := m.Logger
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+	return m.cleanupSQLiteFiles(logger, cleanupDir)
+}
+
+func (m ReleasedMigration) resolvedMetadataCleanupDir() (string, error) {
+	dir := m.MetadataDataDir
+	if dir == "" {
+		dir = m.UtxoSet.DataDir
+	}
+	if dir == "" {
+		return "", nil
+	}
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return "", fmt.Errorf(
+			"resolve absolute SQLite metadata cleanup directory %q: %w",
+			dir,
+			err,
+		)
+	}
+	return absDir, nil
+}
+
+func (m ReleasedMigration) shouldCleanSQLite() bool {
+	return m.Config != nil && m.Config.MetadataPlugin == "sqlite"
+}
+
+func (m ReleasedMigration) cleanupSQLiteFiles(
+	logger *slog.Logger,
+	cleanupDir string,
+) error {
+	hadErr := false
+	for _, name := range releasedSQLiteFiles {
+		path := filepath.Join(cleanupDir, name)
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			hadErr = true
+			logger.Warn(
+				"failed to remove obsolete v0.94.2 SQLite metadata file",
+				"component", "database",
+				"file", name,
+				"error", err,
+			)
+		}
+	}
+	if hadErr {
+		return nil
+	}
+	syncDir := m.syncCleanupDir
+	if syncDir == nil {
+		syncDir = fsyncdir.SyncStrict
+	}
+	if err := syncDir(cleanupDir); err != nil {
+		logger.Warn(
+			"failed to sync obsolete v0.94.2 SQLite metadata directory",
+			"component", "database",
+			"data_dir", cleanupDir,
+			"error", err,
+		)
+		return nil
+	}
+	if err := clearReleasedSQLiteCleanupPending(m.Blob); err != nil {
+		return err
+	}
+	logger.Info(
+		"removed obsolete v0.94.2 SQLite metadata files",
+		"component", "database",
+		"data_dir", cleanupDir,
+	)
+	return nil
+}
+
+// HasReleasedSQLiteCleanupPending reports whether store has a pending
+// v0.94.2 SQLite metadata cleanup marker.
+func HasReleasedSQLiteCleanupPending(store blob.BlobStore) (bool, error) {
+	_, pending, err := readReleasedSQLiteCleanupPending(store)
+	return pending, err
+}
+
+func readReleasedSQLiteCleanupPending(
+	store blob.BlobStore,
+) (string, bool, error) {
+	if store == nil {
+		return "", false, types.ErrBlobStoreUnavailable
+	}
+	txn := store.NewTransaction(false)
+	if txn == nil {
+		return "", false, types.ErrNilTxn
+	}
+	defer func() { _ = txn.Rollback() }()
+	raw, err := store.Get(txn, releasedSQLiteCleanupPendingKey)
+	if err != nil {
+		if errors.Is(err, types.ErrBlobKeyNotFound) {
+			return "", false, nil
+		}
+		return "", false, fmt.Errorf(
+			"read the released SQLite cleanup marker: %w", err,
+		)
+	}
+	if bytes.Equal(raw, []byte("1")) {
+		return "", true, nil
+	}
+	var marker releasedSQLiteCleanupMarker
+	if err := json.Unmarshal(raw, &marker); err != nil {
+		return "", false, fmt.Errorf(
+			"decode the released SQLite cleanup marker: %w", err,
+		)
+	}
+	if marker.Version != releasedSQLiteCleanupMarkerVersion {
+		return "", false, fmt.Errorf(
+			"unsupported released SQLite cleanup marker version %d",
+			marker.Version,
+		)
+	}
+	if marker.DataDir == "" {
+		return "", false, errors.New(
+			"released SQLite cleanup marker has empty data_dir",
+		)
+	}
+	return marker.DataDir, true, nil
+}
+
+func markReleasedSQLiteCleanupPending(
+	store blob.BlobStore,
+	dataDir string,
+) error {
+	if store == nil {
+		return types.ErrBlobStoreUnavailable
+	}
+	if dataDir == "" {
+		return errors.New(
+			"cannot write released SQLite cleanup marker without a data directory",
+		)
+	}
+	encoded, err := json.Marshal(releasedSQLiteCleanupMarker{
+		Version: releasedSQLiteCleanupMarkerVersion,
+		DataDir: dataDir,
+	})
+	if err != nil {
+		return fmt.Errorf("encode the released SQLite cleanup marker: %w", err)
+	}
+	txn := store.NewTransaction(true)
+	if txn == nil {
+		return types.ErrNilTxn
+	}
+	if err := store.Set(
+		txn, releasedSQLiteCleanupPendingKey, encoded,
+	); err != nil {
+		_ = txn.Rollback()
+		return fmt.Errorf("write the released SQLite cleanup marker: %w", err)
+	}
+	if err := txn.Commit(); err != nil {
+		_ = txn.Rollback()
+		return fmt.Errorf("commit the released SQLite cleanup marker: %w", err)
+	}
+	if err := store.Sync(); err != nil {
+		return fmt.Errorf("sync the released SQLite cleanup marker: %w", err)
+	}
+	return nil
+}
+
+func clearReleasedSQLiteCleanupPending(store blob.BlobStore) error {
+	if store == nil {
+		return types.ErrBlobStoreUnavailable
+	}
+	txn := store.NewTransaction(true)
+	if txn == nil {
+		return types.ErrNilTxn
+	}
+	if _, err := store.Get(txn, releasedSQLiteCleanupPendingKey); err != nil {
+		_ = txn.Rollback()
+		if errors.Is(err, types.ErrBlobKeyNotFound) {
+			return nil
+		}
+		return fmt.Errorf("read the released SQLite cleanup marker: %w", err)
+	}
+	if err := store.Delete(txn, releasedSQLiteCleanupPendingKey); err != nil {
+		_ = txn.Rollback()
+		return fmt.Errorf("delete the released SQLite cleanup marker: %w", err)
+	}
+	if err := txn.Commit(); err != nil {
+		_ = txn.Rollback()
+		return fmt.Errorf(
+			"commit the released SQLite cleanup marker removal: %w", err,
+		)
+	}
+	return nil
 }
 
 func (m ReleasedMigration) step(name string) error {
