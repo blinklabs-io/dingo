@@ -85,7 +85,8 @@ type HistoricityDisconnect struct {
 
 // gsmPeer is one ChainSync connection as the exit rule sees it.
 type gsmPeer struct {
-	connId ouroboros.ConnectionId
+	connId  ouroboros.ConnectionId
+	sortKey string
 	// idle is true when the peer's latest MsgAwaitReply is at its delivered
 	// frontier and no delivered header waits for admission.
 	idle bool
@@ -217,10 +218,15 @@ func (cs *ChainSelector) gsmSnapshotLocked() gsmSnapshot {
 			(!peer.haveTip || pointsEqual(*peer.await, peer.tip.Point))
 		snap.peers = append(snap.peers, peer)
 	}
-	// Map iteration order is random; sameAs compares snapshots positionally.
-	slices.SortFunc(snap.peers, func(a, b gsmPeer) int {
-		return cmp.Compare(a.connId.String(), b.connId.String())
-	})
+	if len(snap.peers) > 1 {
+		for i := range snap.peers {
+			snap.peers[i].sortKey = snap.peers[i].connId.String()
+		}
+		// Map iteration order is random; sameAs compares snapshots positionally.
+		slices.SortFunc(snap.peers, func(a, b gsmPeer) int {
+			return cmp.Compare(a.sortKey, b.sortKey)
+		})
+	}
 	return snap
 }
 
