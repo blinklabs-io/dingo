@@ -1269,6 +1269,18 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 			}
 			transactions = append(transactions, blockTxCbor)
 			blockSize += txSize
+			if len(transactions) == 1 {
+				// The first admitted transaction gives a body-size-based hint
+				// without reserving maps for a block that selects none. Cap the
+				// hint because later transactions may be larger or fail validation.
+				overlayHint := int(max(1, min(
+					uint64(len(mempoolTxs)),
+					maxBlockSize/max(txSize, 1),
+					1024,
+				)))
+				consumedInputs = make(map[utxoref.Key]struct{}, overlayHint)
+				createdOutputs = make(map[utxoref.Key]lcommon.Utxo, overlayHint)
+			}
 			// Safe to assign: overflow was already checked
 			// via SafeAddExUnits when computing
 			// candidateExUnits above.

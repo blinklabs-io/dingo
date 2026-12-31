@@ -244,6 +244,7 @@ func requireNoSubGovProposal(
 func TestDijkstraBatchChildVoteOnExistingProposal(t *testing.T) {
 	t.Parallel()
 	ls, db := newSubGovLedger(t)
+	seedSubGovDRep(t, db, 0x51)
 	// A plain transaction's proposal, keyed by that transaction's id.
 	existing := &dijkstra.DijkstraTransaction{
 		Body: dijkstra.DijkstraTransactionBody{
@@ -284,6 +285,7 @@ func TestDijkstraBatchChildVoteOnExistingProposal(t *testing.T) {
 func TestDijkstraBatchLaterChildVotesOnEarlierChildProposal(t *testing.T) {
 	t.Parallel()
 	ls, db := newSubGovLedger(t)
+	seedSubGovDRep(t, db, 0x52)
 	child1 := dijkstra.DijkstraSubTransactionBody{
 		TxProposalProcedures: []dijkstra.DijkstraProposalProcedure{
 			subGovInfoProposal(t, 0x02),
@@ -313,6 +315,7 @@ func TestDijkstraBatchLaterChildVotesOnEarlierChildProposal(t *testing.T) {
 func TestDijkstraBatchChildVoteBeforeProposalIsRejected(t *testing.T) {
 	t.Parallel()
 	ls, db := newSubGovLedger(t)
+	seedSubGovDRep(t, db, 0x53)
 	proposing := dijkstra.DijkstraSubTransactionBody{
 		TxProposalProcedures: []dijkstra.DijkstraProposalProcedure{
 			subGovInfoProposal(t, 0x03),
@@ -327,13 +330,18 @@ func TestDijkstraBatchChildVoteBeforeProposalIsRejected(t *testing.T) {
 		TxVotingProcedures: subGovVote(drep, proposalID, 0),
 	}
 	tx := subGovTx(t, true, nil, voting, proposing)
-	require.Error(t, applySubGovBlock(t, ls, 1, tx))
+	err := applySubGovBlock(t, ls, 1, tx)
+	// The voter is registered, so the vote fails on the missing proposal, not
+	// on the DRep's deposit.
+	require.ErrorContains(t, err, "governance proposal not found")
+	require.NotErrorIs(t, err, ErrRegisteredDepositMissing)
 	requireNoSubGovProposal(t, db, proposalID)
 }
 
 func TestDijkstraBatchTopLevelVoteOnChildProposal(t *testing.T) {
 	t.Parallel()
 	ls, db := newSubGovLedger(t)
+	seedSubGovDRep(t, db, 0x54)
 	child := dijkstra.DijkstraSubTransactionBody{
 		TxProposalProcedures: []dijkstra.DijkstraProposalProcedure{
 			subGovInfoProposal(t, 0x04),
@@ -402,10 +410,14 @@ func TestDijkstraBatchSharedGovernanceFixture(t *testing.T) {
 	fixture, err := dijkstrabatchfixture.New()
 	require.NoError(t, err)
 	liveLedger, liveDB := newSubGovLedger(t)
+	seedSubGovDRep(t, liveDB, 0x41)
+	seedSubGovDRep(t, liveDB, 0x42)
 	require.NoError(t, applySubGovBlock(t, liveLedger, slot, fixture.Transaction))
 	liveState := requireSharedSubGovState(t, liveDB, fixture)
 
 	replayLedger, replayDB := newSubGovLedger(t)
+	seedSubGovDRep(t, replayDB, 0x41)
+	seedSubGovDRep(t, replayDB, 0x42)
 	require.NoError(t, replaySubGovBlock(t, replayLedger, slot, fixture.Transaction))
 	replayState := requireSharedSubGovState(t, replayDB, fixture)
 	require.Equal(t, liveState, replayState)
@@ -598,6 +610,7 @@ func TestDijkstraBatchChildDRepRegistrationAndChildVote(t *testing.T) {
 func TestDijkstraBatchChildGovernanceRollbackAndReapply(t *testing.T) {
 	t.Parallel()
 	ls, db := newSubGovLedger(t)
+	seedSubGovDRep(t, db, 0x59)
 	proposing := dijkstra.DijkstraSubTransactionBody{
 		TxProposalProcedures: []dijkstra.DijkstraProposalProcedure{
 			subGovInfoProposal(t, 0x08),
@@ -660,4 +673,14 @@ func TestDijkstraBatchPhase2InvalidPersistsNoChildGovernance(t *testing.T) {
 	requireNoSubGovProposal(t, db, proposalID)
 	_, err := seedDB(t, db).GetDrepByCredential(context.Background(), 0, drep.Hash[:], true, nil)
 	require.ErrorIs(t, err, models.ErrDrepNotFound)
+}
+
+// seedSubGovDRep registers the DRep a test votes with, with the deposit it
+// paid, because vote processing does not recreate a DRep the set lacks.
+func seedSubGovDRep(t *testing.T, db *database.Database, seed byte) {
+	t.Helper()
+	drepSeedRegistered(t, db, common.Credential{
+		CredType:   common.CredentialTypeAddrKeyHash,
+		Credential: common.Blake2b224(bytes.Repeat([]byte{seed}, 28)),
+	}, new(uint64(500_000_000)), 1, true)
 }

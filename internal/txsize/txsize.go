@@ -46,6 +46,22 @@ func FromCBOR(txType uint, data []byte) uint64 {
 	return fullSize
 }
 
+// Body returns the span of data holding the body of a Shelley-or-later
+// transaction, its first component, without decoding the transaction. The
+// transaction ID is the hash of these bytes. It reports false for other eras
+// and for data that is not a transaction envelope.
+func Body(txType uint, data []byte) ([]byte, bool) {
+	if txType < uint(ledger.TxTypeShelley) ||
+		txType > uint(ledger.TxTypeDijkstra) {
+		return nil, false
+	}
+	components, ok := decodeComponents(data)
+	if !ok || len(components) < 3 {
+		return nil, false
+	}
+	return components[0], true
+}
+
 // shelleyFamily measures a Shelley, Allegra or Mary transaction as
 // toCBORForSizeComputation encodes it (cardano-ledger Shelley/Tx.hs,
 // sizeShelleyTxF; Allegra and Mary set sizeTxF to it): a one-byte array

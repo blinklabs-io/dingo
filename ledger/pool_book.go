@@ -50,27 +50,24 @@ type poolBook struct {
 	staged *stagedPoolHistory
 	// applies is ls.utxoSetApplies as staged was taken.
 	applies uint64
-	// share keeps the committed histories of the reads of one LedgerView,
-	// when the book serves one.
+	// share keeps committed reads within the validation transaction.
 	share *poolHistoryShare
 }
 
-// poolHistoryShare keeps the committed pool histories the reads of one
-// LedgerView took. A transaction's validation reads a pool's state and
-// registrations several times, and checks its VRF and BLS keys against every
-// pool; each read built its own book and read the committed history again.
-// A pool re-registered thousands of times made each of those reads decode
-// thousands of events, and one Musashi endorser block of 3023 transactions
-// took sixteen minutes to apply. A kept history serves a later read only
-// while no batch has begun applying to the set since the earlier read took
-// its staged batches: a batch applied in between is then in neither the
-// kept history nor the later read's staged batches.
+// poolHistoryShare keeps committed histories and pool names within one
+// validation transaction. A reusable session reads the same pools for many
+// transactions, but their staged certificate effects must remain fresh.
+// A different reader or a batch beginning to apply invalidates both caches;
+// otherwise an applied batch could be absent from both the cached committed
+// state and the next read's staged overlay.
 type poolHistoryShare struct {
-	mu      sync.Mutex
-	txn     ledgerdb.Txn
-	hist    PoolHistoryReader
-	applies uint64
-	pools   map[string][]PoolEvent
+	mu           sync.Mutex
+	txn          ledgerdb.Txn
+	hist         PoolHistoryReader
+	applies      uint64
+	pools        map[string][]PoolEvent
+	listed       [][]byte
+	listedLoaded bool
 }
 
 // newPoolHistoryShare returns a share for the reads made in txn.
@@ -112,10 +109,46 @@ func (s *poolHistoryShare) put(
 	if s.pools == nil || s.applies != applies ||
 		!samePoolHistoryReader(s.hist, hist) {
 		s.pools = make(map[string][]PoolEvent)
+		s.listed = nil
+		s.listedLoaded = false
 		s.applies = applies
 		s.hist = hist
 	}
 	s.pools[string(pool)] = slices.Clone(events)
+}
+
+// poolNames shares only committed names; staged names are merged by each read.
+func (s *poolHistoryShare) poolNames(
+	hist PoolHistoryReader,
+	applies uint64,
+	lister PoolHistoryLister,
+) ([][]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pools == nil || s.applies != applies ||
+		!samePoolHistoryReader(s.hist, hist) {
+		s.pools = make(map[string][]PoolEvent)
+		s.listed = nil
+		s.listedLoaded = false
+		s.applies = applies
+		s.hist = hist
+	}
+	if !s.listedLoaded {
+		names, err := lister.PoolHistoryPools()
+		if err != nil {
+			return nil, err
+		}
+		s.listed = make([][]byte, len(names))
+		for i, name := range names {
+			s.listed[i] = bytes.Clone(name)
+		}
+		s.listedLoaded = true
+	}
+	names := make([][]byte, len(s.listed))
+	for i, name := range s.listed {
+		names[i] = bytes.Clone(name)
+	}
+	return names, nil
 }
 
 // samePoolHistoryReader reports whether a and b are one reader. Readers of a
@@ -184,7 +217,14 @@ func (b *poolBook) committed(pool []byte) ([]PoolEvent, error) {
 
 // pools returns every pool with a certificate event, sorted by key hash.
 func (b *poolBook) pools() ([][]byte, error) {
-	listed, err := b.lister.PoolHistoryPools()
+	b.stagedHistory()
+	var listed [][]byte
+	var err error
+	if b.share != nil {
+		listed, err = b.share.poolNames(b.hist, b.applies, b.lister)
+	} else {
+		listed, err = b.lister.PoolHistoryPools()
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -820,10 +860,10 @@ func (b *poolBook) retiringAtEpoch(
 		if st == nil {
 			return ledgerStateUnserved(nodesettings.FamilyPoolsHistory)
 		}
-		var held uint64
-		if st.DepositHeld != nil {
-			held = *st.DepositHeld
+		if st.DepositHeld == nil {
+			return registeredDepositMissing("pool", pool)
 		}
+		held := *st.DepositHeld
 		out = append(out, models.PoolRetirementRefund{
 			PoolKeyHash:                bytes.Clone(pool),
 			RewardAccount:              reg.RewardAccount,

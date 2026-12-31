@@ -16929,6 +16929,7 @@ func (ls *LedgerState) withReusableResolvingTxValidationSession(
 	// prior certificate and governance changes, but must never persist them.
 	rollbackValidationSession := errRollbackLedgerValidationSession
 	err := ls.ledgerDB().Run(txn, func(txn ledgerdb.Txn) error {
+		poolShare := newPoolHistoryShare(txn)
 		if readWrite || needsTick {
 			//nolint:contextcheck // Validation uses txn and always rolls back.
 			ls.setValidationConsensus(txn, nil)
@@ -17044,6 +17045,7 @@ func (ls *LedgerState) withReusableResolvingTxValidationSession(
 				consumedUtxos:   consumedUtxos,
 				pendingState:    accounts,
 				epochStartSlot:  snapshot.currentEpochStartSlot,
+				poolShare:       poolShare,
 			}).pinCommitteeState(snapshot.currentEpoch, pp).
 				pinSyntheticV2CostModel(synthetic).
 				extendForecastFrom(

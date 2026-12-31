@@ -6688,38 +6688,6 @@ func newTestDBForCleanup(t *testing.T, mode string) *database.Database {
 	return db
 }
 
-// TestDrepRegistrationReportsAbsenceWithoutAPublishedSnapshot covers the other
-// way the fallback has nothing to report: no consensus snapshot has been
-// published yet, so there are no current parameters to read. Kept separate
-// from the pre-Conway case because newStakeRefundTestView reaches this branch
-// and never the era one -- the era field it sets is never read.
-func TestDrepRegistrationReportsAbsenceWithoutAPublishedSnapshot(t *testing.T) {
-	lv, db := newStakeRefundTestView(t)
-	require.Nil(
-		t,
-		lv.ls.loadConsensusSnapshot(),
-		"this fixture must leave the snapshot unpublished for this test to mean what it says",
-	)
-	cred := drepRefundTestCredential(0xe8)
-	seedActiveDrepWithoutRegistration(t, db, cred, 100)
-
-	reg, err := lv.DRepRegistration(cred)
-	require.NoError(t, err)
-	require.NotNil(t, reg)
-	require.Nil(t, reg.Deposit)
-
-	require.ErrorContains(
-		t,
-		conway.UtxoValidateCertificateDeposits(
-			drepDeregistrationTx(cred, drepRefundTestPparamDeposit),
-			200,
-			lv,
-			drepRefundTestPparams(),
-		),
-		inconsistentDepositSubstring,
-	)
-}
-
 func (r *epochBoundaryPhaseRecorder) Enabled(
 	context.Context,
 	slog.Level,

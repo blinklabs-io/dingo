@@ -22,7 +22,9 @@ import (
 	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
+	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlite"
 	"github.com/blinklabs-io/dingo/internal/config"
+	hostplugin "github.com/blinklabs-io/dingo/plugin"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 )
 
@@ -47,13 +49,37 @@ func MigrateReleased(
 		openMetadata func(context.Context) (metadata.MetadataStore, func() error, error),
 	) error {
 		state, err := database.ReadLedgerStoreState(stores.Blob)
-		if err != nil || state != database.LedgerStoreReleased {
+		if err != nil {
 			return err
+		}
+		if state == database.LedgerStoreCurrent {
+			pending, err := HasReleasedSQLiteCleanupPending(stores.Blob)
+			if err != nil || !pending {
+				return err
+			}
+			metadataDir, err := resolveReleasedMetadataDataDir(cfg, dbConfig)
+			if err != nil {
+				return err
+			}
+			return ReleasedMigration{
+				Config:          dbConfig,
+				Blob:            stores.Blob,
+				UtxoSet:         UtxoSetConfig{DataDir: cfg.DatabasePath},
+				MetadataDataDir: metadataDir,
+				Logger:          logger,
+			}.ResumeSQLiteCleanup()
+		}
+		if state != database.LedgerStoreReleased {
+			return nil
 		}
 		if nodeCfg == nil {
 			if nodeCfg, err = LoadNodeConfig(cfg); err != nil {
 				return err
 			}
+		}
+		metadataDir, err := resolveReleasedMetadataDataDir(cfg, dbConfig)
+		if err != nil {
+			return err
 		}
 		_, err = ReleasedMigration{
 			Config:                     dbConfig,
@@ -61,6 +87,7 @@ func MigrateReleased(
 			Immutable:                  stores.Immutable,
 			OpenMetadata:               openMetadata,
 			UtxoSet:                    releasedUtxoSetConfig(cfg, nodeCfg, logger),
+			MetadataDataDir:            metadataDir,
 			Logger:                     logger,
 			RewindBlocks:               SecurityParam(nodeCfg),
 			DelegatorInactivityEnabled: cfg.DelegatorInactivityEnabled,
@@ -68,6 +95,42 @@ func MigrateReleased(
 		}.Run(ctx)
 		return err
 	}
+}
+
+func resolveReleasedMetadataDataDir(
+	cfg *config.Config,
+	dbConfig *database.Config,
+) (string, error) {
+	if dbConfig == nil {
+		return "", nil
+	}
+	return ResolveReleasedMetadataDataDir(
+		dbConfig.MetadataPlugin,
+		cfg.Plugins.Storage.Metadata.Config,
+		cfg.DatabasePath,
+	)
+}
+
+// ResolveReleasedMetadataDataDir resolves the directory holding the v0.94.2
+// SQLite metadata database files for metadataPlugin and rawMetadataConfig,
+// falling back to defaultDataDir when no provider-level dataDir override is
+// configured. Returns "" when metadataPlugin is not "sqlite".
+func ResolveReleasedMetadataDataDir(
+	metadataPlugin string,
+	rawMetadataConfig map[string]any,
+	defaultDataDir string,
+) (string, error) {
+	if metadataPlugin != sqlite.ProviderName {
+		return "", nil
+	}
+	var sqliteCfg sqlite.Config
+	if err := hostplugin.DecodeConfig(
+		rawMetadataConfig,
+		&sqliteCfg,
+	); err != nil {
+		return "", fmt.Errorf("decode sqlite metadata config: %w", err)
+	}
+	return sqlite.ResolveDataDir(sqliteCfg, defaultDataDir), nil
 }
 
 // releasedUtxoSetConfig is the live UTxO set a v0.94.2 migration moves the

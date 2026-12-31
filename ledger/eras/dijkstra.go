@@ -462,7 +462,7 @@ func ValidateTxDijkstra(
 				semanticRuleValidationErrorFor(fmt.Errorf(
 					"dijkstra utxo validation rule %d: %w",
 					validationRule.index,
-					err,
+					dijkstraRuleFailureDetail(err, tx),
 				)),
 			)
 		}

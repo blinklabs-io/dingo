@@ -1065,3 +1065,45 @@ func TestLocalTxSubmissionProtocol_UnregisteredConnCloseCancels(
 		t.Fatal("validation context not cancelled when the bearer closed")
 	}
 }
+
+// cardano-node's LocalTxSubmission has no "mempool full" rejection: it holds
+// the submission until a block frees room, then validates it.
+func TestLocalTxSubmissionServerSubmitTx_WaitsForMempoolRoom(t *testing.T) {
+	t.Parallel()
+
+	fixtures := txsubmissionTestFixtures(t)[:2]
+	capacity := max(
+		txsubmissionRetainedSize(t, fixtures[0].body),
+		txsubmissionRetainedSize(t, fixtures[1].body),
+	)
+	o, _ := newTxSubmissionTestOuroboros(t, func(cfg *mempool.MempoolConfig) {
+		cfg.MempoolCapacity = capacity
+	})
+	require.NoError(t, o.localtxsubmissionServerSubmitTx(
+		localTxSubmissionTestCtx(),
+		localTxSubmissionTestMsg(fixtures[0].body),
+	))
+
+	result := make(chan error, 1)
+	go func() {
+		result <- o.localtxsubmissionServerSubmitTx(
+			localTxSubmissionTestCtx(),
+			localTxSubmissionTestMsg(fixtures[1].body),
+		)
+	}()
+	require.Never(
+		t,
+		func() bool { return len(result) > 0 },
+		100*time.Millisecond,
+		5*time.Millisecond,
+		"a full mempool holds the submission",
+	)
+
+	o.mempool.RemoveTransaction(fixtures[0].hash)
+	require.NoError(t, testutil.RequireReceive(
+		t, result, 10*time.Second, "submission admitted once room was freed",
+	))
+	txs := o.mempool.Transactions()
+	require.Len(t, txs, 1)
+	assert.Equal(t, fixtures[1].hash, txs[0].Hash)
+}
