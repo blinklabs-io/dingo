@@ -237,6 +237,15 @@ func TestLocalTxSubmissionDijkstraUnmappedCausesKeepText(t *testing.T) {
 			Err: shelley.BadInputsUtxoError{},
 		},
 		"output too small has no Dijkstra constructor": shelley.OutputTooSmallUtxoError{},
+		"sub-transaction script failure": gdijkstra.PlutusScriptLevelFailedError{
+			SubTransactionIndex: new(uint32),
+			Err: lcommon.PlutusScriptFailedError{
+				Err: testPlutusExecutionFailure{
+					err:            errors.New("execution budget exhausted"),
+					reconstruction: []byte("cGx1dHVzLWNvbnRleHQ="),
+				},
+			},
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -249,6 +258,59 @@ func TestLocalTxSubmissionDijkstraUnmappedCausesKeepText(t *testing.T) {
 			failures := decoded[0].([]any)[1].([]any)
 			require.Len(t, failures, 1)
 			require.Equal(t, uint64(dijkstraMempoolFailure), failures[0].([]any)[0])
+		})
+	}
+}
+
+// TestLocalTxSubmissionDijkstraScriptFailureWire pins the UTXOS
+// ValidationTagMismatch, constructor 0 of the Dijkstra UTXO failure: mempool
+// LedgerFailure 1, LEDGER UtxowFailure 1, UTXOW UtxoFailure 0, UTXO
+// UtxosFailure 0 (Dijkstra/Rules/{Mempool,Ledger,Utxow,Utxo,Utxos}.hs).
+func TestLocalTxSubmissionDijkstraScriptFailureWire(t *testing.T) {
+	t.Parallel()
+	reconstruction := []byte("cGx1dHVzLWNvbnRleHQ=")
+	for name, tc := range map[string]struct {
+		err      error
+		mismatch []any
+	}{
+		"script failed": {
+			err: gdijkstra.PlutusScriptLevelFailedError{
+				Err: lcommon.PlutusScriptFailedError{
+					Err: testPlutusExecutionFailure{
+						err:            errors.New("execution budget exhausted"),
+						reconstruction: reconstruction,
+					},
+				},
+			},
+			// ValidationTagMismatch (IsValid True) (FailedUnexpectedly
+			// [PlutusFailure message reconstruction])
+			mismatch: []any{0, true, []any{1, []any{[]any{
+				1, "execution budget exhausted", reconstruction,
+			}}}},
+		},
+		"scripts succeeded unexpectedly": {
+			err: lcommon.UnexpectedPlutusScriptSuccessError{},
+			// ValidationTagMismatch (IsValid False) PassedUnexpectedly
+			mismatch: []any{0, false, []any{0}},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			expected, err := cbor.Encode([]any{[]any{
+				gledger.EraIdDijkstra,
+				[]any{[]any{1, []any{1, []any{0, []any{0, tc.mismatch}}}}},
+			}})
+			require.NoError(t, err)
+			wire := conwayRejectionTestReply(t, gledger.EraIdDijkstra, tc.err)
+			require.Equal(t, hex.EncodeToString(expected), hex.EncodeToString(wire))
+
+			decoded, err := gledger.NewTxSubmitErrorFromCbor(wire)
+			require.NoError(t, err)
+			validation, ok := decoded.(*gledger.ShelleyTxValidationError)
+			require.True(t, ok, "decoded %T", decoded)
+			require.Len(t, validation.Err.Failures, 1)
+			utxo := requireConwayUtxoFailure(t, validation.Err.Failures[0])
+			require.IsType(t, &gledger.UtxosFailure{}, utxo.Err)
 		})
 	}
 }

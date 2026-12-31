@@ -102,6 +102,12 @@ func dijkstraApplyTxFailure(cause error) ([]any, bool, error) {
 	if _, ok := errors.AsType[*eras.SubTransactionLevelFailureError](cause); ok {
 		return nil, false, nil
 	}
+	// How the ledger reports a sub-transaction's script failure has not
+	// been established.
+	if level, ok := errorValue[gdijkstra.PlutusScriptLevelFailedError](cause); ok &&
+		level.SubTransactionIndex != nil {
+		return nil, false, nil
+	}
 	if e, ok := errors.AsType[*eras.DijkstraAccountsFailureError](cause); ok {
 		failure, ok, err := dijkstraAccountsFailure(e)
 		if !ok || err != nil {
@@ -312,8 +318,9 @@ func dijkstraFromConwayUtxow(failure any) (any, bool) {
 // dijkstraFromConwayUtxo maps a ConwayUtxoPredFailure. Dijkstra drops
 // WrongNetworkWithdrawal (8) and OutputTooSmallUTxO (9), so each later
 // constructor moves down one, and it nests the Mismatch that Conway inlines,
-// unswapped: supplied, then expected. UTXOS failures are not translated: their
-// script contexts differ between the eras.
+// unswapped: supplied, then expected. UTXOS is the Conway type
+// (Dijkstra/Rules/Utxos.hs); only its ValidationTagMismatch is translated,
+// since CollectErrors carries era-specific script context errors.
 func dijkstraFromConwayUtxo(failure any) (any, bool) {
 	tag, fields, ok := ledgerConstructor(failure)
 	if !ok {
@@ -329,6 +336,15 @@ func dijkstraFromConwayUtxo(failure any) (any, bool) {
 		return []any{newTag, []any{fields[0], fields[1]}}, true
 	}
 	switch tag {
+	case gledger.ConwayUtxoUtxosFailure:
+		if len(fields) != 1 {
+			return nil, false
+		}
+		utxos, _, ok := ledgerConstructor(fields[0])
+		if !ok || utxos != conwayUtxosValidationTagMismatch {
+			return nil, false
+		}
+		return failure, true
 	case gledger.ConwayUtxoBadInputsUTxO,
 		gledger.ConwayUtxoOutsideValidityIntervalUTxO,
 		gledger.ConwayUtxoInputSetEmptyUTxO,
