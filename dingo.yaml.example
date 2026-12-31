@@ -132,13 +132,15 @@
         # vacuumIntervalSeconds: 86400
         # Page cache and memory map sizes in MiB; zero or unset selects the
         # default. The write connection's cache defaults to 128 in core
-        # storage mode. In API storage mode it defaults to a sixteenth of the
-        # host's memory (on Linux, the cgroup limit if smaller), from 256 to
-        # 2048; 256 where memory cannot be detected, and for the datum_index
-        # profile store. Each read connection has its own cache (default 32),
-        # so the read total scales with the pool size.
+        # storage mode and for the datum_index profile store. In API storage
+        # mode it defaults to a sixteenth of the host's memory (on Linux, the
+        # cgroup limit if smaller), from 256 to 2048; 256 where memory cannot
+        # be detected. Each read connection has its own cache (default 32),
+        # so the read total scales with the pool size. The datum_index
+        # profile store has one read connection unless maxConnections is set.
         # The memory map is shared by every connection through the OS page
-        # cache and defaults to 1024 in API storage mode and 256 otherwise.
+        # cache and defaults to 1024 in API storage mode, and 256 otherwise
+        # and for the datum_index profile store.
         # A SQLite IndexerDB inherits these settings and runs in API mode.
         # writeCacheSizeMb: 1024
         # readCacheSizeMb: 32

@@ -65,34 +65,73 @@ func TestResolveSQLiteMemorySizesScalesAPIWriteCacheWithHost(t *testing.T) {
 	}
 }
 
-// A core-mode node opens the datum_index profile store in API mode, so its
-// write cache must not grow with the host.
-func TestResolveSQLiteMemorySizesKeepsProfileStoreFixed(t *testing.T) {
+// Only a core-mode node opens the datum_index profile store, and it opens it
+// in API mode, so the store takes the core sizes whatever the host.
+func TestResolveSQLiteMemorySizesGivesProfileStoreCoreSizes(t *testing.T) {
 	t.Parallel()
 	sizes, err := resolveSQLiteMemorySizes(
 		Config{}, types.StorageModeAPI, "datum_index", 512<<30,
 	)
 	require.NoError(t, err)
-	require.Equal(t, uint64(256), sizes.writeCacheMb)
-	require.Equal(t, uint64(32), sizes.readCacheMb)
-	require.Equal(t, uint64(1024), sizes.mmapMb)
+	require.Equal(t, sqliteMemorySizes{
+		writeCacheMb: 128,
+		readCacheMb:  32,
+		mmapMb:       256,
+	}, sizes)
 }
 
-// The profile has to reach the sizing from the store's own open path.
-func TestOpenSQLStoreKeepsProfileStoreWriteCacheFixed(t *testing.T) {
+// The profile has to reach the sizing and the pool from the store's own open
+// path. Configured values still win, and an in-memory store, whose one pool
+// also writes, keeps its connections.
+func TestOpenSQLStoreSizesProfileStoreAsCore(t *testing.T) {
 	t.Parallel()
-	store, writeDB, _, err := openSQLStoreWithDialectProfile(
-		Config{DataDir: t.TempDir()},
-		metadata.ProviderDependencies{StorageMode: types.StorageModeAPI},
-		sqlstore.SQLiteDialect(),
-		"datum_index",
-	)
-	require.NoError(t, err)
-	require.NoError(t, store.Start(t.Context()))
-	t.Cleanup(func() { require.NoError(t, store.Close()) })
-	var cacheSize int64
-	require.NoError(t, writeDB.QueryRowContext(
-		t.Context(), "PRAGMA cache_size",
-	).Scan(&cacheSize))
-	require.Equal(t, int64(-256*1024), cacheSize)
+	for _, tc := range []struct {
+		name          string
+		config        Config
+		inMemory      bool
+		wantReadConns int
+		wantCacheKiB  int64
+	}{
+		{name: "defaults", wantReadConns: 1, wantCacheKiB: 128 * 1024},
+		{
+			name:          "configured",
+			config:        Config{MaxConnections: 3, WriteCacheSizeMb: 300},
+			wantReadConns: 3,
+			wantCacheKiB:  300 * 1024,
+		},
+		{name: "in memory", inMemory: true, wantReadConns: 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := tc.config
+			if !tc.inMemory {
+				cfg.DataDir = t.TempDir()
+			}
+			store, writeDB, readDB, err := openSQLStoreWithDialectProfile(
+				cfg,
+				metadata.ProviderDependencies{
+					StorageMode:    types.StorageModeAPI,
+					MaxConnections: 5,
+				},
+				sqlstore.SQLiteDialect(),
+				"datum_index",
+			)
+			require.NoError(t, err)
+			require.NoError(t, store.Start(t.Context()))
+			t.Cleanup(func() { require.NoError(t, store.Close()) })
+			require.Equal(
+				t,
+				tc.wantReadConns,
+				readDB.Stats().MaxOpenConnections,
+			)
+			if tc.inMemory {
+				return
+			}
+			var cacheSize int64
+			require.NoError(t, writeDB.QueryRowContext(
+				t.Context(), "PRAGMA cache_size",
+			).Scan(&cacheSize))
+			require.Equal(t, -tc.wantCacheKiB, cacheSize)
+		})
+	}
 }
