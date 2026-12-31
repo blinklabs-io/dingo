@@ -240,7 +240,7 @@ func (s *Store) sweepOrphanTransactionIdentities(
 	return nil
 }
 
-// utxoStakeRefsAddedAfterSlot and utxoStakeRefsDeletedAfterSlotQuery
+// utxoStakeRefsAddedAfterSlotQuery and spentStakeRefsAfterSlotSQL
 // collect the stake credentials whose live stake a rollback sweep has to
 // recompute. They are deliberately free of SQL DISTINCT so the planner keeps
 // using the index that answers the slot predicate; see
@@ -251,10 +251,23 @@ const (
 	utxoUnspendAfterSlotQuery        = "DELETE FROM utxo_spend WHERE slot > ?"
 	utxoStakeRefsAddedAfterSlotQuery = "SELECT credential_tag, " +
 		utxoStakingKeyExpr + " FROM utxo WHERE added_slot > ?"
-	utxoStakeRefsDeletedAfterSlotQuery = "SELECT credential_tag, " +
-		utxoStakingKeyExpr + " FROM utxo" + utxoSpentJoin +
-		" WHERE s.slot > ?"
 )
+
+func spentUtxosFromSQL(dialect string) string {
+	if dialect == "sqlite" {
+		// SQLite can scan all outputs before probing their spend rows when
+		// estimates are stale. CROSS JOIN fixes the recent-spend range as
+		// the outer loop without requiring a possibly deferred index.
+		return "FROM utxo_spend s CROSS JOIN utxo ON utxo.id = s.utxo_id"
+	}
+	return "FROM utxo" + utxoSpentJoin
+}
+
+func spentStakeRefsAfterSlotSQL(dialect string) string {
+	return "-- name: GetRollbackSpentStakeRefsAfterSlot :many\n" +
+		"SELECT credential_tag, " + utxoStakingKeyExpr + " " +
+		spentUtxosFromSQL(dialect) + " WHERE s.slot > ?"
+}
 
 func (s *Store) DeleteUtxosAfterSlot(
 	slot uint64,
@@ -429,7 +442,7 @@ func spentUtxosMissingAddressAfterSlotSQL(dialect string) string {
 		id = "+utxo.id"
 	}
 	return `-- name: GetSpentUtxosMissingAddressAfterSlot
-SELECT ` + utxoRowColumns + ` FROM utxo` + utxoSpentJoin + `
+SELECT ` + utxoRowColumns + ` ` + spentUtxosFromSQL(dialect) + `
 WHERE s.slot > ?
   AND ` + id + ` > ?
   AND NOT EXISTS (SELECT 1 FROM utxo_address WHERE utxo_address.utxo_id = utxo.id)
@@ -457,7 +470,7 @@ func (s *Store) SetUtxosNotDeletedAfterSlot(
 			refs, err := queryStakeRefsDeduped(
 				ctx,
 				db,
-				utxoStakeRefsDeletedAfterSlotQuery,
+				spentStakeRefsAfterSlotSQL(s.dialect.Name()),
 				slotValue,
 			)
 			if err != nil {
