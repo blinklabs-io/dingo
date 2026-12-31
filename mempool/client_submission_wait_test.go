@@ -16,10 +16,15 @@ package mempool
 
 import (
 	"context"
+	"io"
+	"log/slog"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
 
@@ -137,4 +142,71 @@ func TestClientSubmissionLargerThanCapacityRefused(t *testing.T) {
 		),
 		&full,
 	)
+}
+
+var clientSubmissionMarks = map[string]func(context.Context) context.Context{
+	"api":            WithAPISubmission,
+	"node-to-client": WithClientSubmission,
+}
+
+// newFullTestMempool returns a started pool of capacity bytes validated by v,
+// holding one filler, tx-sized-0, that leaves headroom bytes free.
+func newFullTestMempool(
+	t *testing.T,
+	v TxValidator,
+	capacity, headroom int64,
+) *Mempool {
+	t.Helper()
+	m, err := newTestFIFOMempool(MempoolConfig{
+		Logger:             slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		EventBus:           event.NewEventBus(nil, nil),
+		PromRegistry:       prometheus.NewRegistry(),
+		Validator:          v,
+		MempoolCapacity:    capacity,
+		RejectionWatermark: 1.0,
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.Start(context.Background()))
+	t.Cleanup(func() {
+		require.NoError(t, m.Stop(context.Background()))
+		m.eventBus.Close()
+	})
+	addMockTransactionsOfSize(t, m, 1, int(capacity-headroom))
+	return m
+}
+
+// The removal that frees room can come before the ledger has applied the
+// block that confirmed it, so a woken submission can meet a ledger
+// mid-transition. However long it held for room, it then waits for the
+// ledger to settle as a fresh client submission does, and gets a verdict.
+func TestClientSubmissionWaitsForLedgerAfterRoom(t *testing.T) {
+	t.Parallel()
+	for name, mark := range clientSubmissionMarks {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			txBytes := getTestTxBytes(t)
+			size := retainedSize(t, txBytes)
+			synctest.Test(t, func(t *testing.T) {
+				v := newTransitionValidator()
+				m := newFullTestMempool(t, v, 2*size, size/2)
+				result := make(chan error, 1)
+				go func() {
+					result <- m.AddTransaction(
+						mark(t.Context()), uint(conway.EraIdConway), txBytes,
+					)
+				}()
+				synctest.Wait()
+				require.Empty(t, result, "a full pool holds the submission")
+				<-time.After(2 * clientSettleWait)
+
+				v.inTransition.Store(true)
+				m.RemoveTransaction("tx-sized-0")
+				synctest.Wait()
+				require.Empty(t, result, "the submission waits for the ledger")
+				v.endTransition()
+				require.NoError(t, <-result)
+				require.Len(t, m.Transactions(), 1)
+			})
+		})
+	}
 }

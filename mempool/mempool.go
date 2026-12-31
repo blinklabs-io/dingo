@@ -2197,9 +2197,10 @@ const maxRevalidationCatchupRounds = 16
 // because the ledger moved under it.
 const maxAdmissionReconciles = 2
 
-// apiSettleWait bounds how long an API submission keeps retrying while the
-// ledger moves under its admission.
-const apiSettleWait = 5 * time.Second
+// clientSettleWait bounds how long a client submission (WithAPISubmission or
+// WithClientSubmission) keeps retrying while the ledger moves under its
+// admission.
+const clientSettleWait = 5 * time.Second
 
 // ErrValidationPanic marks an error that stands in for a panic raised while
 // validating a transaction.
@@ -2208,7 +2209,7 @@ var ErrValidationPanic = errors.New("mempool: transaction validation panicked")
 // ErrPendingStateMoved is returned by AddTransaction when the ledger kept
 // publishing new state while the transaction was being admitted, so no
 // verdict was reached. It is not a rejection: the same transaction may be admitted
-// once the ledger settles. An API submission is retried for apiSettleWait
+// once the ledger settles. A client submission is retried for clientSettleWait
 // before it gets this error, if the validator is a TxValidationSettledProvider.
 var ErrPendingStateMoved = errors.New(
 	"mempool: ledger moved since pending transactions were validated",
@@ -3384,12 +3385,13 @@ func (m *Mempool) AddTransaction(
 	txHash := txHashRaw.String()
 	var addEvent *event.Event
 	var evictedEvents []event.Event
-	// An API client takes an error for the answer to its transaction, so its
+	// A client takes an error for the answer to its transaction, so its
 	// submission waits for a moving ledger to settle. Other callers get
 	// ErrPendingStateMoved at once; peer relay retries it itself.
+	clientWait := waitsForRoom(ctx)
 	var retryDeadline time.Time
-	if isAPISubmission(ctx) {
-		retryDeadline = time.Now().Add(apiSettleWait)
+	if clientWait {
+		retryDeadline = time.Now().Add(clientSettleWait)
 	}
 	// Each attempt validates against the pool's state overlay. When the ledger
 	// has moved since that overlay's transactions were validated, some may
@@ -3413,8 +3415,7 @@ func (m *Mempool) AddTransaction(
 			}
 			admission.EndValidationAttempt(attemptedAt, validationOutcome)
 		}
-		if full, ok := errors.AsType[*MempoolFullError](err); ok &&
-			waitsForRoom(ctx) {
+		if full, ok := errors.AsType[*MempoolFullError](err); ok && clientWait {
 			// The validation slot is given up while waiting, so a client
 			// waiting for room never holds back validation of others.
 			release()
@@ -3427,6 +3428,11 @@ func (m *Mempool) AddTransaction(
 				release = func() {}
 				return err
 			}
+			// Room is freed when a block confirms transactions, which can
+			// be before the ledger has applied that block, so the woken
+			// submission gets a full settle wait of its own.
+			retryDeadline = time.Now().Add(clientSettleWait)
+			reconciles = 0
 			continue
 		}
 		if !errors.Is(err, ErrPendingStateMoved) {
