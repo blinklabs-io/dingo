@@ -22,8 +22,10 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"strconv"
 	"sync"
 
+	"github.com/blinklabs-io/dingo/database/internal/badgermem"
 	"github.com/blinklabs-io/dingo/database/plugin/blob"
 	"github.com/blinklabs-io/dingo/database/plugin/blob/badger"
 	"github.com/blinklabs-io/dingo/database/types"
@@ -77,7 +79,7 @@ func Open(opts Options) (*BadgerStore, error) {
 	if opts.DataDir != "" {
 		vlog := opts.ValueLogFileSize
 		if vlog == 0 {
-			vlog = 128 << 20
+			vlog = badgermem.DefaultFileSize(strconv.IntSize, 128<<20)
 		}
 		mem := opts.MemTableSize
 		if mem == 0 {

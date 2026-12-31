@@ -8732,6 +8732,14 @@ Core sync mode uses a 1 GiB Badger memtable by default to improve bulk-import
 throughput. Other storage modes and run modes retain the 128 MiB default. The
 blob provider's `memTableSize` setting overrides the selected default.
 
+Badger maps a value-log or memtable file at twice its configured size and
+converts that length to `int`, so a 32-bit build refuses `valueLogFileSize` and
+`memTableSize` above 1073741823 bytes. To leave address space for the other
+mappings, a 32-bit build also defaults both sizes to 64 MiB in every run mode,
+for the blob store and the Leios store, and uses 64 MiB value-log files for the
+live UTxO set, whose memtable default is already 64 MiB.
+`ledgerUtxoMemTableSize` has the same 32-bit maximum.
+
 ### Badger Close and the Directory Lock
 
 Badger holds an exclusive `flock` on its directory and releases it only by

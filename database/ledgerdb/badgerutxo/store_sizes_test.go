@@ -15,8 +15,10 @@
 package badgerutxo_test
 
 import (
+	"strconv"
 	"testing"
 
+	"github.com/blinklabs-io/dingo/database/internal/badgermem"
 	"github.com/blinklabs-io/dingo/database/ledgerdb/badgerutxo"
 	"github.com/dgraph-io/badger/v4"
 	"github.com/stretchr/testify/require"
@@ -49,4 +51,25 @@ func TestOpenKeepsBadgerDefaultSizesWhenUnset(t *testing.T) {
 	defaults := badger.DefaultOptions(t.TempDir())
 	require.Equal(t, defaults.MemTableSize, opts.MemTableSize)
 	require.Equal(t, defaults.BlockCacheSize, opts.BlockCacheSize)
+}
+
+func TestOpenRejectsAMemTableBadgerCannotMap(t *testing.T) {
+	t.Parallel()
+	_, err := badgerutxo.Open(
+		t.TempDir(),
+		badgerutxo.WithMemTableSize(badgermem.MaxFileSize(strconv.IntSize)+1),
+	)
+	require.ErrorContains(t, err, "memTableSize")
+}
+
+func TestOpenBoundsTheValueLogForThePlatform(t *testing.T) {
+	t.Parallel()
+	s, err := badgerutxo.Open(t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close() })
+	want := int64(1<<30 - 1)
+	if strconv.IntSize == 32 {
+		want = 64 << 20
+	}
+	require.Equal(t, want, s.BadgerOptionsForTest().ValueLogFileSize)
 }

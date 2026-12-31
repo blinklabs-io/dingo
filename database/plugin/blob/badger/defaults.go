@@ -16,7 +16,8 @@ package badger
 
 import "time"
 
-// Default cache and value sizes for BadgerDB, in bytes.
+// Default cache and value sizes for BadgerDB, in bytes. A 32-bit platform
+// lowers the value-log and memtable defaults to 64 MiB.
 const (
 	DefaultBlockCacheSize          = 268435456
 	DefaultIndexCacheSize          = 0

@@ -119,7 +119,14 @@
         # dataDir: ".dingo"
         # Optional memtable size override in bytes. Core sync defaults to
         # 1073741824 (1 GiB); other modes default to 134217728 (128 MiB).
+        # 32-bit builds default to 67108864 (64 MiB) and refuse values above
+        # 1073741823.
         # memTableSize: 1073741824
+        # Optional value-log file size in bytes. Defaults to 1073741824
+        # (1 GiB), or 67108864 (64 MiB) on 32-bit builds. Badger maps each
+        # file at twice this size; 32-bit builds refuse values above
+        # 1073741823.
+        # valueLogFileSize: 1073741824
     # metadata:
       # provider: "sqlite"
       # config:
@@ -1256,8 +1263,9 @@
 # ledgerUtxoBlockCacheSize: 0
 
 # Badger memtable size, in bytes, of the live UTxO set's store. 0 keeps
-# Badger's default of 64 MiB (default: 0). Badger holds up to five memtables in
-# memory. A non-zero value below 6990507 is refused. After a shutdown that was
+# Badger's default of 64 MiB (default: 0). 32-bit builds refuse values above
+# 1073741823. Badger holds up to five memtables in memory. A non-zero value
+# below 6990507 is refused. After a shutdown that was
 # not clean, when the memtable write-ahead files hold more than half a
 # non-zero value in data, the next start replays and flushes them in a store
 # opened with the memtable at twice that data, then opens at this value; that

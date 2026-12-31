@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package badgermem opens badger stores that an interrupted shutdown left
-// with an empty memtable file.
+// Package badgermem holds what dingo's badger stores share: the file sizes
+// badger can map on the platform, and opening a store that an interrupted
+// shutdown left with an empty memtable file.
 package badgermem
 
 import (

@@ -69,6 +69,12 @@ func TestResolvedMemTableSize(t *testing.T) {
 
 	require.Zero(t, defaultConfig().MemTableSize)
 	require.EqualValues(t, 1<<30, DefaultCoreSyncMemTableSize)
+	// A 32-bit build lowers both memtable defaults to 64 MiB.
+	coreSync := uint64(DefaultCoreSyncMemTableSize)
+	other := uint64(DefaultMemTableSize)
+	if strconv.IntSize == 32 {
+		coreSync, other = 64<<20, 64<<20
+	}
 	tests := []struct {
 		name        string
 		configured  uint64
@@ -80,19 +86,19 @@ func TestResolvedMemTableSize(t *testing.T) {
 			name:        "core sync",
 			storageMode: "core",
 			runMode:     "sync",
-			want:        DefaultCoreSyncMemTableSize,
+			want:        coreSync,
 		},
 		{
 			name:        "core serve",
 			storageMode: "core",
 			runMode:     "serve",
-			want:        DefaultMemTableSize,
+			want:        other,
 		},
 		{
 			name:        "api sync",
 			storageMode: "api",
 			runMode:     "sync",
-			want:        DefaultMemTableSize,
+			want:        other,
 		},
 		{
 			name:        "explicit core sync override",

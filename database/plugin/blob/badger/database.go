@@ -25,6 +25,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -389,12 +390,18 @@ func New(opts ...BlobStoreBadgerOptionFunc) (*BlobStoreBadger, error) {
 		compressionLevel:   DefaultCompressionLevel,
 		blockCacheSize:     DefaultBlockCacheSize,
 		indexCacheSize:     DefaultIndexCacheSize,
-		valueLogFileSize:   int64(DefaultValueLogFileSize),
-		memTableSize:       int64(DefaultMemTableSize),
-		valueThreshold:     int64(DefaultValueThreshold),
-		gcInterval:         DefaultGCInterval,
-		gcDiscardRatio:     DefaultGCDiscardRatio,
-		closeDone:          make(chan struct{}),
+		valueLogFileSize: badgermem.DefaultFileSize(
+			strconv.IntSize,
+			DefaultValueLogFileSize,
+		),
+		memTableSize: badgermem.DefaultFileSize(
+			strconv.IntSize,
+			DefaultMemTableSize,
+		),
+		valueThreshold: int64(DefaultValueThreshold),
+		gcInterval:     DefaultGCInterval,
+		gcDiscardRatio: DefaultGCDiscardRatio,
+		closeDone:      make(chan struct{}),
 	}
 	for _, opt := range opts {
 		opt(db)
@@ -415,6 +422,22 @@ func New(opts ...BlobStoreBadgerOptionFunc) (*BlobStoreBadger, error) {
 			"badger gc discard ratio must be between 0 and 1 exclusive: %v",
 			db.gcDiscardRatio,
 		)
+	}
+	// An in-memory store maps no files.
+	if db.dataDir != "" {
+		limit := badgermem.MaxFileSize(strconv.IntSize)
+		if db.valueLogFileSize > limit {
+			return nil, fmt.Errorf(
+				"badger valueLogFileSize %d exceeds this platform's maximum of %d",
+				db.valueLogFileSize, limit,
+			)
+		}
+		if db.memTableSize > limit {
+			return nil, fmt.Errorf(
+				"badger memTableSize %d exceeds this platform's maximum of %d",
+				db.memTableSize, limit,
+			)
+		}
 	}
 	if db.dataDir != "" && db.compressionEnabled && db.blockCacheSize == 0 {
 		return nil, errors.New(
