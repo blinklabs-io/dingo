@@ -25,7 +25,7 @@ import (
 // the mini-protocols resets the connection on the first request. cardano-node
 // offers them from version 16 and 11.3.0 also offers 17, while 11.2.0 stops at
 // a version 16 without them.
-const leiosMinNodeToNodeVersion = 17
+const leiosMinNodeToNodeVersion = 16
 
 // leiosPeerSpeaks reports whether Leios requests may be sent to conn.
 func (o *Ouroboros) leiosPeerSpeaks(conn *ouroboros.Connection) bool {
