@@ -216,7 +216,9 @@ func (cs *ChainSelector) gsmConnectionsLocked() []ouroboros.ConnectionId {
 func (cs *ChainSelector) gsmSnapshotLocked() gsmSnapshot {
 	snap := gsmSnapshot{now: time.Now(), cutoff: cs.historicityCutoffLocked()}
 	snap.localTip, snap.localTipKnown = cs.appliedLocalTipLocked()
-	for _, connId := range cs.gsmConnectionsLocked() {
+	conns := cs.gsmConnectionsLocked()
+	snap.peers = make([]gsmPeer, 0, len(conns))
+	for _, connId := range conns {
 		peer := gsmPeer{
 			connId:       connId,
 			pendingCount: len(cs.pendingPeerTips[connId]),
