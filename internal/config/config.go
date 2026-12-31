@@ -918,6 +918,58 @@ func DefaultHistoryExpiryConfig() HistoryExpiryConfig {
 	}
 }
 
+// DefaultPluginDir is where `dingo plugin install` puts plugins when
+// pluginStore.dir is unset.
+const DefaultPluginDir = ".dingo-plugins"
+
+// PluginStoreConfig configures signed plugin distribution.
+type PluginStoreConfig struct {
+	// Dir is the plugin directory, <dir>/<name>/<digest>/. It also holds
+	// plugins.lock unless LockFile is set. Empty means DefaultPluginDir.
+	Dir string `yaml:"dir"      envconfig:"DINGO_PLUGIN_STORE_DIR"`
+	// LockFile is the path of plugins.lock. Empty means <Dir>/plugins.lock.
+	LockFile string `yaml:"lockFile" envconfig:"DINGO_PLUGIN_STORE_LOCK_FILE"`
+	// AllowDev permits file:// plugin providers, which run a local executable
+	// with no installation, signature check or lock. Leave it off in
+	// production.
+	AllowDev bool `yaml:"allowDev" envconfig:"DINGO_PLUGIN_STORE_ALLOW_DEV"`
+	// Trust says whose signatures an install accepts.
+	Trust PluginTrustConfig `yaml:"trust"`
+}
+
+// PluginTrustConfig is the plugin signature trust policy.
+type PluginTrustConfig struct {
+	// Identities are the accepted signers. Empty accepts only Blink Labs'
+	// release signing identity.
+	Identities []PluginTrustIdentity `yaml:"identities"`
+	// TrustedRoot is a Sigstore trusted_root.json for offline verification.
+	// Empty fetches the public-good root over TUF.
+	TrustedRoot string `yaml:"trustedRoot" envconfig:"DINGO_PLUGIN_STORE_TRUSTED_ROOT"`
+}
+
+// PluginTrustIdentity is one accepted signer: the OIDC issuer of the signing
+// certificate and a pattern its subject must match in full.
+type PluginTrustIdentity struct {
+	Issuer  string `yaml:"issuer"`
+	Subject string `yaml:"subject"`
+}
+
+// DirOrDefault returns the plugin directory, DefaultPluginDir when unset.
+func (c PluginStoreConfig) DirOrDefault() string {
+	if c.Dir == "" {
+		return DefaultPluginDir
+	}
+	return c.Dir
+}
+
+// LockPath returns the path of plugins.lock.
+func (c PluginStoreConfig) LockPath() string {
+	if c.LockFile != "" {
+		return c.LockFile
+	}
+	return filepath.Join(c.DirOrDefault(), "plugins.lock")
+}
+
 // CacheConfig holds configuration for the tiered CBOR cache system.
 type CacheConfig struct {
 	// HotUtxoEntries is the maximum number of UTxO CBOR entries in the hot
@@ -1132,6 +1184,9 @@ type Config struct {
 	ServerCoreNamespace bool `yaml:"-"`
 
 	Plugins PluginsConfig `yaml:"plugins"`
+	// PluginStore configures where installed external plugins live, whose
+	// signatures an install accepts, and the lock that pins what runs.
+	PluginStore PluginStoreConfig `yaml:"pluginStore"`
 	// API holds shared TLS policy defaults for every selected
 	// plugins.api.* provider. See APIConfig's own doc comment.
 	API                    APIConfig `yaml:"api"`
@@ -1169,11 +1224,20 @@ type Config struct {
 	// purpose.
 	BarkHost string `yaml:"barkHost"                                     envconfig:"DINGO_BARK_HOST"`
 	// BarkClientCAFilePath is a PEM bundle of the CAs that may sign client
-	// certificates for Bark. It is required, along with
-	// tlsCertFilePath/tlsKeyFilePath, once certificate fingerprints are set
-	// for the database or lifecycle service. Every other Bark service
-	// accepts a client that presents no certificate.
+	// certificates for Bark. It is required, along with a server key pair
+	// (barkTlsCertFilePath/barkTlsKeyFilePath, or tlsCertFilePath/
+	// tlsKeyFilePath when those are unset), once certificate fingerprints or
+	// client common names are set for the database service, the lifecycle
+	// service or EventService publishing. Every other Bark service, and
+	// EventService's subscriptions, accept a client that presents no
+	// certificate.
 	BarkClientCAFilePath string `yaml:"barkClientCaFilePath"                         envconfig:"DINGO_BARK_CLIENT_CA_FILE_PATH"`
+	// BarkTlsCertFilePath and BarkTlsKeyFilePath are the TLS key pair Bark
+	// serves, set together. Unset (the default), Bark serves the shared
+	// tlsCertFilePath/tlsKeyFilePath pair, which UTxO RPC also reads; set
+	// them to give Bark its own certificate without changing UTxO RPC's.
+	BarkTlsCertFilePath string `yaml:"barkTlsCertFilePath"                          envconfig:"DINGO_BARK_TLS_CERT_FILE_PATH"`
+	BarkTlsKeyFilePath  string `yaml:"barkTlsKeyFilePath"                           envconfig:"DINGO_BARK_TLS_KEY_FILE_PATH"`
 	// BarkArchiveMaxConcurrentFetches optionally bounds how many
 	// ArchiveService FetchBlock requests Bark serves at once; a request over
 	// the limit is refused rather than queued. Zero (the default) is
@@ -1193,8 +1257,18 @@ type Config struct {
 	BarkArchiveCallerLookupsPerSecond int `yaml:"barkArchiveCallerLookupsPerSecond"            envconfig:"DINGO_BARK_ARCHIVE_CALLER_LOOKUPS_PER_SECOND"`
 	// BarkOperatorCertificateFingerprints pins the client certificates, as
 	// hex SHA-256 of their DER bytes, that may call Bark's database service.
-	// Empty (the default) leaves the service open to anonymous callers.
+	// Empty (the default), with no client common names either, leaves the
+	// service open to anonymous callers.
 	BarkOperatorCertificateFingerprints []string `yaml:"barkOperatorCertificateFingerprints"          envconfig:"DINGO_BARK_OPERATOR_CERTIFICATE_FINGERPRINTS"`
+	// BarkOperatorClientCommonNames lists the client certificate common
+	// names that may call Bark's database service, admitted only from a
+	// certificate the client CA verified whose subject is the common name
+	// alone and whose extended key usage explicitly includes client
+	// authentication. Unlike a fingerprint it survives the certificate's
+	// renewal, so it suits a private CA that issues the operator's client
+	// certificates. Empty (the default) adds nothing; with both lists empty
+	// the service stays open to anonymous callers.
+	BarkOperatorClientCommonNames []string `yaml:"barkOperatorClientCommonNames" envconfig:"DINGO_BARK_OPERATOR_CLIENT_COMMON_NAMES"`
 	// BarkLifecycleEnabled explicitly mounts Bark's remote node lifecycle
 	// service. It defaults to false.
 	BarkLifecycleEnabled bool `yaml:"barkLifecycleEnabled" envconfig:"DINGO_BARK_LIFECYCLE_ENABLED"`
@@ -1204,6 +1278,15 @@ type Config struct {
 	// BarkEventPublishEnabled additionally lets EventService accept Publish
 	// and PublishBatch. It requires BarkEventEnabled and defaults to false.
 	BarkEventPublishEnabled bool `yaml:"barkEventPublishEnabled" envconfig:"DINGO_BARK_EVENT_PUBLISH_ENABLED"`
+	// BarkEventPublishOperatorCertificateFingerprints and
+	// BarkEventPublishOperatorClientCommonNames limit Publish and
+	// PublishBatch, once BarkEventPublishEnabled accepts them, to the
+	// client certificates they name, as BarkOperatorCertificateFingerprints
+	// and BarkOperatorClientCommonNames do for the database service.
+	// Subscriptions and schema calls stay open. Both empty (the default)
+	// leaves publishing open to anonymous callers.
+	BarkEventPublishOperatorCertificateFingerprints []string `yaml:"barkEventPublishOperatorCertificateFingerprints" envconfig:"DINGO_BARK_EVENT_PUBLISH_OPERATOR_CERTIFICATE_FINGERPRINTS"`
+	BarkEventPublishOperatorClientCommonNames       []string `yaml:"barkEventPublishOperatorClientCommonNames" envconfig:"DINGO_BARK_EVENT_PUBLISH_OPERATOR_CLIENT_COMMON_NAMES"`
 	// BarkMaxRequestBytes bounds each Connect request message Bark reads,
 	// compressed and decompressed. The default is DefaultBarkMaxRequestBytes
 	// and zero is unlimited; a negative value is rejected.
@@ -1229,16 +1312,28 @@ type Config struct {
 	BarkEventSources []BarkEventSource `yaml:"barkEventSources" ignored:"true"`
 	// BarkLifecycleOperatorCertificateFingerprints pins the client
 	// certificates, as hex SHA-256 of their DER bytes, that may call Bark's
-	// lifecycle service. Empty (the default) leaves it open to anonymous
-	// callers.
+	// lifecycle service. Empty (the default), with no client common names
+	// either, leaves it open to anonymous callers.
 	BarkLifecycleOperatorCertificateFingerprints []string `yaml:"barkLifecycleOperatorCertificateFingerprints" envconfig:"DINGO_BARK_LIFECYCLE_OPERATOR_CERTIFICATE_FINGERPRINTS"`
-	CORSAllowedOrigins                           []string `yaml:"corsAllowedOrigins"                           envconfig:"DINGO_CORS_ALLOWED_ORIGINS"`
+	// BarkLifecycleOperatorClientCommonNames lists the client certificate
+	// common names that may call Bark's lifecycle service, as
+	// BarkOperatorClientCommonNames does for the database service.
+	BarkLifecycleOperatorClientCommonNames []string `yaml:"barkLifecycleOperatorClientCommonNames" envconfig:"DINGO_BARK_LIFECYCLE_OPERATOR_CLIENT_COMMON_NAMES"`
+	CORSAllowedOrigins                     []string `yaml:"corsAllowedOrigins"                           envconfig:"DINGO_CORS_ALLOWED_ORIGINS"`
 	// MetricsBindAddr is the interface used by the unauthenticated
 	// Prometheus listener. It defaults to loopback independently of
 	// BindAddr; operators must set this field explicitly to expose
 	// metrics on a wildcard or remote-scrape address.
 	MetricsBindAddr string `yaml:"metricsBindAddr" envconfig:"DINGO_METRICS_BIND_ADDR"`
 	MetricsPort     uint   `yaml:"metricsPort"                                                                                                     split_words:"true"`
+	// LeaderScheduleEndpoint serves GET /leader/schedule on the metrics
+	// listener: the leader schedules this block producer has persisted for
+	// its own pools. A future schedule tells anyone who can read it when the
+	// producer forges, so it is off by default and the metrics listener must
+	// stay private while it is on. It needs a non-zero MetricsPort. With
+	// several chains, only the first one's metrics listener exists, so only
+	// its schedules are served.
+	LeaderScheduleEndpoint bool `yaml:"leaderScheduleEndpoint"                       envconfig:"DINGO_LEADER_SCHEDULE_ENDPOINT"`
 	// MetricsAuthToken is ignored; metrics requests do not require authentication.
 	MetricsAuthToken string `yaml:"metricsAuthToken" envconfig:"DINGO_METRICS_AUTH_TOKEN"`
 	// DebugBindAddr is the interface used by the unauthenticated pprof
@@ -1518,10 +1613,19 @@ type Config struct {
 	// against the system roots for the address's host name (SSL_CERT_FILE
 	// and SSL_CERT_DIR select a private CA on Unix).
 	ShelleyKESAgentServerSPKISHA256 string `yaml:"shelleyKesAgentServerSpkiSha256"  envconfig:"SHELLEY_KES_AGENT_SERVER_SPKI_SHA256"`
+	// ShelleyKESAgentCAFile is an optional PEM bundle of the CAs that may
+	// sign the remote agent's server certificate, verified for the
+	// address's host name in place of the system roots. With
+	// ShelleyKESAgentServerSPKISHA256 also set, the agent must pass both.
+	// The bundle and the client certificate and key are read again for a
+	// new session whenever they change on disk, so they rotate without a
+	// restart.
+	ShelleyKESAgentCAFile string `yaml:"shelleyKesAgentCaFile" envconfig:"SHELLEY_KES_AGENT_CA_FILE"`
 	// ShelleyKESAgentPlaintext runs the remote agent link over plain TCP,
 	// for setups where something else secures it, such as a service mesh
 	// sidecar. The agent's counterpart is kes_agent.attested_plaintext. A
-	// server pin and a client certificate need TLS, so it takes neither.
+	// server pin, a server CA and a client certificate need TLS, so it takes
+	// none of them.
 	ShelleyKESAgentPlaintext bool `yaml:"shelleyKesAgentPlaintext"         envconfig:"SHELLEY_KES_AGENT_PLAINTEXT"`
 	// ShelleyKESAgentProfile names the remote agent profile this pool signs
 	// for, sent when the agent admits a session. An agent that serves
@@ -2410,6 +2514,25 @@ type MithrilConfig struct {
 	Server MithrilServerConfig `yaml:"server"`
 }
 
+// DefaultMithrilConfig returns the Mithril settings a node starts from.
+// Enabled is false.
+func DefaultMithrilConfig() MithrilConfig {
+	return MithrilConfig{
+		WindowChunks:       DefaultMithrilWindowChunks,
+		BatchChunks:        DefaultMithrilBatchChunks,
+		DownloadWorkers:    DefaultMithrilDownloadWorkers,
+		MinGapChunks:       DefaultMithrilMinGapChunks,
+		CheckInterval:      DefaultMithrilCheckInterval,
+		RetryBackoff:       DefaultMithrilRetryBackoff,
+		Backend:            "v2",
+		CleanupAfterLoad:   true,
+		VerifyCertificates: true,
+		Server: MithrilServerConfig{
+			Port: DefaultMithrilServerPort,
+		},
+	}
+}
+
 // MithrilServerConfig holds configuration for producing Mithril snapshot
 // artifacts and serving them over HTTP. All endpoints accept anonymous requests.
 type MithrilServerConfig struct {
@@ -2621,10 +2744,14 @@ func newDefaultConfig() *Config {
 		BarkPort:                            0,
 		BarkHost:                            "",
 		BarkClientCAFilePath:                "",
+		BarkTlsCertFilePath:                 "",
+		BarkTlsKeyFilePath:                  "",
 		BarkOperatorCertificateFingerprints: nil,
+		BarkOperatorClientCommonNames:       nil,
 		BarkLifecycleEnabled:                false,
 		BarkMaxRequestBytes:                 DefaultBarkMaxRequestBytes,
 		BarkLifecycleOperatorCertificateFingerprints: nil,
+		BarkLifecycleOperatorClientCommonNames:       nil,
 		CORSAllowedOrigins:                           []string{"*"},
 		Topology:                                     "",
 		TlsCertFilePath:                              "",
@@ -2642,6 +2769,7 @@ func newDefaultConfig() *Config {
 		BackfillBatchSize: 200,
 		// CIP-50 default L (feature disabled by default via PledgeLeverageEnabled)
 		PledgeLeverage: 100,
+		PluginStore:    PluginStoreConfig{Dir: DefaultPluginDir},
 		// Cache configuration defaults
 		Cache: DefaultCacheConfig(),
 		// Chainsync configuration defaults
@@ -2662,22 +2790,7 @@ func newDefaultConfig() *Config {
 		// KES configuration defaults (mainnet values)
 		SlotsPerKESPeriod: 129600, // 1.5 days at 1 second per slot
 		MaxKESEvolutions:  62,     // 2^6 - 2 for KES depth 6
-		// Mithril defaults
-		Mithril: MithrilConfig{
-			Enabled:            false,
-			WindowChunks:       DefaultMithrilWindowChunks,
-			BatchChunks:        DefaultMithrilBatchChunks,
-			DownloadWorkers:    DefaultMithrilDownloadWorkers,
-			MinGapChunks:       DefaultMithrilMinGapChunks,
-			CheckInterval:      DefaultMithrilCheckInterval,
-			RetryBackoff:       DefaultMithrilRetryBackoff,
-			Backend:            "v2",
-			CleanupAfterLoad:   true,
-			VerifyCertificates: true,
-			Server: MithrilServerConfig{
-				Port: DefaultMithrilServerPort,
-			},
-		},
+		Mithril:           DefaultMithrilConfig(),
 		// Database lifecycle defaults
 		DatabaseLifecycle: DatabaseLifecycleConfig{
 			SnapshotEveryNEpochs:   1,
@@ -2809,6 +2922,22 @@ func cloneConfig(cfg *Config) *Config {
 	clone.BarkLifecycleOperatorCertificateFingerprints = append(
 		[]string(nil),
 		cfg.BarkLifecycleOperatorCertificateFingerprints...,
+	)
+	clone.BarkOperatorClientCommonNames = append(
+		[]string(nil),
+		cfg.BarkOperatorClientCommonNames...,
+	)
+	clone.BarkLifecycleOperatorClientCommonNames = append(
+		[]string(nil),
+		cfg.BarkLifecycleOperatorClientCommonNames...,
+	)
+	clone.BarkEventPublishOperatorCertificateFingerprints = append(
+		[]string(nil),
+		cfg.BarkEventPublishOperatorCertificateFingerprints...,
+	)
+	clone.BarkEventPublishOperatorClientCommonNames = append(
+		[]string(nil),
+		cfg.BarkEventPublishOperatorClientCommonNames...,
 	)
 	clone.CORSAllowedOrigins = append([]string(nil), cfg.CORSAllowedOrigins...)
 	clone.BarkEventSources = nil
@@ -3563,6 +3692,7 @@ type BlockProducerPool struct {
 	ShelleyKESAgentClientCertFile   string   `yaml:"shelleyKesAgentClientCertFile"`
 	ShelleyKESAgentClientKeyFile    string   `yaml:"shelleyKesAgentClientKeyFile"`
 	ShelleyKESAgentServerSPKISHA256 string   `yaml:"shelleyKesAgentServerSpkiSha256"`
+	ShelleyKESAgentCAFile           string   `yaml:"shelleyKesAgentCaFile"`
 	ShelleyKESAgentAddresses        []string `yaml:"shelleyKesAgentAddresses"`
 	ShelleyKESAgentPlaintext        bool     `yaml:"shelleyKesAgentPlaintext"`
 	ShelleyKESAgentProfile          string   `yaml:"shelleyKesAgentProfile"`
@@ -3578,6 +3708,7 @@ func (p *BlockProducerPool) isZero() bool {
 		p.ShelleyKESAgentClientCertFile == "" &&
 		p.ShelleyKESAgentClientKeyFile == "" &&
 		p.ShelleyKESAgentServerSPKISHA256 == "" &&
+		p.ShelleyKESAgentCAFile == "" &&
 		len(p.ShelleyKESAgentAddresses) == 0 &&
 		!p.ShelleyKESAgentPlaintext &&
 		p.ShelleyKESAgentProfile == "" &&
@@ -3629,6 +3760,7 @@ func (c *Config) singlePool() BlockProducerPool {
 		ShelleyKESAgentClientCertFile:   c.ShelleyKESAgentClientCertFile,
 		ShelleyKESAgentClientKeyFile:    c.ShelleyKESAgentClientKeyFile,
 		ShelleyKESAgentServerSPKISHA256: c.ShelleyKESAgentServerSPKISHA256,
+		ShelleyKESAgentCAFile:           c.ShelleyKESAgentCAFile,
 		ShelleyKESAgentAddresses:        c.ShelleyKESAgentAddresses,
 		ShelleyKESAgentPlaintext:        c.ShelleyKESAgentPlaintext,
 		ShelleyKESAgentProfile:          c.ShelleyKESAgentProfile,

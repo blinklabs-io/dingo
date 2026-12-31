@@ -18,15 +18,18 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"fmt"
 	"slices"
 	"strings"
 )
 
 // dictionary is a table that holds each distinct value of a key column once
-// and names it by an integer id. A dictionary row is never deleted, and ids
-// are resolved inside the caller's transaction and never cached across it, so
-// a rollback cannot leave a stale id behind.
+// and names it by an integer id. Ids are resolved inside the caller's
+// transaction. A dictionary whose rows are never updated or deleted may name
+// a cache, which keeps ids across transactions once they are committed (see
+// id_cache.go); a dictionary whose rows can be deleted, such as the datum
+// dictionary, names none, so its ids are never kept past the transaction.
 type dictionary struct {
 	// name labels the dictionary's statements; table and column name the
 	// dictionary table and its unique key column.
@@ -40,6 +43,9 @@ type dictionary struct {
 	// the key holding the SHA-256 of the whole key, on which its unique key
 	// is: MySQL keys a BLOB only by a prefix. The writer fills it.
 	mysqlHashColumn string
+	// cache returns the store's cache of this dictionary's ids, or is nil
+	// for a dictionary that must not be cached.
+	cache func(*Store) *idCache[string]
 }
 
 var (
@@ -47,10 +53,12 @@ var (
 		name: "Address", table: "address", column: "address",
 		insertColumns: "address", insertRow: "(?)",
 		mysqlHashColumn: "address_hash",
+		cache:           func(s *Store) *idCache[string] { return s.addressIDs },
 	}
 	credentialDictionary = dictionary{
 		name: "Credential", table: "credential", column: "hash",
 		insertColumns: "hash", insertRow: "(?)",
+		cache: func(s *Store) *idCache[string] { return s.credentialIDs },
 	}
 	// datumDictionary adds an unrevealed datum row for a hash no transaction
 	// has revealed yet: an empty raw_datum, which no revealed datum has. A
@@ -67,10 +75,11 @@ var (
 func ensureAddresses(
 	ctx context.Context,
 	db queryer,
+	s *Store,
 	all [][]byte,
 	parameterLimit int,
 ) (map[string]int64, error) {
-	return addressDictionary.ensure(ctx, db, all, parameterLimit)
+	return addressDictionary.ensure(ctx, db, s, all, parameterLimit)
 }
 
 // dictionaryKeyPrefixBytes is the longest prefix a MySQL blob key indexes.
@@ -80,9 +89,13 @@ const dictionaryKeyPrefixBytes = 255
 // missing. It resolves the distinct keys with chunked selects, inserts the
 // missing ones in key order and resolves those again. A key that has no row
 // after its insert is an error when the value is longer than a key prefix.
+// With a store whose cache this dictionary names, a key committed earlier is
+// answered from the cache; ids resolved here are cached once the transaction
+// commits.
 func (d dictionary) ensure(
 	ctx context.Context,
 	db queryer,
+	s *Store,
 	all [][]byte,
 	parameterLimit int,
 ) (map[string]int64, error) {
@@ -97,17 +110,40 @@ func (d dictionary) ensure(
 			keys = append(keys, key)
 		}
 	}
+	var cache *idCache[string]
+	if s != nil && d.cache != nil {
+		cache = d.cache(s)
+	}
+	tx, _ := unwrapQueryer(db).(*sql.Tx)
+	_, plainDB := unwrapQueryer(db).(*sql.DB)
+	cacheable := cache != nil && (tx != nil || plainDB)
 	ids := make(map[string]int64, len(keys))
-	if err := d.resolve(ctx, db, keys, ids, parameterLimit, false); err != nil {
+	uncached := keys
+	if cacheable {
+		uncached = make([][]byte, 0, len(keys))
+		for _, key := range keys {
+			if id, ok := cache.get(tx, string(key)); ok {
+				ids[string(key)] = id
+				continue
+			}
+			uncached = append(uncached, key)
+		}
+	}
+	if err := d.resolve(
+		ctx, db, uncached, ids, parameterLimit, false,
+	); err != nil {
 		return nil, err
 	}
 	var missing [][]byte
-	for _, key := range keys {
+	for _, key := range uncached {
 		if _, ok := ids[string(key)]; !ok {
 			missing = append(missing, key)
 		}
 	}
 	if len(missing) == 0 {
+		if cacheable {
+			d.stage(cache, tx, uncached, ids)
+		}
 		return ids, nil
 	}
 	// Writers that insert overlapping keys must take the unique key's locks
@@ -141,7 +177,25 @@ func (d dictionary) ensure(
 			)
 		}
 	}
+	if cacheable {
+		d.stage(cache, tx, uncached, ids)
+	}
 	return ids, nil
+}
+
+// stage records the ids this call resolved in tx's pending set, which the
+// store publishes when tx commits.
+func (d dictionary) stage(
+	cache *idCache[string],
+	tx *sql.Tx,
+	keys [][]byte,
+	ids map[string]int64,
+) {
+	for _, key := range keys {
+		if id, ok := ids[string(key)]; ok {
+			cache.stage(tx, string(key), id)
+		}
+	}
 }
 
 func (d dictionary) resolve(
@@ -236,6 +290,7 @@ func (d dictionary) insert(
 func resolveAddressRows(
 	ctx context.Context,
 	db queryer,
+	s *Store,
 	rows [][]any,
 	parameterLimit int,
 ) ([][]any, error) {
@@ -244,7 +299,7 @@ func resolveAddressRows(
 		address, _ := row[1].([]byte)
 		addresses = append(addresses, address)
 	}
-	ids, err := ensureAddresses(ctx, db, addresses, parameterLimit)
+	ids, err := ensureAddresses(ctx, db, s, addresses, parameterLimit)
 	if err != nil {
 		return nil, err
 	}
@@ -265,6 +320,7 @@ func resolveAddressRows(
 func resolveCredentialRows(
 	ctx context.Context,
 	db queryer,
+	s *Store,
 	rows [][]any,
 	parameterLimit int,
 ) ([][]any, error) {
@@ -274,7 +330,7 @@ func resolveCredentialRows(
 		staking, _ := row[2].([]byte)
 		hashes = append(hashes, payment, staking)
 	}
-	ids, err := credentialDictionary.ensure(ctx, db, hashes, parameterLimit)
+	ids, err := credentialDictionary.ensure(ctx, db, s, hashes, parameterLimit)
 	if err != nil {
 		return nil, err
 	}

@@ -22,6 +22,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -33,6 +34,7 @@ import (
 
 	"github.com/blinklabs-io/bursa"
 	"github.com/blinklabs-io/bursa/kesagent/wire"
+	"github.com/blinklabs-io/dingo/internal/tlsutil"
 )
 
 const (
@@ -91,20 +93,33 @@ type RemoteConfig struct {
 	// ClientCertFile and ClientKeyFile are this node's TLS client
 	// certificate and key, which the agent can authenticate. They are
 	// optional and set as a pair; without them no client certificate is
-	// sent, and the agent decides whether to accept the session.
+	// sent, and the agent decides whether to accept the session. They are
+	// read by NewRemoteClient, which fails if they do not load, and read
+	// again for a later dial whenever either changes on disk, so a renewed
+	// certificate is used from the next session on; a change that fails to
+	// load is logged and the previous pair stays in use.
 	ClientCertFile string
 	ClientKeyFile  string
 	// ServerSPKISHA256 is the optional hex SHA-256 of the agent's TLS server
-	// certificate SubjectPublicKeyInfo. When set, the agent is authenticated
-	// by this pin instead of a certificate authority or host name. When
-	// empty, the agent's certificate is verified with standard x509 against
-	// the system roots for the address's host name; on Unix, SSL_CERT_FILE
-	// and SSL_CERT_DIR point those roots at a private CA.
+	// certificate SubjectPublicKeyInfo. When set without ServerCAFile, the
+	// agent is authenticated by this pin instead of a certificate authority
+	// or host name. When both are empty, the agent's certificate is verified
+	// with standard x509 against the system roots for the address's host
+	// name; on Unix, SSL_CERT_FILE and SSL_CERT_DIR point those roots at a
+	// private CA.
 	ServerSPKISHA256 string
+	// ServerCAFile is an optional PEM bundle of the CAs that may sign the
+	// agent's server certificate, verified for the address's host name in
+	// place of the system roots. With ServerSPKISHA256 also set, the agent
+	// must pass both checks. Like the client certificate, it is read by
+	// NewRemoteClient and again for a later dial whenever it changes, so a
+	// bundle holding both an outgoing and an incoming CA carries the agent
+	// across a CA rotation without a restart.
+	ServerCAFile string
 	// Plaintext runs the same frames over plain TCP instead of TLS, for
 	// setups where something else secures the link, such as a service mesh
-	// sidecar. It cannot be combined with a pin or a client certificate,
-	// which need TLS.
+	// sidecar. It cannot be combined with a pin, a server CA or a client
+	// certificate, which need TLS.
 	Plaintext bool
 	// Profile names the agent profile this node signs for, sent in the
 	// admission request. An agent that serves several pools on one listener
@@ -173,8 +188,12 @@ type RemoteClient struct {
 	cfg    RemoteConfig
 	logger *slog.Logger
 	// tlsConfig is nil over plain TCP; pin is nil without a server pin.
-	tlsConfig *tls.Config
-	pin       []byte
+	// clientCert and serverCAs, nil when not configured, hold the files
+	// each dial's copy of tlsConfig is completed from.
+	tlsConfig  *tls.Config
+	pin        []byte
+	clientCert *tlsutil.Reloader[*tls.Certificate]
+	serverCAs  *tlsutil.Reloader[*x509.CertPool]
 
 	// turn is held by the one caller using the connection: a sign, or a
 	// dial and admission. It is a channel so a sign can wait for it within
@@ -214,8 +233,8 @@ type RemoteClient struct {
 // and a metrics scrape call, starts a background dial.
 const checkReadyDialInterval = 30 * time.Second
 
-// NewRemoteClient validates cfg and loads the client certificate. It does not
-// dial: the first Prepare, CheckReady or Sign does.
+// NewRemoteClient validates cfg and loads the client certificate and server
+// CA bundle. It does not dial: the first Prepare, CheckReady or Sign does.
 func NewRemoteClient(cfg RemoteConfig) (*RemoteClient, error) {
 	if cfg.Address == "" {
 		return nil, errors.New("kesagent: remote agent address is required")
@@ -258,11 +277,15 @@ func NewRemoteClient(cfg RemoteConfig) (*RemoteClient, error) {
 			"kesagent: remote agent client certificate and key must be set together",
 		)
 	}
-	var certs []tls.Certificate
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
+	}
+	var clientCert *tlsutil.Reloader[*tls.Certificate]
 	if cfg.ClientCertFile != "" {
-		cert, err := tls.LoadX509KeyPair(
+		clientCert, err = tlsutil.NewKeyPairReloader(
 			cfg.ClientCertFile,
 			cfg.ClientKeyFile,
+			cfg.Logger,
 		)
 		if err != nil {
 			return nil, fmt.Errorf(
@@ -270,7 +293,18 @@ func NewRemoteClient(cfg RemoteConfig) (*RemoteClient, error) {
 				err,
 			)
 		}
-		certs = []tls.Certificate{cert}
+	}
+	var serverCAs *tlsutil.Reloader[*x509.CertPool]
+	if cfg.ServerCAFile != "" {
+		serverCAs, err = tlsutil.NewCertPoolReloader(
+			"KES agent server CA bundle",
+			cfg.ServerCAFile,
+			nil,
+			cfg.Logger,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("kesagent: load server CA: %w", err)
+		}
 	}
 	if cfg.HelloTimeout <= 0 {
 		cfg.HelloTimeout = DefaultHelloTimeout
@@ -281,14 +315,13 @@ func NewRemoteClient(cfg RemoteConfig) (*RemoteClient, error) {
 	if cfg.SessionFreshFor <= 0 {
 		cfg.SessionFreshFor = DefaultSessionFreshFor
 	}
-	if cfg.Logger == nil {
-		cfg.Logger = slog.Default()
-	}
 	c := &RemoteClient{
-		cfg:    cfg,
-		logger: cfg.Logger,
-		pin:    pin,
-		turn:   make(chan struct{}, 1),
+		cfg:        cfg,
+		logger:     cfg.Logger,
+		pin:        pin,
+		clientCert: clientCert,
+		serverCAs:  serverCAs,
+		turn:       make(chan struct{}, 1),
 
 		admitClock: time.Now,
 	}
@@ -299,22 +332,35 @@ func NewRemoteClient(cfg RemoteConfig) (*RemoteClient, error) {
 		"KES agent link: "+remoteTransportName(cfg, pin),
 		"component", "kesagent",
 		"address", cfg.Address,
-		"client_certificate", len(certs) != 0,
+		"client_certificate", clientCert != nil,
 	)
 	if !cfg.Plaintext {
 		c.tlsConfig = &tls.Config{
 			MinVersion:       tls.VersionTLS13,
-			Certificates:     certs,
 			VerifyConnection: c.verifyServerPin,
 		}
-		if pin != nil {
+		if pin != nil && serverCAs == nil {
 			// The agent is authenticated by its pinned server key in
 			// VerifyConnection, not by a certificate authority or host
-			// name. Without a pin the standard x509 verification runs.
+			// name. Without a pin, or with a server CA, the standard x509
+			// verification runs.
 			c.tlsConfig.InsecureSkipVerify = true //nolint:gosec // replaced by the SPKI pin
 		}
 	}
 	return c, nil
+}
+
+// dialTLSConfig is the TLS configuration for one dial: tlsConfig with the
+// client certificate and server CAs as they are on disk now.
+func (c *RemoteClient) dialTLSConfig() *tls.Config {
+	cfg := c.tlsConfig.Clone()
+	if c.clientCert != nil {
+		cfg.Certificates = []tls.Certificate{*c.clientCert.Get()}
+	}
+	if c.serverCAs != nil {
+		cfg.RootCAs = c.serverCAs.Get()
+	}
+	return cfg
 }
 
 // remoteTransportName describes the link's transport for the startup log.
@@ -322,6 +368,10 @@ func remoteTransportName(cfg RemoteConfig, pin []byte) string {
 	switch {
 	case cfg.Plaintext:
 		return "plain TCP"
+	case cfg.ServerCAFile != "" && pin != nil:
+		return "TLS, verified by the configured CA and pinned server key"
+	case cfg.ServerCAFile != "":
+		return "TLS, verified by the configured CA"
 	case pin == nil:
 		return "TLS, verified by CA"
 	default:
@@ -330,15 +380,17 @@ func remoteTransportName(cfg RemoteConfig, pin []byte) string {
 }
 
 // remoteTransportPin returns the server pin, nil when there is none. It
-// refuses only combinations that cannot work: a pin or a client certificate
-// over plain TCP, where there is no TLS to carry them.
+// refuses only combinations that cannot work: a pin, a server CA or a client
+// certificate over plain TCP, where there is no TLS to carry them.
 func remoteTransportPin(cfg RemoteConfig) ([]byte, error) {
 	pinned := strings.TrimSpace(cfg.ServerSPKISHA256) != ""
 	if cfg.Plaintext {
-		if pinned || cfg.ClientCertFile != "" || cfg.ClientKeyFile != "" {
+		if pinned || cfg.ServerCAFile != "" || cfg.ClientCertFile != "" ||
+			cfg.ClientKeyFile != "" {
 			return nil, errors.New(
-				"kesagent: a server pin and a client certificate need TLS; " +
-					"a plain TCP remote agent link cannot carry them",
+				"kesagent: a server pin, a server CA and a client " +
+					"certificate need TLS; a plain TCP remote agent link " +
+					"cannot carry them",
 			)
 		}
 		return nil, nil
@@ -688,7 +740,7 @@ func (c *RemoteClient) admitOnce(
 	} else {
 		raw, err = (&tls.Dialer{
 			NetDialer: &net.Dialer{},
-			Config:    c.tlsConfig,
+			Config:    c.dialTLSConfig(),
 		}).DialContext(ctx, "tcp", c.cfg.Address)
 	}
 	if err != nil {

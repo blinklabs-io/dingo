@@ -2016,10 +2016,11 @@ type MetadataStore interface {
 
 	// AccountLastWitnessSlots returns, per requested credential, the greatest
 	// witnessing added_slot <= maxSlot across the stake-witnessing certificate
-	// tables and reward-withdrawal history. Withdrawal history includes
-	// account_withdrawal_witness (which preserves zero-amount withdrawals) and
-	// legacy account_reward_delta rows where withdrawal = TRUE — together with
-	// the certificate tables, this is the CIP-0163 witness set. The result is
+	// tables and reward-withdrawal history. Withdrawal history is the
+	// account_reward_delta rows where withdrawal = TRUE, one per withdrawal
+	// with zero-amount ones included, and account_withdrawal_witness rows —
+	// together with the certificate tables, this is the CIP-0163 witness set.
+	// The result is
 	// keyed by StakeCredentialRef.MapKey(); a credential with no witness <=
 	// maxSlot is absent from the map. Used by the ledger's rollback expiration
 	// recomputation to find each affected account's surviving witness slot.
@@ -2032,8 +2033,8 @@ type MetadataStore interface {
 	// AccountsWitnessedAfterSlot returns the distinct reward-account
 	// credentials with a stake-witnessing certificate OR a reward withdrawal
 	// at added_slot > slot — the CIP-0163 rollback affected set. Withdrawals
-	// come from account_withdrawal_witness (including zero-amount withdrawals)
-	// and legacy account_reward_delta withdrawal rows. Callers must invoke it
+	// come from account_reward_delta withdrawal rows (zero-amount ones
+	// included) and account_withdrawal_witness rows. Callers must invoke it
 	// before deleting rolled-back certificate, withdrawal-witness, and
 	// reward-delta rows, since those are exactly the rows it inspects.
 	AccountsWitnessedAfterSlot(
@@ -2681,8 +2682,11 @@ type MetadataStore interface {
 	// GetPoolsRetiringAtEpoch returns the pools whose effective retirement
 	// (the latest retirement not cancelled by a later re-registration, as of
 	// the boundary slot) takes effect at the given epoch, along with the
-	// reward account and deposit from their active registration. Used to apply
-	// POOLREAP deposit refunds at the epoch boundary.
+	// reward account and deposit from their latest registration, a
+	// re-registration still waiting for the boundary included. Used to apply
+	// POOLREAP deposit refunds at the epoch boundary; from the Dijkstra era the
+	// refund's reward account is that of the registration in effect in the
+	// ended epoch, from GetPoolRegistrationsEffectiveForEpoch.
 	GetPoolsRetiringAtEpoch(
 		epoch uint64,
 		boundarySlot uint64,
@@ -3268,11 +3272,11 @@ type MetadataStore interface {
 	// CountScripts returns the number of stored scripts.
 	CountScripts(txn types.Txn) (int, error)
 
-	// GetScriptRedeemers returns the redeemers that executed a script in
-	// chain order (oldest first, or newest first when descending). API
-	// storage mode only, and only for transactions applied after the
-	// redeemer_script index existed. A limit of zero or less applies no
-	// limit.
+	// GetScriptRedeemers returns the redeemers that executed a script,
+	// vote and propose redeemers excluded as Blockfrost does, in chain order (oldest
+	// first, or newest first when descending). API storage mode only, and
+	// only for transactions applied after the redeemer_script index
+	// existed. A limit of zero or less applies no limit.
 	GetScriptRedeemers(
 		hash lcommon.ScriptHash,
 		limit int,
@@ -3282,7 +3286,7 @@ type MetadataStore interface {
 	) ([]models.ScriptRedeemerRef, error)
 
 	// CountScriptRedeemers returns the number of redeemers that executed a
-	// script.
+	// script, vote and propose redeemers excluded.
 	CountScriptRedeemers(hash lcommon.ScriptHash, txn types.Txn) (int, error)
 
 	// GetScriptReferenceUtxos returns the live UTxOs carrying the script as a

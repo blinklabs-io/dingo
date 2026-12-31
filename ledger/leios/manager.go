@@ -467,6 +467,13 @@ type announcementRecord struct {
 	// Only an authenticated arrival outlives a discard; see
 	// retainDiscardedArrivalLocked.
 	arrivalAuthenticated bool
+	// votesFrom is when votes for the announcement may first be cast, three
+	// header periods into its slot. It is zero when the timing could not be
+	// resolved, or when no timing providers are configured.
+	votesFrom time.Time
+	// relayUntil is when votes for the announcement stop being relayed (see
+	// voteRelayUntil). It is set together with votesFrom.
+	relayUntil time.Time
 	// headerSeq is the chain-mutation sequence number of the header
 	// admission that armed this announcement, or zero when it was armed
 	// from the apply-path backstop rather than the ordered header stream.
@@ -520,6 +527,21 @@ type pendingPrototypeVote struct {
 	connKey string
 	vote    lcommon.LeiosPrototypeVote
 	seenAt  time.Time
+	// repeatConn and repeatAt are the latest arrival of an identical copy.
+	repeatConn string
+	repeatAt   time.Time
+}
+
+// arrival returns the connection and time the queued vote is judged by, given
+// when its window opens. Copies are judged separately: when the first came too
+// early to be accepted, a later one that did not still counts. A zero opens
+// selects the first copy, so ask again once the opening is known.
+func (p pendingPrototypeVote) arrival(opens time.Time) (string, time.Time) {
+	if !p.repeatAt.IsZero() && voteArrivedTooEarly(p.seenAt, opens) &&
+		!voteArrivedTooEarly(p.repeatAt, opens) {
+		return p.repeatConn, p.repeatAt
+	}
+	return p.connKey, p.seenAt
 }
 
 type acquiredEbRecord struct {
@@ -632,6 +654,9 @@ type VoteManager struct {
 	// vote window to open, guarded by mu. A timer fires at most once, and
 	// only while its entry is still present, so stopping clears the map.
 	scheduledVotes map[lcommon.Blake2b256]scheduledVote
+	// heldVotes holds, per announcement, the verified peer votes that arrived
+	// before its vote window opened, guarded by mu; see holdVote.
+	heldVotes map[lcommon.Blake2b256]*heldVoteBatch
 	// voteWindows holds the window-end accounting of each announcement armed
 	// while its vote window was open, guarded by mu; see voteWindowRecord.
 	// Bounded by voteWindowMaxEntries and pruned with voteStoreTTL.
@@ -790,6 +815,7 @@ func NewVoteManager(cfg VoteManagerConfig) (*VoteManager, error) {
 		keyProofDomain:         cfg.KeyProofDomain,
 		slotProvider:           cfg.SlotProvider,
 		scheduledVotes:         make(map[lcommon.Blake2b256]scheduledVote),
+		heldVotes:              make(map[lcommon.Blake2b256]*heldVoteBatch),
 		voteWindows:            make(map[lcommon.Blake2b256]*voteWindowRecord),
 		certifyByDeadlineSlots: certifyByDeadlineSlots,
 		certificationGap:       cfg.CertificationGap,
@@ -904,6 +930,9 @@ func (m *VoteManager) stopLocked() {
 		v.timer.Stop()
 	}
 	m.scheduledVotes = make(map[lcommon.Blake2b256]scheduledVote)
+	for rbHash := range m.heldVotes {
+		m.cancelHeldVotesLocked(rbHash)
+	}
 	m.stopVoteWindowsLocked()
 	if m.cancel != nil {
 		m.cancel()
@@ -1987,7 +2016,14 @@ func (m *VoteManager) resolveOnChainKeys(
 	pubs := make([]*bls12381.G2Affine, len(pools))
 	errs := make([]error, len(pools))
 	parallelFor(len(pools), func(i int) {
-		pubs[i], errs[i] = verifiedLeiosKey(raw[pools[i]], m.keyProofDomain)
+		key := raw[pools[i]]
+		if key != nil && len(key.PossessionProof) == 0 {
+			// A key from a snapshot import: its proof was checked when it
+			// was registered and the ledger state does not keep it.
+			pubs[i], errs[i] = trustedLeiosKey(key)
+			return
+		}
+		pubs[i], errs[i] = verifiedLeiosKey(key, m.keyProofDomain)
 	})
 	for i, poolHashHex := range pools {
 		if errs[i] != nil {
@@ -2128,6 +2164,16 @@ func (m *VoteManager) reserveIncomingVoteVerification(
 		}
 		return false, nil
 	}
+	if held, ok := m.heldVoteLocked(id); ok {
+		m.mu.Unlock()
+		if held.resolved.ebHash != vote.ebHash {
+			return false, fmt.Errorf(
+				"%w for a vote awaiting its window",
+				errVoteEquivocation,
+			)
+		}
+		return false, nil
+	}
 	m.pruneExpiredLocked(now)
 	if droppedAt, ok := m.keylessSeatDrops[id]; ok &&
 		now.Sub(droppedAt) < voteStoreTTL {
@@ -2168,15 +2214,21 @@ func (m *VoteManager) reserveIncomingVoteVerification(
 }
 
 // creditVerifiedVote returns the per-peer verification unit of a prototype
-// or CIP-0164 vote that verified and was stored by insertVote. Such a vote's
-// slot comes from an observed announcement and each vote id is stored at most
-// once per voteStoreTTL, so one connection's refunds are bounded by the
-// committee size times the announcements in the window. The process-wide unit
-// is kept. Legacy votes name their own slot and are never credited.
+// or CIP-0164 vote that verified and was stored by insertVote, or held for its
+// vote window to open. Such a vote's slot comes from an observed announcement
+// and each vote id is stored at most once per voteStoreTTL, so one
+// connection's refunds are bounded by the committee size times the
+// announcements in the window. The process-wide unit is kept. Legacy votes
+// name their own slot and are never credited.
 func (m *VoteManager) creditVerifiedVote(vote resolvedVote) {
-	id := lcommon.LeiosVoteId{SlotNo: vote.slotNo, VoterId: vote.voterId}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.creditVerifiedVoteLocked(vote)
+}
+
+// creditVerifiedVoteLocked is creditVerifiedVote for callers that hold mu.
+func (m *VoteManager) creditVerifiedVoteLocked(vote resolvedVote) {
+	id := lcommon.LeiosVoteId{SlotNo: vote.slotNo, VoterId: vote.voterId}
 	inFlight, ok := m.voteVerificationsInFlight[id]
 	if !ok || inFlight.ebHash != vote.ebHash {
 		return
@@ -2340,6 +2392,7 @@ func (m *VoteManager) HandleLegacyVote(
 		entry.tau,
 		lcommon.Blake2b256{},
 		nil,
+		nil,
 	)
 	return nil
 }
@@ -2361,10 +2414,11 @@ func (m *VoteManager) HandlePrototypeVote(
 			err,
 		)
 	}
+	receivedAt := time.Now()
 	m.mu.Lock()
 	record, ok := m.announcements[vote.AnnouncingRbHash]
 	if !ok {
-		m.queuePrototypeVoteLocked(connKey, vote)
+		m.queuePrototypeVoteLocked(connKey, vote, receivedAt)
 	}
 	m.mu.Unlock()
 	if !ok {
@@ -2375,14 +2429,25 @@ func (m *VoteManager) HandlePrototypeVote(
 		)
 		return nil
 	}
-	return m.handleResolvedPrototypeVote(connKey, vote, record)
+	return m.handleResolvedPrototypeVote(pendingPrototypeVote{
+		connKey: connKey,
+		vote:    vote,
+		seenAt:  receivedAt,
+	}, record)
 }
 
+// handleResolvedPrototypeVote validates a vote whose announcement is known. It
+// is judged by when it reached this node, which for a queued vote is before its
+// announcement was armed (see pendingPrototypeVote.arrival). A vote that
+// arrived more than voteClockSkew before its window opens is rejected, and any
+// other vote that verifies before then is held until it opens (see holdVote),
+// as the Haskell node does (checkLeiosVotes, VoteState.addVote).
 func (m *VoteManager) handleResolvedPrototypeVote(
-	connKey string,
-	vote lcommon.LeiosPrototypeVote,
+	received pendingPrototypeVote,
 	record announcementRecord,
 ) error {
+	vote := received.vote
+	connKey, receivedAt := received.arrival(record.votesFrom)
 	resolved := resolvedVote{
 		slotNo:    record.slot,
 		ebHash:    record.ebHash,
@@ -2400,6 +2465,13 @@ func (m *VoteManager) handleResolvedPrototypeVote(
 			err,
 		)
 	}
+	if voteArrivedTooEarly(receivedAt, record.votesFrom) {
+		return m.rejectIncomingVote(connKey, "too_early", resolved,
+			voteTooEarlyError(receivedAt, record.votesFrom))
+	}
+	m.mu.Lock()
+	lifecycle := m.lifecycle
+	m.mu.Unlock()
 	reserved, err := m.reserveIncomingVoteVerification(connKey, resolved)
 	if err != nil {
 		return m.rejectIncomingVote(connKey, "admission", resolved, err)
@@ -2408,6 +2480,23 @@ func (m *VoteManager) handleResolvedPrototypeVote(
 		return nil
 	}
 	defer m.releaseIncomingVoteVerification(resolved)
+	if record.votesFrom.IsZero() && m.voteTimingConfigured() {
+		// Resolving reads the protocol parameters, so it is done only for a
+		// vote admitted to the verification budget. Relaying a vote without
+		// knowing its window could break the peers' timing rule.
+		record, err = m.retryVoteWindow(vote.AnnouncingRbHash, record)
+		if err != nil {
+			m.rejectVote("timing", resolved, err)
+			return nil
+		}
+		// Without the opening, arrival could not tell an early copy from a
+		// timely one.
+		connKey, receivedAt = received.arrival(record.votesFrom)
+		if voteArrivedTooEarly(receivedAt, record.votesFrom) {
+			return m.rejectIncomingVote(connKey, "too_early", resolved,
+				voteTooEarlyError(receivedAt, record.votesFrom))
+		}
+	}
 	entry, err := m.committeeAndParamsForEpoch(record.epoch)
 	if err != nil {
 		m.rejectVote(
@@ -2440,29 +2529,21 @@ func (m *VoteManager) handleResolvedPrototypeVote(
 	); err != nil {
 		return m.rejectIncomingVote(connKey, "signature", resolved, err)
 	}
-	const verified = true
-	inserted := m.insertVote(
-		connKey,
-		resolved,
-		record.epoch,
-		committee,
-		member,
-		verified,
-		entry.tau,
-		vote.AnnouncingRbHash,
-		nil,
-	)
-	// Re-diffuse a newly accepted peer vote the same way a locally emitted
-	// one is diffused. insertVote's dedup/equivocation gate above means this
-	// fires exactly once per distinct vote, so a relay forwards it to its
-	// other peers instead of stopping it at the connection that delivered
-	// it, without re-broadcasting a resubmission or an equivocation attempt.
-	if inserted {
+	accepted := heldVote{
+		connKey:    connKey,
+		vote:       vote,
+		resolved:   resolved,
+		epoch:      record.epoch,
+		committee:  committee,
+		member:     member,
+		tau:        entry.tau,
+		relayUntil: record.relayUntil,
+	}
+	if m.holdVote(accepted, record.votesFrom, lifecycle) {
+		return nil
+	}
+	if m.acceptPeerVote(accepted) {
 		m.creditVerifiedVote(resolved)
-		m.eventBus.Publish(VoteReceivedEventType, event.NewEvent(
-			VoteReceivedEventType,
-			VoteReceivedEvent{Vote: vote, OriginConnKey: connKey},
-		))
 	}
 	return nil
 }
@@ -2470,6 +2551,7 @@ func (m *VoteManager) handleResolvedPrototypeVote(
 func (m *VoteManager) queuePrototypeVoteLocked(
 	connKey string,
 	vote lcommon.LeiosPrototypeVote,
+	receivedAt time.Time,
 ) {
 	now := time.Now()
 	// Reject a resubmission before pruning: pruning scans all retained
@@ -2479,9 +2561,12 @@ func (m *VoteManager) queuePrototypeVoteLocked(
 	// candidate pruning keeps is unexpired, so no second check is needed.
 	cutoff := now.Add(-voteStoreTTL)
 	queued := m.pendingVotes[vote.AnnouncingRbHash][vote.VoterId]
-	for _, candidate := range queued {
+	for i, candidate := range queued {
 		if !candidate.seenAt.Before(cutoff) &&
 			slices.Equal(candidate.vote.VoteSignature, vote.VoteSignature) {
+			if receivedAt.After(queued[i].repeatAt) {
+				queued[i].repeatConn, queued[i].repeatAt = connKey, receivedAt
+			}
 			return
 		}
 	}
@@ -2545,7 +2630,7 @@ func (m *VoteManager) queuePrototypeVoteLocked(
 	byVoter[vote.VoterId] = append(candidates, pendingPrototypeVote{
 		connKey: connKey,
 		vote:    copyVote,
-		seenAt:  now,
+		seenAt:  receivedAt,
 	})
 	m.pendingVoteCount++
 	m.pendingVoteCountByConn[connKey]++
@@ -2624,7 +2709,7 @@ func (m *VoteManager) prunePrototypeStateLocked(now time.Time) {
 	m.pruneVoteWindowsLocked(cutoff)
 	for rbHash, record := range m.announcements {
 		if record.seenAt.Before(cutoff) {
-			m.cancelLocalVoteTimerLocked(rbHash)
+			m.cancelAnnouncementTimersLocked(rbHash)
 			delete(m.announcements, rbHash)
 			delete(m.validatedAnnouncements, rbHash)
 			delete(m.votedAnnouncements, rbHash)
@@ -2669,16 +2754,18 @@ func (m *VoteManager) prunePrototypeStateLocked(now time.Time) {
 	}
 }
 
-// cancelLocalVoteTimerLocked stops the scheduled vote of an announcement
-// that left the manager's state. A timer that already fired finds its entry
-// gone and casts nothing. Callers must hold mu.
-func (m *VoteManager) cancelLocalVoteTimerLocked(
+// cancelAnnouncementTimersLocked stops the scheduled vote of an announcement
+// that left the manager's state, and discards the peer votes held for its
+// window. A timer that already fired finds its entry gone and casts or relays
+// nothing. Callers must hold mu.
+func (m *VoteManager) cancelAnnouncementTimersLocked(
 	rbHash lcommon.Blake2b256,
 ) {
 	if scheduled, ok := m.scheduledVotes[rbHash]; ok {
 		scheduled.timer.Stop()
 		delete(m.scheduledVotes, rbHash)
 	}
+	m.cancelHeldVotesLocked(rbHash)
 }
 
 // insertVote stores a validated vote, updates the endorser block tally,
@@ -2693,6 +2780,7 @@ func (m *VoteManager) insertVote(
 	tau *big.Rat,
 	announcingRbHash lcommon.Blake2b256,
 	expectedVoting *votingConfigurationSnapshot,
+	heldBatch *heldVoteBatch,
 ) bool {
 	var (
 		wire lcommon.LeiosVote
@@ -2712,6 +2800,10 @@ func (m *VoteManager) insertVote(
 	}
 
 	m.mu.Lock()
+	if heldBatch != nil && m.heldVotes[announcingRbHash] != heldBatch {
+		m.mu.Unlock()
+		return false
+	}
 	// Read the clock under the lock: the vote deadline below must hold at
 	// the commit, not before waiting for the lock.
 	now := time.Now()
@@ -3785,7 +3877,7 @@ func (m *VoteManager) commitLocalVote(
 	}
 	inserted := m.insertVote(
 		"", vote, record.epoch, plan.entry.committee, candidate.member, true,
-		plan.entry.tau, plan.rbHash, snapshot,
+		plan.entry.tau, plan.rbHash, snapshot, nil,
 	)
 	if inserted {
 		if m.metrics != nil {
@@ -3800,11 +3892,14 @@ func (m *VoteManager) commitLocalVote(
 		)
 		m.eventBus.Publish(VoteEmittedEventType, event.NewEvent(
 			VoteEmittedEventType,
-			VoteEmittedEvent{Vote: lcommon.LeiosPrototypeVote{
-				AnnouncingRbHash: plan.rbHash,
-				VoterId:          voterId,
-				VoteSignature:    sig,
-			}},
+			VoteEmittedEvent{
+				Vote: lcommon.LeiosPrototypeVote{
+					AnnouncingRbHash: plan.rbHash,
+					VoterId:          voterId,
+					VoteSignature:    sig,
+				},
+				RelayUntil: voteRelayUntil(plan.deadline),
+			},
 		))
 	} else if snapshot.rejection != "" {
 		m.noteVoteNotEmitted(snapshot.rejection)
@@ -4132,7 +4227,7 @@ func (m *VoteManager) handleChainHeaderInvalidation(
 		}
 		delete(m.announcements, rbHash)
 		m.retainDiscardedArrivalLocked(rbHash, record)
-		m.cancelLocalVoteTimerLocked(rbHash)
+		m.cancelAnnouncementTimersLocked(rbHash)
 		delete(m.validatedAnnouncements, rbHash)
 		delete(m.votedAnnouncements, rbHash)
 		m.removePendingAnnouncementLocked(rbHash)
@@ -4578,6 +4673,10 @@ func (m *VoteManager) armAnnouncement(
 		slot: slot, epoch: epoch, issuer: issuer, ebHash: ebHash,
 		seenAt: seenAt, arrivedAt: arrivedAt, headerSeq: headerSeq,
 		arrivalAuthenticated: authenticated,
+		votesFrom:            window.opens,
+	}
+	if !window.opens.IsZero() {
+		record.relayUntil = voteRelayUntil(window.deadline)
 	}
 	m.mu.Lock()
 	m.prunePrototypeStateLocked(record.seenAt)
@@ -4607,6 +4706,10 @@ func (m *VoteManager) armAnnouncement(
 		if record.issuer == (lcommon.PoolKeyHash{}) {
 			record.issuer = existing.issuer
 		}
+		if record.votesFrom.IsZero() {
+			record.votesFrom = existing.votesFrom
+			record.relayUntil = existing.relayUntil
+		}
 	}
 	m.announcements[rbHash] = record
 	if windowOpen {
@@ -4623,8 +4726,7 @@ func (m *VoteManager) armAnnouncement(
 	for _, candidates := range pendingMap {
 		for _, pending := range candidates {
 			if err := m.handleResolvedPrototypeVote(
-				pending.connKey,
-				pending.vote,
+				pending,
 				record,
 			); err != nil {
 				m.logger.Debug(
@@ -4675,7 +4777,7 @@ func (m *VoteManager) handleEpochTransition(
 	}
 	for rbHash, record := range m.announcements {
 		if record.epoch < keepFrom {
-			m.cancelLocalVoteTimerLocked(rbHash)
+			m.cancelAnnouncementTimersLocked(rbHash)
 			delete(m.announcements, rbHash)
 			delete(m.validatedAnnouncements, rbHash)
 			delete(m.votedAnnouncements, rbHash)
@@ -4808,7 +4910,7 @@ func (m *VoteManager) handleRollback(evt chain.ChainRollbackEvent) {
 		if _, protected := protectedRbs[rbHash]; protected {
 			continue
 		}
-		m.cancelLocalVoteTimerLocked(rbHash)
+		m.cancelAnnouncementTimersLocked(rbHash)
 		delete(m.announcements, rbHash)
 		m.retainDiscardedArrivalLocked(rbHash, record)
 		delete(m.validatedAnnouncements, rbHash)

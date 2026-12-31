@@ -25,6 +25,8 @@ import (
 	"sync"
 	"time"
 
+	connhandshake "github.com/blinklabs-io/dingo/internal/handshake"
+	"github.com/blinklabs-io/dingo/internal/ntnprofile"
 	"github.com/blinklabs-io/dingo/internal/test/devnet/experiment"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -295,12 +297,6 @@ func (o *ChainObservers) session(
 	if o.nodeToClient && filepath.IsAbs(ep.Address) {
 		network = "unix"
 	}
-	rawConn, err := dialer.DialContext(ctx, network, ep.Address)
-	if err != nil {
-		return false, fmt.Errorf("dial %s: %w", ep.Address, err)
-	}
-	stop := context.AfterFunc(ctx, func() { _ = rawConn.Close() })
-	defer stop()
 
 	rollForward := func(
 		_ chainsync.CallbackContext,
@@ -398,45 +394,64 @@ func (o *ChainObservers) session(
 		return nil
 	}
 
-	conn, err := ouroboros.NewConnection(
-		ouroboros.WithConnection(rawConn),
-		ouroboros.WithNetworkMagic(o.magic),
-		ouroboros.WithNodeToNode(!o.nodeToClient),
-		// A session outlives many blocks, so it needs keep-alive to stay
-		// up through the quiet stretches the scenario creates when it
-		// stops a producer.
-		ouroboros.WithKeepAlive(!o.nodeToClient),
-		ouroboros.WithChainSyncConfig(chainsync.NewConfig(
-			chainsync.WithAwaitReplyFunc(
-				func(_ chainsync.CallbackContext) error {
-					if !o.nodeToClient {
-						return nil
-					}
-					if err := o.record(ep.Name, session, "chain.await_reply", time.Now(), chain.Snapshot().Tip); err != nil {
-						return err
-					}
-					o.readyMu.Lock()
-					defer o.readyMu.Unlock()
-					if !o.selectedAtTip[ep.Name] {
-						o.selectedAtTip[ep.Name] = true
-						if len(o.selectedAtTip) == len(o.endpoints) {
-							close(o.selectedReady)
-						}
-					}
+	chainSyncConfig, err := chainsync.NewConfig(
+		chainsync.WithAwaitReplyFunc(
+			func(_ chainsync.CallbackContext) error {
+				if !o.nodeToClient {
 					return nil
-				},
-			),
-			chainsync.WithRollForwardFunc(rollForward),
-			chainsync.WithRollBackwardFunc(rollBackward),
-			chainsync.WithIntersectFoundFunc(intersectFound),
-		)),
+				}
+				if err := o.record(ep.Name, session, "chain.await_reply", time.Now(), chain.Snapshot().Tip); err != nil {
+					return err
+				}
+				o.readyMu.Lock()
+				defer o.readyMu.Unlock()
+				if !o.selectedAtTip[ep.Name] {
+					o.selectedAtTip[ep.Name] = true
+					if len(o.selectedAtTip) == len(o.endpoints) {
+						close(o.selectedReady)
+					}
+				}
+				return nil
+			},
+		),
+		chainsync.WithRollForwardFunc(rollForward),
+		chainsync.WithRollBackwardFunc(rollBackward),
+		chainsync.WithIntersectFoundFunc(intersectFound),
 	)
 	if err != nil {
-		_ = rawConn.Close()
 		return false, fmt.Errorf(
-			"ouroboros handshake with %s: %w", ep.Name, err,
+			"observer %s: chain-sync config: %w",
+			ep.Name,
+			err,
 		)
 	}
+
+	options := []ouroboros.ConnectionOptionFunc{
+		ouroboros.WithNetworkMagic(o.magic),
+		ouroboros.WithNodeToNode(!o.nodeToClient),
+		ouroboros.WithKeepAlive(!o.nodeToClient),
+		ouroboros.WithChainSyncConfig(chainSyncConfig),
+	}
+	var retryOptions func(error) []ouroboros.ConnectionOptionFunc
+	if !o.nodeToClient {
+		profile := ntnprofile.NodeToNodeProfile{NetworkMagic: o.magic}
+		retryOptions = profile.RetryOptions
+	}
+	conn, rawConn, err := connhandshake.Dial(ctx,
+		func(ctx context.Context) (net.Conn, error) {
+			return dialer.DialContext(ctx, network, ep.Address)
+		}, options, retryOptions,
+	)
+	if err != nil {
+		return false, fmt.Errorf(
+			"ouroboros handshake with %s: %w",
+			ep.Name,
+			err,
+		)
+	}
+	stop := context.AfterFunc(ctx, func() { _ = rawConn.Close() })
+	defer stop()
+
 	defer conn.Close(context.WithoutCancel(ctx)) //nolint:errcheck
 
 	cs := conn.ChainSync()

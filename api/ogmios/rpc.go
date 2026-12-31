@@ -17,6 +17,7 @@ package ogmios
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/blinklabs-io/dingo/internal/tracing"
@@ -172,19 +173,33 @@ func (s session) resolve(
 			"field 'method' must be present and be a string",
 		)
 	}
-	if s.methods[*method] == nil {
+	// Ogmios hands any method naming a ledger state or network query to its
+	// query parser, which checks the envelope first and then answers an
+	// unknown name itself (Ogmios/App/Protocol.hs, Ogmios/Data/Json/Query.hs).
+	query := strings.Contains(*method, "queryLedgerState") ||
+		strings.Contains(*method, "queryNetwork")
+	if s.methods[*method] == nil && !query {
 		return "", invalidRequest(
 			"unknown method in 'method' (beware names are case-sensitive)",
 		)
 	}
-	if _, ok := fields["jsonrpc"]; !ok {
+	// Ogmios reads the version as an optional field, so null counts as absent.
+	if raw, ok := fields["jsonrpc"]; !ok || string(raw) == "null" {
 		return "", invalidRequest("missing required field 'jsonrpc'")
 	}
 	var version string
 	if json.Unmarshal(fields["jsonrpc"], &version) != nil || version != "2.0" {
 		return "", invalidRequest(
-			"invalid value for field 'jsonrpc', expected 2.0",
+			"invalid value for field 'jsonrpc': should be '2.0'",
 		)
+	}
+	if s.methods[*method] == nil {
+		if !strings.HasPrefix(*method, "query") {
+			return "", invalidRequest(
+				"invalid value for field 'method': should be 'queryLedgerState'",
+			)
+		}
+		return "", invalidRequest("Error in $.params: unknown query name")
 	}
 	return *method, nil
 }

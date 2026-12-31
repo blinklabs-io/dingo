@@ -178,8 +178,25 @@ func validImmutableChunkStartingAt(
 	prev common.Blake2b256,
 ) (map[string][]byte, [][]byte) {
 	t.Helper()
+	return validImmutableChunkWithTxs(
+		t, lastSlot, count, firstNumber, prev, nil,
+	)
+}
+
+// validImmutableChunkWithTxs is validImmutableChunkStartingAt whose block i
+// carries the transaction bodies txs returns for it, each with an empty
+// witness set. A nil txs leaves every block empty.
+func validImmutableChunkWithTxs(
+	t *testing.T,
+	lastSlot uint64,
+	count int,
+	firstNumber uint64,
+	prev common.Blake2b256,
+	txs func(i int) []cbor.RawMessage,
+) (map[string][]byte, [][]byte) {
+	t.Helper()
 	makeBlock := func(
-		blockNumber, blockSlot uint64, prevHash common.Blake2b256,
+		i int, blockNumber, blockSlot uint64, prevHash common.Blake2b256,
 	) ([]byte, []byte) {
 		header := shelley.ShelleyBlockHeader{
 			Body: shelley.ShelleyBlockHeaderBody{
@@ -192,8 +209,16 @@ func validImmutableChunkStartingAt(
 		}
 		headerCbor, err := cbor.Encode(header)
 		require.NoError(t, err)
+		bodies := []any{}
+		witnesses := []any{}
+		if txs != nil {
+			for _, body := range txs(i) {
+				bodies = append(bodies, body)
+				witnesses = append(witnesses, map[uint]any{})
+			}
+		}
 		blockCbor, err := cbor.Encode([]any{
-			cbor.RawMessage(headerCbor), []any{}, []any{}, map[uint]any{},
+			cbor.RawMessage(headerCbor), bodies, witnesses, map[uint]any{},
 		})
 		require.NoError(t, err)
 		blockHash := common.Blake2b256Hash(headerCbor)
@@ -211,7 +236,7 @@ func validImmutableChunkStartingAt(
 		// #nosec G115 -- count is a small test constant
 		blockSlot := lastSlot - uint64(count-1-i)
 		// #nosec G115 -- count is a small test constant
-		block, hash := makeBlock(firstNumber+uint64(i), blockSlot, prev)
+		block, hash := makeBlock(i, firstNumber+uint64(i), blockSlot, prev)
 		base := i * 56
 		// #nosec G115 -- small test offsets
 		primary = binary.BigEndian.AppendUint32(primary, uint32(base))
@@ -513,6 +538,9 @@ type v2FixtureOptions struct {
 	// nine, so chunks never share a slot) immutable file num holds instead of
 	// two. Zero gives an empty chunk.
 	blocksPerChunk func(num uint64) int
+	// blockTxs, with validAllImmutables, gives block i of immutable file num
+	// the transaction bodies it returns.
+	blockTxs func(num uint64, i int) []cbor.RawMessage
 	// chunkSlots, with validAllImmutables, lays files out the way the
 	// ImmutableDB does, chunkSlots slots each: file num ends at slot
 	// (num+1)*chunkSlots-1, so slot/chunkSlots is the file number. It must
@@ -563,7 +591,9 @@ type v2Fixture struct {
 	immutableGate func()
 	// immutableServe, when set, runs on each immutable archive request with
 	// the requested file number before the response is written, so a test can
-	// delay a chosen chunk. Set it before the first request.
+	// delay a chosen chunk. Set it before the first request, or with
+	// immutableMu held: a run cancels the downloads it no longer needs and
+	// does not wait for their handlers.
 	immutableServe func(num uint64)
 	// immutableRequests records the file number of every immutable archive
 	// request, in arrival order.
@@ -685,8 +715,14 @@ func newV2Fixture(t *testing.T, opts v2FixtureOptions) *v2Fixture {
 					lastSlot = (num+1)*opts.chunkSlots - 1
 				}
 				var hashes [][]byte
-				files, hashes = validImmutableChunk(
-					t, lastSlot, count, chainPrev,
+				var txs func(int) []cbor.RawMessage
+				if opts.blockTxs != nil {
+					txs = func(i int) []cbor.RawMessage {
+						return opts.blockTxs(num, i)
+					}
+				}
+				files, hashes = validImmutableChunkWithTxs(
+					t, lastSlot, count, 1, chainPrev, txs,
 				)
 				if len(hashes) > 0 {
 					blockHash = hashes[len(hashes)-1]
@@ -1066,9 +1102,10 @@ func newV2Fixture(t *testing.T, opts v2FixtureOptions) *v2Fixture {
 				fixture.immutableRequests = append(
 					fixture.immutableRequests, num,
 				)
+				serve := fixture.immutableServe
 				fixture.immutableMu.Unlock()
-				if fixture.immutableServe != nil {
-					fixture.immutableServe(num)
+				if serve != nil {
+					serve(num)
 				}
 				if fixture.immutableGate != nil {
 					fixture.immutableGate()

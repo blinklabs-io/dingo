@@ -106,20 +106,37 @@ func seedLiveStakeFixtureWithPledge(
 	pkh := lcommon.PoolKeyHash(lcommon.NewBlake2b224(poolKeyHash))
 	stakingKey := make([]byte, 28)
 	copy(stakingKey, poolKeyHash)
+	return seedLiveStakeFixtureRegistration(t, db, &models.PoolRegistration{
+		PoolKeyHash: pkh.Bytes(),
+		VrfKeyHash:  vrfKeyHash,
+		AddedSlot:   slot,
+		Pledge:      dbtypes.Uint64(pledge),
+		Cost:        dbtypes.Uint64(cost),
+		Owners: []models.PoolRegistrationOwner{
+			{KeyHash: stakingKey},
+		},
+	}, stake)
+}
+
+// seedLiveStakeFixtureRegistration is seedLiveStakeFixture for a given
+// registration, whose first owner is the pool's one delegator.
+func seedLiveStakeFixtureRegistration(
+	t *testing.T,
+	db *database.Database,
+	reg *models.PoolRegistration,
+	stake uint64,
+) lcommon.PoolKeyHash {
+	t.Helper()
+	pkh := lcommon.PoolKeyHash(lcommon.NewBlake2b224(reg.PoolKeyHash))
+	poolKeyHash := reg.PoolKeyHash
+	vrfKeyHash := reg.VrfKeyHash
+	slot := reg.AddedSlot
+	stakingKey := reg.Owners[0].KeyHash
 	require.NoError(t, fxImportPool(t, db,
 		context.Background(),
 		nil,
 		&models.Pool{PoolKeyHash: pkh.Bytes(), VrfKeyHash: vrfKeyHash},
-		&models.PoolRegistration{
-			PoolKeyHash: pkh.Bytes(),
-			VrfKeyHash:  vrfKeyHash,
-			AddedSlot:   slot,
-			Pledge:      dbtypes.Uint64(pledge),
-			Cost:        dbtypes.Uint64(cost),
-			Owners: []models.PoolRegistrationOwner{
-				{KeyHash: stakingKey},
-			},
-		},
+		reg,
 	))
 	require.NoError(
 		t,

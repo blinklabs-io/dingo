@@ -799,6 +799,57 @@ func (ls *LedgerState) CheckTxExUnits(
 	return nil
 }
 
+// MaxRefScriptSizePerTx returns the per-transaction reference-script limit
+// the current era's ledger validation applies to a transaction of txEraId:
+// Conway's fixed limit, or Dijkstra's protocol parameter. It reports false
+// for a transaction of any other era, an era before Conway, when the current
+// era has no transaction validator or Dijkstra validation is skipped, and for
+// parameters of an unexpected type, so the ledger reports those itself.
+func (ls *LedgerState) MaxRefScriptSizePerTx(txEraId uint) (uint64, bool) {
+	consensusState, tipState := ls.loadStateSnapshots()
+	validationEra := consensusState.currentEra
+	if txEraId != validationEra.Id {
+		return 0, false
+	}
+	// With the tip on an epoch's last slot, the admission session ticks into
+	// the next epoch and validates with its parameters, which may raise the
+	// limit or begin a new era. Only the published ones are known here, so
+	// the ledger rule decides.
+	next := txValidationSnapshot{
+		tipPoint:         tipState.currentTip.Point,
+		currentEpochInfo: consensusState.currentEpoch,
+	}
+	next.referenceSlot = next.nextLedgerSlot()
+	if nextLedgerSlotOpensEpoch(next) {
+		return 0, false
+	}
+	if validationEra.ValidateTxFunc == nil ||
+		ls.skipDijkstraTxValidation(validationEra.Id) {
+		return 0, false
+	}
+	switch validationEra.Id {
+	case conway.EraIdConway:
+		pp, ok := consensusState.currentPParams.(*conway.ConwayProtocolParameters)
+		if ok && pp != nil {
+			return conway.MaxRefScriptSizePerTx, true
+		}
+	case dijkstra.EraIdDijkstra:
+		switch pp := consensusState.currentPParams.(type) {
+		case *dijkstra.DijkstraProtocolParameters:
+			if pp != nil {
+				return uint64(pp.MaxRefScriptSizePerTx), true
+			}
+		case *conway.ConwayProtocolParameters:
+			// Dijkstra's rule applies Conway's fixed limit to Conway
+			// parameters.
+			if pp != nil {
+				return conway.MaxRefScriptSizePerTx, true
+			}
+		}
+	}
+	return 0, false
+}
+
 // typedNilExUnitsPParams reports whether pparams is a nil pointer of a type
 // an ExUnitsTooBigUTxO rule accepts.
 func typedNilExUnitsPParams(pparams lcommon.ProtocolParameters) bool {

@@ -24,6 +24,7 @@ import (
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/ledger/alonzo"
+	"github.com/blinklabs-io/gouroboros/ledger/babbage"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
@@ -100,6 +101,11 @@ func TestLocalTxSubmissionRejectReason_ConwayCertsAndGovWire(t *testing.T) {
 	)
 	guardrail := bytes.Repeat([]byte{0x11}, 28)
 	expiredMember := ledgerTestCredential(lcommon.CredentialTypeAddrKeyHash, 0x12)
+	govActionID := lcommon.GovActionId{
+		TransactionId: lcommon.NewBlake2b256(bytes.Repeat([]byte{0x13}, 32)),
+		GovActionIdx:  2,
+	}
+	govActionIDWire := []any{bytes.Repeat([]byte{0x13}, 32), 2}
 
 	tests := map[string]struct {
 		cause    error
@@ -274,6 +280,76 @@ func TestLocalTxSubmissionRejectReason_ConwayCertsAndGovWire(t *testing.T) {
 			expected: ledgerTestGov(14, []any{
 				[]any{3, bytes.Repeat([]byte{0x0b}, 28)},
 			}),
+		},
+		"vote on unknown governance action": {
+			cause: conway.UnknownGovActionIdError{
+				ActionIds: []lcommon.GovActionId{govActionID},
+			},
+			// GovActionsDoNotExist (0): NonEmpty GovActionId.
+			expected: ledgerTestGov(0, []any{govActionIDWire}),
+		},
+		"stake pool voting restriction": {
+			cause: conway.StakePoolVotingRestrictionError{
+				VoterId:  lcommon.PoolKeyHash(pool),
+				ActionId: govActionID,
+			},
+			// DisallowedVoters (5): NonEmpty (Voter, GovActionId).
+			expected: ledgerTestGov(5, []any{
+				[]any{[]any{4, pool[:]}, govActionIDWire},
+			}),
+		},
+		"committee voting restriction": {
+			cause: conway.CCVotingRestrictionError{
+				Voter: lcommon.Voter{
+					Type: lcommon.VoterTypeConstitutionalCommitteeHotScriptHash,
+					Hash: ledgerTestHash28(0x0c),
+				},
+				VoterId:  ledgerTestHash28(0x0c),
+				ActionId: govActionID,
+			},
+			// DisallowedVoters (5): NonEmpty (Voter, GovActionId).
+			expected: ledgerTestGov(5, []any{
+				[]any{
+					[]any{1, bytes.Repeat([]byte{0x0c}, 28)},
+					govActionIDWire,
+				},
+			}),
+		},
+		"vote on expired governance action": {
+			cause: conway.VotingOnExpiredGovActionError{
+				Voter: lcommon.Voter{
+					Type: lcommon.VoterTypeDRepKeyHash,
+					Hash: ledgerTestHash28(0x0a),
+				},
+				ActionId: govActionID,
+			},
+			// VotingOnExpiredGovAction (9): NonEmpty (Voter, GovActionId).
+			expected: ledgerTestGov(9, []any{
+				[]any{
+					[]any{2, bytes.Repeat([]byte{0x0a}, 28)},
+					govActionIDWire,
+				},
+			}),
+		},
+		"pool retirement wrong epoch": {
+			cause: shelley.StakePoolRetirementWrongEpochError{
+				PoolKeyHash:  lcommon.PoolKeyHash(pool),
+				Supplied:     11,
+				CurrentEpoch: 11,
+				LimitEpoch:   29,
+			},
+			// StakePoolRetirementWrongEpochPOOL (1): the current epoch, the
+			// supplied epoch and the last epoch allowed.
+			expected: ledgerTestPool(1, 11, 11, 29),
+		},
+		"pool metadata hash too big": {
+			cause: shelley.PoolMetadataHashTooBigError{
+				PoolKeyHash: lcommon.PoolKeyHash(pool),
+				Supplied:    33,
+				Max:         32,
+			},
+			// PoolMedataHashTooBig (5): the pool and the hash size.
+			expected: ledgerTestPool(5, pool[:], 33),
 		},
 		"unknown pool voter": {
 			cause: conway.UnknownVoterError{Voter: lcommon.Voter{
@@ -688,7 +764,8 @@ func TestLocalTxSubmissionRejectReason_ConwayProposalFailuresWire(
 
 // UTXOW reports a missing redeemer as [(PlutusPurpose AsItem, ScriptHash)]
 // at 10 and supplemental datums as the rejected then the accepted hashes at
-// 12; UTXO reports collateral holding tokens with its value at 15.
+// 12; UTXO reports collateral holding tokens with its value at 15 and
+// collateral at an address not locked by a key with its UTxO at 13.
 func TestLocalTxSubmissionRejectReason_ConwayWitnessAndCollateralWire(
 	t *testing.T,
 ) {
@@ -701,6 +778,12 @@ func TestLocalTxSubmissionRejectReason_ConwayWitnessAndCollateralWire(
 	assets := lcommon.NewMultiAsset(map[lcommon.Blake2b224]map[cbor.ByteString]lcommon.MultiAssetTypeOutput{
 		policy: {cbor.NewByteString([]byte("tok")): big.NewInt(3)},
 	})
+	scriptOutCbor, err := cbor.Encode([]any{
+		append([]byte{0x70}, script[:]...), uint64(5_000_000),
+	})
+	require.NoError(t, err)
+	scriptOut, err := babbage.NewBabbageTransactionOutputFromCbor(scriptOutCbor)
+	require.NoError(t, err)
 	tests := map[string]struct {
 		cause    error
 		expected any
@@ -830,6 +913,19 @@ func TestLocalTxSubmissionRejectReason_ConwayWitnessAndCollateralWire(
 				Err:   alonzo.CollateralContainsNonAdaError{},
 			},
 			expected: ledgerTestUtxo(15, []any{7_000_000, &assets}),
+		},
+		"collateral at a script address": {
+			cause: &eras.ScriptsNotPaidError{
+				Utxos: []lcommon.Utxo{{
+					Id:     ledgerTestTxIn(0x03, 1),
+					Output: scriptOut,
+				}},
+				Err: errors.New("collateral input must be key-locked"),
+			},
+			// ScriptsNotPaidUTxO (13): the collateral UTxO by input.
+			expected: ledgerTestUtxo(13, ledgerTestRawMap(t,
+				ledgerTestTxInWire(0x03, 1), cbor.RawMessage(scriptOutCbor),
+			)),
 		},
 	}
 	for name, tc := range tests {

@@ -807,6 +807,37 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		{
+			name: "bark tls cert without key",
+			modify: func(c *Config) {
+				c.BarkTlsCertFilePath = "/certs/bark.crt"
+			},
+			wantErr: "barkTlsCertFilePath and barkTlsKeyFilePath must both be set",
+		},
+		{
+			name: "bark tls key without cert",
+			modify: func(c *Config) {
+				c.BarkTlsKeyFilePath = "/certs/bark.key"
+			},
+			wantErr: "barkTlsCertFilePath and barkTlsKeyFilePath must both be set",
+		},
+		{
+			// The shared pair does not complete a half-set Bark pair.
+			name: "bark tls cert without key beside a shared pair",
+			modify: func(c *Config) {
+				c.TlsCertFilePath = "/certs/tls.crt"
+				c.TlsKeyFilePath = "/certs/tls.key"
+				c.BarkTlsCertFilePath = "/certs/bark.crt"
+			},
+			wantErr: "barkTlsCertFilePath and barkTlsKeyFilePath must both be set",
+		},
+		{
+			name: "bark tls cert and key together",
+			modify: func(c *Config) {
+				c.BarkTlsCertFilePath = "/certs/bark.crt"
+				c.BarkTlsKeyFilePath = "/certs/bark.key"
+			},
+		},
+		{
 			name:    "negative mempool capacity",
 			modify:  func(c *Config) { setMempoolSetting(c, "capacity", -1) },
 			wantErr: "invalid plugins.mempool.config.capacity",
@@ -1838,6 +1869,17 @@ func TestValidateDatabaseLifecycleSnapshotCloudDestination(t *testing.T) {
 			name:   "custom external provider scheme",
 			dest:   "backup://bucket/prefix",
 			backup: "backup",
+		},
+		{
+			name:   "development provider registers under its executable's name",
+			dest:   "myplugin://bucket/prefix",
+			backup: "file:///opt/plugins/dingo-plugin-myplugin",
+		},
+		{
+			name:    "development provider does not claim another scheme",
+			dest:    "other://bucket/prefix",
+			backup:  "file:///opt/plugins/dingo-plugin-myplugin",
+			wantErr: "snapshotCloudDestination",
 		},
 		{
 			name:    "typoed scheme",

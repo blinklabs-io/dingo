@@ -29,6 +29,7 @@ import (
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/event"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 )
 
 var errRewardInputEpochUnavailable = errors.New(
@@ -36,8 +37,11 @@ var errRewardInputEpochUnavailable = errors.New(
 )
 
 // PoolRegistrationSnapshotWindow selects the pool registration state frozen
-// by SNAP. Future parameters are adopted after SNAP, including in Dijkstra;
-// only pools being reaped use their future parameters before that point.
+// by SNAP: the registrations in effect in the ended epoch. Future parameters
+// are adopted after SNAP in every era. Through Conway POOLREAP adopts them
+// after SNAP and then reaps, so a reaped pool uses its future parameters. In
+// Dijkstra POOLREAP runs before SNAP and POOLUPDATE adopts them after it, so a
+// reaped pool also uses the registration this window selects.
 func PoolRegistrationSnapshotWindow(
 	evt event.EpochTransitionEvent,
 	previousEpochStartSlot uint64,
@@ -220,13 +224,10 @@ func (m *Manager) prepareSnapshot(
 		})
 	}
 	if resolveAutoVote {
-		if err := m.db.ResolvePoolRewardAccountAutoVotes(
-			ctx,
-			snapshots, txn,
+		if err := m.resolveRewardAccountAutoVotes(
+			ctx, snapshots, distribution, evt, evt.IncomingEraID, txn,
 		); err != nil {
-			return nil, fmt.Errorf(
-				"resolve reward-account auto-votes: %w", err,
-			)
+			return nil, err
 		}
 	}
 	prepared.snapshots = snapshots
@@ -240,6 +241,101 @@ func (m *Manager) prepareSnapshot(
 		SnapshotReady:    true,
 	}
 	return prepared, nil
+}
+
+// resolveRewardAccountAutoVotes freezes the reward-account auto-votes of the
+// mark rows built from distribution. Through Conway the default votes are
+// frozen after POOLREAP adopted the waiting re-registrations, so each pool
+// votes by its latest registration. Dijkstra freezes them at SNAP, before
+// POOLUPDATE adopts those (Dijkstra/Rules/Epoch.hs), so each pool votes by the
+// registration in effect in the ended epoch.
+func (m *Manager) resolveRewardAccountAutoVotes(
+	ctx context.Context,
+	rows []*models.PoolStakeSnapshot,
+	distribution *StakeDistribution,
+	evt event.EpochTransitionEvent,
+	incomingEraID *uint,
+	txn ledgerdb.Txn,
+) error {
+	rewardAccounts, err := m.rewardAccountsBeforePoolUpdate(
+		distribution, evt, incomingEraID, txn,
+	)
+	if err != nil {
+		return fmt.Errorf("resolve snapshot reward accounts: %w", err)
+	}
+	if err := m.db.ResolvePoolRewardAccountAutoVotes(
+		ctx, rows, rewardAccounts, txn,
+	); err != nil {
+		return fmt.Errorf("resolve reward-account auto-votes: %w", err)
+	}
+	return nil
+}
+
+// rewardAccountsBeforePoolUpdate returns the reward account each pool of
+// distribution had in the epoch evt ends, keyed by pool key hash, when
+// Dijkstra rules run at the boundary, and nil otherwise. A pool with no
+// registration in the window, which an import can leave, is absent.
+//
+// incomingEraID is the era whose rules run at the boundary. When it is nil the
+// era comes from the new epoch's row, which the persist phase follows. A
+// genesis or post-Mithril seed crosses no boundary and has no ended epoch.
+func (m *Manager) rewardAccountsBeforePoolUpdate(
+	distribution *StakeDistribution,
+	evt event.EpochTransitionEvent,
+	incomingEraID *uint,
+	txn ledgerdb.Txn,
+) (map[string]models.StakeCredentialRef, error) {
+	if evt.BoundarySlot == 0 || len(distribution.PoolStakes) == 0 {
+		return nil, nil
+	}
+	if incomingEraID == nil {
+		newEpoch, err := m.db.GetEpoch(evt.NewEpoch, txn)
+		if err != nil {
+			return nil, fmt.Errorf("get new epoch %d: %w", evt.NewEpoch, err)
+		}
+		if newEpoch == nil {
+			return nil, nil
+		}
+		incomingEraID = &newEpoch.EraId
+	}
+	if *incomingEraID < dijkstra.EraIdDijkstra {
+		return nil, nil
+	}
+	endedEpoch, err := m.db.GetEpoch(evt.PreviousEpoch, txn)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"get ended epoch %d: %w", evt.PreviousEpoch, err,
+		)
+	}
+	if endedEpoch == nil {
+		return nil, fmt.Errorf("ended epoch %d not found", evt.PreviousEpoch)
+	}
+	poolKeys := make([]lcommon.PoolKeyHash, 0, len(distribution.PoolStakes))
+	for poolKey := range distribution.PoolStakes {
+		poolKeys = append(poolKeys, poolKey)
+	}
+	registrationStartSlot, registrationEpoch := poolRegistrationSnapshotWindow(
+		evt,
+		endedEpoch.StartSlot,
+	)
+	registrations, err := m.db.GetPoolRegistrationsEffectiveForEpoch(
+		poolKeys,
+		registrationStartSlot,
+		registrationEpoch,
+		distribution.Slot,
+		txn,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("get pool registrations: %w", err)
+	}
+	ret := make(map[string]models.StakeCredentialRef, len(registrations))
+	for _, registration := range registrations {
+		ret[string(registration.PoolKeyHash)] = models.StakeCredentialRef{
+			Tag: registration.RewardAccountCredentialTag,
+			Key: registration.RewardAccount,
+		}
+	}
+	return ret, nil
 }
 
 // writePreparedSnapshot writes a prepared snapshot through txn.
@@ -356,8 +452,8 @@ func (m *Manager) snapshotLeiosKeys(
 		return nil, fmt.Errorf("load epochs for Leios key age: %w", err)
 	}
 	for _, registration := range registrations {
-		if len(registration.LeiosKeyPublic) == 0 ||
-			len(registration.LeiosKeyPossessionProof) == 0 {
+		// A key imported from a snapshot has no proof; see GetLeiosKeys.
+		if len(registration.LeiosKeyPublic) == 0 {
 			continue
 		}
 		registrationEpoch, ageKnown := uint64(0), false

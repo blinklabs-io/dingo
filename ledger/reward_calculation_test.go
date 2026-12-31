@@ -3817,6 +3817,34 @@ func TestPrecomputedRewardOutputsRejectDuplicateAccountIdentities(
 	)
 	require.NoError(t, err)
 	require.False(t, ok)
+
+	ok, err = epochengine.PrecomputedRewardOutputsComplete(
+		[]*models.RewardPoolOutput{
+			{
+				PoolKeyHash:       poolA,
+				TotalReward:       90,
+				LeaderReward:      40,
+				MemberRewardTotal: 50,
+			},
+		},
+		[]*models.RewardAccountOutput{
+			{
+				PoolKeyHash: poolA,
+				StakingKey:  accountA,
+				RewardType:  string(rewards.RewardTypeLeader),
+				Amount:      40,
+			},
+			{
+				PoolKeyHash: poolA,
+				StakingKey:  accountA,
+				RewardType:  string(rewards.RewardTypeMember),
+				Amount:      50,
+			},
+		},
+		false,
+	)
+	require.NoError(t, err)
+	require.True(t, ok)
 }
 
 func TestPrecomputedRewardAccountOutputsMatchPoolInputs(t *testing.T) {
@@ -6615,9 +6643,7 @@ func rewardCalcNormalizeAccountOutputs(
 ) []models.RewardAccountOutput {
 	ret := make([]models.RewardAccountOutput, len(outputs))
 	for i, output := range outputs {
-		normalized := *output
-		normalized.ID = 0
-		ret[i] = normalized
+		ret[i] = *output
 	}
 	return ret
 }
@@ -7926,6 +7952,11 @@ func wireDeferredBoundarySnapshot(ls *LedgerState, mgr *snapshot.Manager) {
 	ls.SetDeferredEpochBoundarySnapshotHooks(
 		mgr.DeferEpochBoundaryCapture,
 		mgr.DiscardEpochBoundaryCapture,
+		func(txn ledgerdb.Txn, evt event.EpochTransitionEvent) error {
+			return mgr.ResolveEpochBoundaryCapture(
+				context.Background(), txn, evt,
+			)
+		},
 		func(
 			txn ledgerdb.Txn,
 			evt event.EpochTransitionEvent,

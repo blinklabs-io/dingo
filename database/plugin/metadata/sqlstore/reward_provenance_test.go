@@ -28,7 +28,7 @@ func TestRewardAccountGuardedQueryUsesIndex(t *testing.T) {
 	store := newManagementTestStore(t)
 	rows, err := store.writeDB.Query(`
 EXPLAIN QUERY PLAN
-SELECT staking_key, pool_key_hash, reward_type, id, epoch, credential_tag,
+SELECT staking_key, pool_key_hash, reward_type, epoch, credential_tag,
        amount, spendable, guarded, captured_slot, boundary_slot
 FROM reward_account_output
 WHERE credential_tag = ? AND staking_key = ?

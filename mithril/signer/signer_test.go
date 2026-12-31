@@ -187,6 +187,10 @@ type stubAggregator struct {
 	nextParams        *mithril.ProtocolParameters
 	registeredAtShift uint64
 
+	// entityTypes, when set, are the signed entity types the configuration
+	// that opens this epoch's rounds enables.
+	entityTypes []string
+
 	// era is the Mithril era /status reports; an empty era makes the stub
 	// serve no status, as an aggregator that predates the eras does.
 	era string
@@ -260,6 +264,19 @@ func newStubAggregator(t *testing.T) *stubAggregator {
 			if stub.nextParams != nil {
 				params["/protocol-configuration/"+strconv.Itoa(testEpoch+1)] =
 					*stub.nextParams
+			}
+			if stub.entityTypes != nil &&
+				r.URL.Path == "/protocol-configuration/"+strconv.Itoa(
+					testEpoch-1,
+				) {
+				writeJSON(w, map[string]any{
+					"protocol_parameters":           testParams,
+					"available_signed_entity_types": stub.entityTypes,
+					"cardano_transactions_signing_config": map[string]any{
+						"security_parameter": 100, "step": 30,
+					},
+				})
+				return
 			}
 			p, ok := params[r.URL.Path]
 			if !ok {
@@ -473,6 +490,8 @@ type testOptions struct {
 	poolStakes func(uint64, []lcommon.PoolKeyHash) ([]uint64, error)
 	minBackoff time.Duration
 	maxBackoff time.Duration
+	// configure adjusts the signer's configuration before it is built.
+	configure func(*Config)
 }
 
 func newTestSigner(t *testing.T, opts testOptions) *testSigner {
@@ -488,7 +507,7 @@ func newTestSigner(t *testing.T, opts testOptions) *testSigner {
 	}
 	keys := newPoolKeys(t, testOpCertStartPeriod)
 	stub := newStubAggregator(t)
-	s, err := New(Config{
+	cfg := Config{
 		KESKeyPath:          keys.kes,
 		OperationalCertPath: keys.opCert,
 		ColdVKeyPath:        keys.coldVKey,
@@ -513,7 +532,11 @@ func newTestSigner(t *testing.T, opts testOptions) *testSigner {
 		PollInterval: time.Millisecond,
 		MinBackoff:   opts.minBackoff,
 		MaxBackoff:   opts.maxBackoff,
-	})
+	}
+	if opts.configure != nil {
+		opts.configure(&cfg)
+	}
+	s, err := New(cfg)
 	require.NoError(t, err)
 	stub.addSigners(t, s, opts.ownIsCurrent)
 	return &testSigner{Signer: s, keys: keys, stub: stub}
@@ -729,9 +752,10 @@ func TestSignStakeDistributionWaitsForUsableSignerSets(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			done, err := s.signStakeDistribution(t.Context(), &tt.settings)
+			session, idle, err := s.signingSession(t.Context(), &tt.settings)
 			require.NoError(t, err)
-			assert.False(t, done)
+			assert.Nil(t, session)
+			assert.False(t, idle)
 		})
 	}
 }

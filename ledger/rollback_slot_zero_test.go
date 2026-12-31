@@ -383,7 +383,12 @@ func TestChainsyncRollbackToOriginFromSlotZeroBlockTip(t *testing.T) {
 		))
 	}
 
-	rollBack(f.ancestorTip.Point)
+	// Put the node on the slot-zero block directly: a peer rolling back to a
+	// block on our chain is left to fork resolution and moves nothing.
+	_, err := f.ls.rollbackChainAndStateDeferredDepth(
+		context.Background(), f.ancestorTip.Point, nil,
+	)
+	require.NoError(t, err)
 	require.Equal(t, f.ancestorTip.Point, f.ls.Tip().Point)
 
 	rollBack(ocommon.NewPointOrigin())

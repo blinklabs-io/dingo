@@ -16,6 +16,7 @@ package ledger
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"log/slog"
 	"math/big"
@@ -26,6 +27,7 @@ import (
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
+	"github.com/blinklabs-io/dingo/utxoref"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -41,6 +43,7 @@ type countingPoolHistoryReader struct {
 	committed map[string][]PoolEvent
 	pools     *[][]byte
 	reads     map[string]int
+	listReads int
 }
 
 func newCountingPoolHistoryReader() *countingPoolHistoryReader {
@@ -68,6 +71,7 @@ func (r *countingPoolHistoryReader) PoolHistory(
 func (r *countingPoolHistoryReader) PoolHistoryPools() ([][]byte, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.listReads++
 	return slices.Clone(*r.pools), nil
 }
 
@@ -205,7 +209,10 @@ func TestPoolBookShareSeesABatchAppliedBetweenReads(t *testing.T) {
 	t.Parallel()
 	hot := testPoolKey(0)
 	r := newCountingPoolHistoryReader()
-	r.add(hot, PoolEvent{Slot: 100, Registration: testPoolRegistration(0xaa, 0)})
+	r.add(
+		hot,
+		PoolEvent{Slot: 100, Registration: testPoolRegistration(0xaa, 0)},
+	)
 	txn := &overlayTxn{}
 	batch := &utxoSetBatch{txn: txn, seq: 1}
 	ls := &LedgerState{
@@ -356,4 +363,82 @@ func TestEndorserBlockValidationSharesPoolHistory(t *testing.T) {
 	require.Equal(t, 1, applied)
 	require.Equal(t, 1, views)
 	require.Equal(t, 1, sharing, "the transaction's view shares pool histories")
+}
+
+func TestPoolBookShareCachesNamesAndRefreshesScope(t *testing.T) {
+	t.Parallel()
+	r := newCountingPoolHistoryReader()
+	first := testPoolKey(1)
+	second := testPoolKey(2)
+	r.add(first)
+	txn := &overlayTxn{}
+	batch := &utxoSetBatch{txn: txn, seq: 1}
+	ls := &LedgerState{
+		utxoSetBatches: map[ledgerdb.Txn]*utxoSetBatch{txn: batch},
+		config: LedgerStateConfig{
+			UtxoSet: poolEventApplier{r: r},
+			Logger:  slog.New(slog.DiscardHandler),
+		},
+	}
+	share := newPoolHistoryShare(txn)
+	book := func() *poolBook { return &poolBook{ls: ls, txn: txn, hist: r, lister: r, share: share} }
+	names, err := book().pools()
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{first}, names)
+	names[0][0] ^= 0xff
+	ls.stagePoolEvent(
+		txn,
+		second,
+		PoolEvent{Slot: 200, Registration: testPoolRegistration(0xbb, 1)},
+	)
+	names, err = book().pools()
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{first, second}, names)
+	require.Equal(t, 1, r.listReads)
+	require.Nil(t, ls.applyAndForgetUtxoSet(batch))
+	names, err = book().pools()
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{first, second}, names)
+	require.Equal(t, 2, r.listReads)
+	other := newCountingPoolHistoryReader()
+	other.add(second)
+	names, err = (&poolBook{ls: ls, txn: txn, hist: other, lister: other, share: share}).pools()
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{second}, names)
+	require.Equal(t, 1, other.listReads)
+}
+
+func TestReusableValidationSessionSharesPoolHistory(t *testing.T) {
+	t.Parallel()
+	ls := newValiditySlotTestLedger(t)
+	var seen []*poolHistoryShare
+	ls.currentEra.ValidateTxFunc = func(_ lcommon.Transaction, _ uint64, state lcommon.LedgerState, _ lcommon.ProtocolParameters) error {
+		view, ok := state.(*LedgerView)
+		require.True(t, ok)
+		require.NotNil(t, view.poolShare)
+		require.Equal(t, view.txn, view.poolShare.txn)
+		seen = append(seen, view.poolShare)
+		return nil
+	}
+	ls.publishSnapshotsLocked()
+	for range 2 {
+		require.NoError(
+			t,
+			ls.WithMempoolTxValidationSession(
+				context.Background(),
+				func(validate func(lcommon.Transaction, map[utxoref.Key]struct{}, map[utxoref.Key]lcommon.Utxo, *utxoref.StateOverlay) error, _ func() bool, _ func(func() error) (bool, error)) error {
+					for range 2 {
+						if err := validate(validitySlotTestTx(0, 0), nil, nil, nil); err != nil {
+							return err
+						}
+					}
+					return nil
+				},
+			),
+		)
+	}
+	require.Len(t, seen, 4)
+	require.Same(t, seen[0], seen[1])
+	require.Same(t, seen[2], seen[3])
+	require.NotSame(t, seen[0], seen[2])
 }

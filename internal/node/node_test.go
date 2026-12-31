@@ -702,7 +702,7 @@ func TestMetricsServerUsesDedicatedBindAddress(t *testing.T) {
 				BindAddr:        "0.0.0.0",
 				MetricsBindAddr: tc.bindAddr,
 				MetricsPort:     12798,
-			})
+			}, http.NotFoundHandler())
 			if srv.Addr != tc.want {
 				t.Fatalf("metrics address = %q, want %q", srv.Addr, tc.want)
 			}
@@ -716,7 +716,7 @@ func TestMetricsServerDisabledByZeroPort(t *testing.T) {
 	srv := newMetricsServer(&config.Config{
 		MetricsBindAddr: "0.0.0.0",
 		MetricsPort:     0,
-	})
+	}, http.NotFoundHandler())
 	if srv != nil {
 		t.Fatalf("metricsPort 0 must start no listener, got %q", srv.Addr)
 	}
@@ -727,7 +727,9 @@ func TestShutdownNodeResourcesSkipsDisabledMetrics(t *testing.T) {
 
 	stopped := false
 	err := shutdownNodeResources(
-		optionalShutdown(newMetricsServer(&config.Config{})),
+		optionalShutdown(newMetricsServer(
+			&config.Config{}, http.NotFoundHandler(),
+		)),
 		nil,
 		nil,
 		func() error {
@@ -946,6 +948,45 @@ func TestBuildDingoConfigWiresBarkMaxRequestBytes(t *testing.T) {
 // TestBuildDingoConfigWiresBarkOperatorFingerprints pins the production
 // composition boundary between loaded YAML/env/CLI configuration and the root
 // configuration that Run passes to dingo.New and, in turn, Bark.
+// TestBuildDingoConfigWiresBarkTlsKeyPair checks Bark's own key pair reaches
+// dingo.Config beside, not over, the shared pair UTxO RPC reads.
+func TestBuildDingoConfigWiresBarkTlsKeyPair(t *testing.T) {
+	t.Parallel()
+
+	cfg := &config.Config{
+		TlsCertFilePath:     "/shared/tls.crt",
+		TlsKeyFilePath:      "/shared/tls.key",
+		BarkTlsCertFilePath: "/bark/tls.crt",
+		BarkTlsKeyFilePath:  "/bark/tls.key",
+	}
+	built := buildDingoConfig(
+		cfg,
+		slog.New(slog.NewTextHandler(new(bytes.Buffer), nil)),
+		nil,
+		nil,
+		false,
+		dingo.StorageModeCore,
+		30*time.Second,
+		chainsync.DefaultStallTimeout,
+		chainsync.HeaderSyncStrategyPrimary,
+	)
+
+	builtVal := reflect.ValueOf(built)
+	for field, want := range map[string]string{
+		"barkTlsCertFilePath": "/bark/tls.crt",
+		"barkTlsKeyFilePath":  "/bark/tls.key",
+		"tlsCertFilePath":     "/shared/tls.crt",
+		"tlsKeyFilePath":      "/shared/tls.key",
+	} {
+		if got := builtVal.FieldByName(field).String(); got != want {
+			t.Errorf("dingo.Config.%s = %q, want %q", field, got, want)
+		}
+	}
+	if got := built.TlsCertFilePath(); got != "/shared/tls.crt" {
+		t.Errorf("TlsCertFilePath() = %q, want the shared certificate", got)
+	}
+}
+
 func TestBuildDingoConfigWiresBarkOperatorFingerprints(t *testing.T) {
 	t.Parallel()
 
@@ -1650,4 +1691,50 @@ func TestNodeStorageModeValidatesTheConfiguredMode(t *testing.T) {
 
 	_, err = nodeStorageMode(&config.Config{StorageMode: "bogus"})
 	require.ErrorContains(t, err, "invalid storage mode")
+}
+
+// TestBuildDingoConfigForwardsPluginStoreAndBackupSelection builds a node from
+// the shipped defaults with an unpinned backup command. The node refuses it
+// unless the plugin store's development opt-in reached the node, which also
+// proves the backup selection did.
+func TestBuildDingoConfigForwardsPluginStoreAndBackupSelection(t *testing.T) {
+	t.Parallel()
+
+	build := func(allowDev bool) error {
+		base := *config.GetConfig()
+		cfg := &base
+		cfg.Network = "preview"
+		cfg.StorageMode = "core"
+		cfg.DatabasePath = t.TempDir()
+		cfg.Plugins.API.Blockfrost.Config = map[string]any{"port": 0}
+		cfg.Plugins.API.Mesh.Config = map[string]any{"port": 0}
+		cfg.Plugins.API.Utxorpc.Config = map[string]any{"port": 0}
+		cfg.Plugins.Storage.Backup = hostplugin.Selection{
+			Provider: "demo",
+			Config:   map[string]any{"command": "/usr/local/bin/dingo-plugin-demo"},
+		}
+		cfg.PluginStore = config.PluginStoreConfig{
+			Dir: t.TempDir(), AllowDev: allowDev,
+		}
+		node, err := dingo.New(buildDingoConfig(
+			cfg,
+			slog.New(slog.NewTextHandler(new(bytes.Buffer), nil)),
+			nil,
+			[]dingo.ListenerConfig{
+				{ListenNetwork: "tcp", ListenAddress: "127.0.0.1:0"},
+			},
+			false,
+			dingo.StorageModeCore,
+			30*time.Second,
+			chainsync.DefaultStallTimeout,
+			chainsync.HeaderSyncStrategyPrimary,
+		))
+		if err == nil {
+			t.Cleanup(func() { _ = node.Stop() })
+		}
+		return err
+	}
+
+	require.ErrorContains(t, build(false), "does not pin")
+	require.NoError(t, build(true))
 }

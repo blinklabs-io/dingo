@@ -330,6 +330,11 @@ func TestChainSyncRejectsMalformedParams(t *testing.T) {
 			"invalid item [0].slot: parsing Word64 failed, expected " +
 				"Number, but encountered String",
 		},
+		"string slot and no id": {
+			`{"points":[{"slot":"x"}]}`,
+			"invalid item [0].slot: parsing Word64 failed, expected " +
+				"Number, but encountered String",
+		},
 		"null slot": {
 			`{"points":[{"slot":null,"id":"` + hash + `"}]}`,
 			"invalid item [0].slot: parsing Word64 failed, expected " +

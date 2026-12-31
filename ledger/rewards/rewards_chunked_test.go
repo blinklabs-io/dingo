@@ -158,6 +158,20 @@ func TestApplyPoolMemberRewardsAllocations(t *testing.T) {
 	}
 }
 
+func TestSortedPoolDelegatorsStorage(t *testing.T) {
+	pool := genChunkedPool(rand.New(rand.NewSource(1)), 1, 1000)
+	result := testing.Benchmark(func(b *testing.B) {
+		for b.Loop() {
+			if _, err := sortedPoolDelegators(pool); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	if bytes := result.AllocedBytesPerOp(); bytes != 0 {
+		t.Fatalf("sorted delegators used %d temporary bytes, want none", bytes)
+	}
+}
+
 func TestApplyPoolMemberRewardsRejectsInvalidDelegators(t *testing.T) {
 	t.Parallel()
 	delegator := func(index uint64, tag uint8, stake uint64) Delegator {
@@ -465,6 +479,13 @@ func TestChunkedRewardSplitMatchesCalculate(t *testing.T) {
 			}
 			refRewards := rewardsToMap(reference.AccountRewards)
 			refPoolRewards := poolRewardsToMap(reference.PoolRewards)
+
+			// genChunkedSnapshot emits pools in ID order. Shuffle them
+			// (seeded, so deterministic) so the chunked path is proven
+			// independent of input order, including its by-index lookups.
+			rng.Shuffle(len(pools), func(i, j int) {
+				pools[i], pools[j] = pools[j], pools[i]
+			})
 
 			for _, batchSize := range []int{0, 1, 3, len(pools)} {
 				t.Run(

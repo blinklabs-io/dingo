@@ -437,3 +437,66 @@ func TestRolledBackBlockKeyRefusesAnUnboundedHash(t *testing.T) {
 		key,
 	)
 }
+
+func TestUndeliveredRollbacksKeepOrderAndRemoveOneRecord(t *testing.T) {
+	t.Parallel()
+	db := rollbackIntentTestDB(t)
+	record := func(slot uint64) RollbackIntent {
+		return RollbackIntent{
+			Point: ocommon.Point{Slot: slot, Hash: []byte{byte(slot)}},
+			Blocks: []RollbackIntentBlock{
+				{Hash: []byte{byte(slot), 1}, Slot: slot + 1},
+			},
+		}
+	}
+	slots := func() []uint64 {
+		held, err := db.UndeliveredRollbacks()
+		require.NoError(t, err)
+		var ret []uint64
+		for _, intent := range held {
+			ret = append(ret, intent.Point.Slot)
+		}
+		return ret
+	}
+	require.NoError(t, db.AddUndeliveredRollback(record(1)))
+	require.NoError(t, db.AddUndeliveredRollback(record(2)))
+	require.Equal(t, []uint64{1, 2}, slots())
+	require.NoError(t, db.RemoveUndeliveredRollback(record(1)))
+	require.Equal(t, []uint64{2}, slots())
+	require.NoError(t, db.RemoveUndeliveredRollback(record(2)))
+	require.Empty(t, slots())
+}
+
+func TestAddUndeliveredRollbackBoundsTheBlocksOfAllRecords(t *testing.T) {
+	t.Parallel()
+	db := rollbackIntentTestDB(t)
+	full := RollbackIntent{Point: ocommon.Point{Slot: 1, Hash: []byte{1}}}
+	for i := range MaxRollbackIntentBlocks {
+		full.Blocks = append(full.Blocks, RollbackIntentBlock{
+			Hash: []byte{byte(i), byte(i >> 8)}, Slot: uint64(i + 2),
+		})
+	}
+	require.NoError(t, db.AddUndeliveredRollback(full))
+	one := RollbackIntent{
+		Point:  ocommon.Point{Slot: 2, Hash: []byte{2}},
+		Blocks: []RollbackIntentBlock{{Hash: []byte{9}, Slot: 3}},
+	}
+	require.ErrorIs(
+		t, db.AddUndeliveredRollback(one), ErrRollbackIntentTooLarge,
+	)
+	held, err := db.UndeliveredRollbacks()
+	require.NoError(t, err)
+	require.Len(t, held, 1)
+}
+
+func TestClearImportedChainStateRemovesUndeliveredRollbacks(t *testing.T) {
+	t.Parallel()
+	db := rollbackIntentTestDB(t)
+	require.NoError(t, db.AddUndeliveredRollback(RollbackIntent{
+		Point: ocommon.Point{Slot: 1, Hash: []byte{1}},
+	}))
+	require.NoError(t, db.ClearImportedChainState())
+	held, err := db.UndeliveredRollbacks()
+	require.NoError(t, err)
+	require.Empty(t, held)
+}

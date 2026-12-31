@@ -30,7 +30,9 @@ import (
 func TestVoteManagerAnnouncementVotes(t *testing.T) {
 	t.Parallel()
 	const slot = 500
-	fixture := newManagerFixture(t, currentVoteSlot(slot))
+	fixture := newManagerFixture(
+		t, currentVoteSlot(slot), voteWindowsOpenThrough(slot+1),
+	)
 	rbHash := lcommon.NewBlake2b256([]byte("announcing-rb"))
 	otherRbHash := lcommon.NewBlake2b256([]byte("other-announcing-rb"))
 	ebHash := lcommon.NewBlake2b256([]byte("announced-eb"))

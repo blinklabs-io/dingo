@@ -157,6 +157,66 @@ func isInvalidSignatureFailure(err error) bool {
 		slices.Contains(invalidSignatureMessages, validationErr.Message)
 }
 
+// skippedMissingWitnesses returns the missing input witness failure that the
+// signature rule did not report. gouroboros checks that every key-locked
+// input has a witness in the same rule as the signatures, after them, so a
+// bad signature hides a missing witness. The ledger checks the two
+// separately (validateVerifiedWits and validateNeededWitnesses) and reports
+// both. It returns nil unless failures holds an invalid signature and no
+// missing witness.
+func skippedMissingWitnesses(
+	failures []error,
+	tx lcommon.Transaction,
+	ls lcommon.LedgerState,
+) error {
+	if tx == nil || ls == nil ||
+		!slices.ContainsFunc(failures, isInvalidSignatureFailure) ||
+		slices.ContainsFunc(failures, isMissingVKeyWitnessFailure) {
+		return nil
+	}
+	return lcommon.ValidateInputVKeyWitnesses(tx, ls)
+}
+
+// withSkippedMissingWitnesses adds the missing input witness failure the
+// signature rule did not report to a pre-Conway rejection, and lists every
+// missing witness failure after the invalid signature. Before Conway,
+// cardano-node lists InvalidWitnessesUTXOW ahead of MissingVKeyWitnessesUTXOW,
+// the order the UTXOW rule runs validateVerifiedWits and
+// validateNeededWitnesses, whichever witness is missing; Conway reports them
+// the other way round. gouroboros checks required signers in a rule that runs
+// before the signature rule, so their failure would otherwise come first.
+func withSkippedMissingWitnesses(
+	errs []error,
+	tx lcommon.Transaction,
+	slot uint64,
+	ls lcommon.LedgerState,
+	pp lcommon.ProtocolParameters,
+) []error {
+	at := slices.IndexFunc(errs, isInvalidSignatureFailure)
+	if at < 0 {
+		return errs
+	}
+	ret := make([]error, 0, len(errs)+1)
+	var missing []error
+	for i, err := range errs {
+		if i < at && isMissingVKeyWitnessFailure(err) {
+			missing = append(missing, err)
+			continue
+		}
+		ret = append(ret, err)
+		if i != at {
+			continue
+		}
+		ret = append(ret, missing...)
+		if skipped := skippedMissingWitnesses(errs, tx, ls); skipped != nil {
+			ret = append(
+				ret, preConwayRuleFailureDetail(skipped, tx, slot, ls, pp),
+			)
+		}
+	}
+	return ret
+}
+
 type witnessKey struct {
 	hash lcommon.Blake2b224
 	vkey []byte

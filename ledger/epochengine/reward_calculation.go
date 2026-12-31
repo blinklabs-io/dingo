@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"slices"
 	"sort"
 	"sync/atomic"
 
@@ -2438,9 +2439,9 @@ func PrecomputedRewardOutputsComplete(
 	accountOutputs []*models.RewardAccountOutput,
 	allowMissingLeaderOutputs bool,
 ) (bool, error) {
-	expectedByPool := make(map[string]uint64, len(poolOutputs))
-	expectedLeaderByPool := make(map[string]uint64, len(poolOutputs))
-	expectedMemberByPool := make(map[string]uint64, len(poolOutputs))
+	expectedByPool := make(map[[rewards.CredentialHashSize]byte]uint64, len(poolOutputs))
+	expectedLeaderByPool := make(map[[rewards.CredentialHashSize]byte]uint64, len(poolOutputs))
+	expectedMemberByPool := make(map[[rewards.CredentialHashSize]byte]uint64, len(poolOutputs))
 	var expected uint64
 	for _, output := range poolOutputs {
 		if output == nil {
@@ -2461,7 +2462,7 @@ func PrecomputedRewardOutputsComplete(
 		if overflow || distributed > totalReward {
 			return false, nil
 		}
-		poolKey := string(output.PoolKeyHash)
+		poolKey := rewardPoolHashKey(output.PoolKeyHash)
 		expectedLeaderByPool[poolKey] = leaderReward
 		expectedMemberByPool[poolKey] = memberReward
 		expectedByPool[poolKey], overflow = AddRewardUint64(
@@ -2477,10 +2478,13 @@ func PrecomputedRewardOutputsComplete(
 		}
 	}
 
-	actualByPool := make(map[string]uint64, len(expectedByPool))
-	actualLeaderByPool := make(map[string]uint64, len(expectedLeaderByPool))
-	actualMemberByPool := make(map[string]uint64, len(expectedMemberByPool))
-	seenAccountOutputs := make(map[string]struct{}, len(accountOutputs))
+	actualByPool := make(map[[rewards.CredentialHashSize]byte]uint64, len(expectedByPool))
+	actualLeaderByPool := make(map[[rewards.CredentialHashSize]byte]uint64, len(expectedLeaderByPool))
+	actualMemberByPool := make(map[[rewards.CredentialHashSize]byte]uint64, len(expectedMemberByPool))
+	seenAccountOutputs := make(
+		map[[2*rewards.CredentialHashSize + 2]byte]struct{},
+		len(accountOutputs),
+	)
 	var actual uint64
 	for _, output := range accountOutputs {
 		if output == nil {
@@ -2505,7 +2509,7 @@ func PrecomputedRewardOutputsComplete(
 			rewards.RewardType(output.RewardType) != rewards.RewardTypeLeader {
 			return false, nil
 		}
-		poolKey := string(output.PoolKeyHash)
+		poolKey := rewardPoolHashKey(output.PoolKeyHash)
 		var overflow bool
 		actualByPool[poolKey], overflow = AddRewardUint64(
 			actualByPool[poolKey],
@@ -2568,6 +2572,12 @@ func PrecomputedRewardOutputsComplete(
 		delete(actualMemberByPool, poolKey)
 	}
 	return len(actualMemberByPool) == 0, nil
+}
+
+func rewardPoolHashKey(poolHash []byte) [rewards.CredentialHashSize]byte {
+	var key [rewards.CredentialHashSize]byte
+	copy(key[:], poolHash)
+	return key
 }
 
 func precomputedMissingPrefilterLeaderOutput(
@@ -2644,12 +2654,18 @@ func precomputedMissingPrefilterLeaderOutput(
 	return false, nil
 }
 
-func rewardAccountOutputIdentityKey(output *models.RewardAccountOutput) string {
-	return string([]byte{output.CredentialTag}) +
-		string(output.StakingKey) +
-		string(output.PoolKeyHash) +
-		"\x00" +
-		output.RewardType
+func rewardAccountOutputIdentityKey(
+	output *models.RewardAccountOutput,
+) [2*rewards.CredentialHashSize + 2]byte {
+	var key [2*rewards.CredentialHashSize + 2]byte
+	key[0] = output.CredentialTag
+	copy(key[1:1+rewards.CredentialHashSize], output.StakingKey)
+	copy(key[1+rewards.CredentialHashSize:], output.PoolKeyHash)
+	// The caller validates that only leader and member reward types reach here.
+	if rewards.RewardType(output.RewardType) == rewards.RewardTypeMember {
+		key[len(key)-1] = 1
+	}
+	return key
 }
 
 func rewardAvailableRewards(
@@ -4874,7 +4890,24 @@ func rewardCredentialRefs(
 	poolInputs []*models.RewardPoolInput,
 	stakeInputs []*models.RewardStakeInput,
 ) []models.StakeCredentialRef {
-	refsByKey := make(map[string]models.StakeCredentialRef)
+	validCount := 0
+	for _, input := range poolInputs {
+		if input != nil &&
+			len(input.RewardAccount) == rewards.CredentialHashSize {
+			validCount++
+		}
+	}
+	for _, input := range stakeInputs {
+		if input != nil && len(input.StakingKey) == rewards.CredentialHashSize {
+			validCount++
+		}
+	}
+	refsByKey := make(map[[1 + rewards.CredentialHashSize]byte]int, validCount)
+	refs := make(
+		[]models.StakeCredentialRef,
+		0,
+		validCount,
+	)
 	for _, input := range poolInputs {
 		if input == nil ||
 			len(input.RewardAccount) != rewards.CredentialHashSize {
@@ -4884,7 +4917,7 @@ func rewardCredentialRefs(
 			input.RewardAccountCredentialTag,
 			input.RewardAccount,
 		)
-		refsByKey[ref.MapKey()] = ref
+		refs = appendRewardCredentialRef(refs, refsByKey, ref)
 	}
 	for _, input := range stakeInputs {
 		if input == nil || len(input.StakingKey) != rewards.CredentialHashSize {
@@ -4894,22 +4927,39 @@ func rewardCredentialRefs(
 			input.CredentialTag,
 			input.StakingKey,
 		)
-		refsByKey[ref.MapKey()] = ref
-	}
-	refs := make([]models.StakeCredentialRef, 0, len(refsByKey))
-	for _, ref := range refsByKey {
-		refs = append(refs, ref)
+		refs = appendRewardCredentialRef(refs, refsByKey, ref)
 	}
 	sortRewardCredentialRefs(refs)
 	return refs
 }
 
+func appendRewardCredentialRef(
+	refs []models.StakeCredentialRef,
+	refsByKey map[[1 + rewards.CredentialHashSize]byte]int,
+	ref models.StakeCredentialRef,
+) []models.StakeCredentialRef {
+	key := rewardCredentialRefKey(ref)
+	if idx, ok := refsByKey[key]; ok {
+		refs[idx] = ref
+		return refs
+	}
+	refsByKey[key] = len(refs)
+	return append(refs, ref)
+}
+
+func rewardCredentialRefKey(ref models.StakeCredentialRef) [1 + rewards.CredentialHashSize]byte {
+	var key [1 + rewards.CredentialHashSize]byte
+	key[0] = ref.Tag
+	copy(key[1:], ref.Key)
+	return key
+}
+
 func sortRewardCredentialRefs(refs []models.StakeCredentialRef) {
-	sort.Slice(refs, func(i, j int) bool {
-		if refs[i].Tag != refs[j].Tag {
-			return refs[i].Tag < refs[j].Tag
+	slices.SortFunc(refs, func(a, b models.StakeCredentialRef) int {
+		if a.Tag != b.Tag {
+			return int(a.Tag) - int(b.Tag)
 		}
-		return bytes.Compare(refs[i].Key, refs[j].Key) < 0
+		return bytes.Compare(a.Key, b.Key)
 	})
 }
 

@@ -96,14 +96,25 @@ func TestSaveRewardAccountOutputsInsertsInCredentialOrder(t *testing.T) {
 			Spendable:     true,
 		})
 	}
-	require.NoError(t, store.SaveRewardAccountOutputs(outputs, nil))
-	for _, o := range outputs {
-		require.NotZero(t, o.ID)
+	// The table is keyed by its natural key, so the order the rows were
+	// handed to the insert is recorded by a trigger.
+	for _, statement := range []string{
+		`CREATE TABLE write_order (
+    id INTEGER PRIMARY KEY, credential_tag INTEGER, staking_key BLOB)`,
+		`CREATE TRIGGER write_order_log AFTER INSERT ON reward_account_output
+BEGIN
+    INSERT INTO write_order (credential_tag, staking_key)
+    VALUES (NEW.credential_tag, NEW.staking_key);
+END`,
+	} {
+		_, err := db.Exec(statement)
+		require.NoError(t, err)
 	}
+	require.NoError(t, store.SaveRewardAccountOutputs(outputs, nil))
 	requireIDOrderIsCredentialOrder(
 		t,
 		db,
-		`SELECT credential_tag, staking_key FROM reward_account_output ORDER BY id`,
+		`SELECT credential_tag, staking_key FROM write_order ORDER BY id`,
 		len(creds),
 	)
 }

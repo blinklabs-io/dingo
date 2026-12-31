@@ -20,9 +20,11 @@ import (
 	"encoding/binary"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/migrations"
 
 	"github.com/blinklabs-io/dingo/database/models"
@@ -229,7 +231,9 @@ func (g *liveStakeQueryGuard) CheckStatement(query string) error {
 // file-backed tests use: only WAL lets a write commit while a read
 // transaction holds its snapshot, and the shared-cache in-memory stores lock
 // tables instead.
-func newLiveStakeSnapshotTestStore(t *testing.T, guard *liveStakeQueryGuard) *Store {
+func newLiveStakeSnapshotTestStore(
+	t *testing.T, guard metadata.StatementGuard,
+) *Store {
 	t.Helper()
 	dsn := "file:" + filepath.Join(t.TempDir(), "live_stake.db") +
 		"?_pragma=synchronous(OFF)&_pragma=journal_mode(WAL)" +
@@ -355,5 +359,202 @@ func TestGetLiveStakeInputsForPoolsSmallReadSkipsGroupedTotals(t *testing.T) {
 	require.Len(t, full, liveStakeGroupedPendingMinPools)
 	for _, input := range full {
 		require.EqualValues(t, 1025, input.Stake)
+	}
+}
+
+type delegatorList func(
+	limit, offset int, order string,
+) ([]models.PoolDelegatorRow, int, error)
+
+// seedDelegators delegates keys, in this order, to pool and to drep, each
+// with total_stake 1000, and returns the two delegator lists.
+func seedDelegators(
+	t *testing.T, store *Store, pool, drep []byte, keys ...[]byte,
+) map[string]delegatorList {
+	t.Helper()
+	exec := func(query string, args ...any) {
+		t.Helper()
+		_, err := store.writeDB.Exec(store.dialect.Rebind(query), args...)
+		require.NoError(t, err)
+	}
+	for i, key := range keys {
+		slot := 10 + i
+		exec(`
+INSERT INTO account (staking_key, credential_tag, active, added_slot)
+VALUES (?, 0, TRUE, ?)`, key, slot)
+		exec(`
+INSERT INTO drep_delegator (
+    drep_credential_tag, drep_credential, stake_credential_tag,
+    stake_credential, added_slot
+) VALUES (0, ?, 0, ?, ?)`, drep, key, slot)
+		exec(`
+INSERT INTO reward_live_stake (
+    pool_key_hash, staking_key, credential_tag, utxo_stake, reward_stake,
+    total_stake, registered, pool_delegation_slot, updated_slot,
+    calculation_version
+) VALUES (?, ?, 0, '1000', '0', '1000', TRUE, ?, 1, ?)`,
+			pool, key, slot, models.RewardStakeCalculationVersion)
+	}
+	return map[string]delegatorList{
+		"pool": func(
+			limit, offset int, order string,
+		) ([]models.PoolDelegatorRow, int, error) {
+			return store.GetPoolDelegators(pool, limit, offset, order, nil)
+		},
+		"drep": func(
+			limit, offset int, order string,
+		) ([]models.PoolDelegatorRow, int, error) {
+			return store.GetDRepDelegatorStakes(
+				0, drep, nil, limit, offset, order, nil,
+			)
+		},
+	}
+}
+
+func TestDelegatorListsIncludeUnfoldedRewardCredits(t *testing.T) {
+	t.Parallel()
+	testDelegatorListsIncludeUnfoldedRewardCredits(t, newManagementTestStore(t))
+}
+
+// testDelegatorListsIncludeUnfoldedRewardCredits requires both delegator lists
+// to report total_stake plus the unfolded credits of the credited rounds, each
+// credit on its own delegator, across pages and in both orders.
+func testDelegatorListsIncludeUnfoldedRewardCredits(
+	t *testing.T, store *Store,
+) {
+	t.Helper()
+	credited, bare, folded := bytesRepeat(0xa1, 28), bytesRepeat(0xa2, 28),
+		bytesRepeat(0xa3, 28)
+	lists := seedDelegators(
+		t, store, bytesRepeat(0xe1, 28), bytesRepeat(0xe2, 28),
+		credited, bare, folded,
+	)
+	require.NoError(t, store.SetPendingRewardCreditRounds(
+		[]models.RewardCreditRound{
+			{SnapshotEpoch: 1, BoundarySlot: 100},
+			{SnapshotEpoch: 2, BoundarySlot: 200},
+		}, nil,
+	))
+	output := func(
+		epoch uint64, key []byte, pool byte, amount uint64,
+		spendable, guarded bool,
+	) *models.RewardAccountOutput {
+		return &models.RewardAccountOutput{
+			Epoch: epoch, StakingKey: key, PoolKeyHash: bytesRepeat(pool, 28),
+			RewardType: "member", Amount: types.Uint64(amount),
+			Spendable: spendable, Guarded: guarded,
+			CapturedSlot: epoch * 100, BoundarySlot: epoch * 100,
+		}
+	}
+	require.NoError(t, store.SaveRewardAccountOutputs(
+		[]*models.RewardAccountOutput{
+			output(1, credited, 1, 25, true, false),
+			output(2, credited, 1, 10, true, false),
+			// Not part of the balance: guarded, unspendable, and a round that
+			// is not credited yet.
+			output(2, credited, 2, 7, true, true),
+			output(2, credited, 3, 9, false, false),
+			output(3, credited, 1, 11, true, false),
+			// Folded below, so total_stake holds it already.
+			output(1, folded, 1, 13, true, false),
+			output(2, folded, 1, 5, true, false),
+		}, nil,
+	))
+	_, err := store.writeDB.Exec(store.dialect.Rebind(`
+UPDATE reward_account_output SET folded = TRUE
+WHERE epoch = 1 AND staking_key = ?`), folded)
+	require.NoError(t, err)
+
+	want := []string{
+		fmt.Sprintf("%x 1035", credited),
+		fmt.Sprintf("%x 1000", bare),
+		fmt.Sprintf("%x 1005", folded),
+	}
+	for name, list := range lists {
+		for _, order := range []string{"asc", "desc"} {
+			got := make([]string, 0, len(want))
+			for offset := 0; offset < len(want); offset += 2 {
+				rows, total, err := list(2, offset, order)
+				require.NoError(t, err)
+				require.Equal(t, len(want), total)
+				for _, row := range rows {
+					got = append(got,
+						fmt.Sprintf("%x %d", row.StakingKey, row.Stake))
+				}
+			}
+			if order == "desc" {
+				slices.Reverse(got)
+			}
+			require.Equal(t, want, got, "%s delegators, %s", name, order)
+		}
+	}
+}
+
+// beforeStatement runs hook once, before the first statement that contains
+// match reaches the driver.
+type beforeStatement struct {
+	match string
+	hook  func() error
+}
+
+func (b *beforeStatement) CheckStatement(query string) error {
+	if b.hook == nil || !strings.Contains(query, b.match) {
+		return nil
+	}
+	hook := b.hook
+	b.hook = nil
+	return hook()
+}
+
+// TestDelegatorListsReadOneSnapshotWithoutTxn pins the autocommit path to one
+// snapshot. The page and its credits are separate statements; a fold
+// committing between them moves a credit into total_stake after the page read
+// it, so a later snapshot would find the credit in neither.
+func TestDelegatorListsReadOneSnapshotWithoutTxn(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"pool", "drep"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			guard := &beforeStatement{match: "JOIN reward_account_output prc"}
+			store := newLiveStakeSnapshotTestStore(t, guard)
+			key := bytesRepeat(0xa1, 28)
+			list := seedDelegators(
+				t, store, bytesRepeat(0xe1, 28), bytesRepeat(0xe2, 28), key,
+			)[name]
+			require.NoError(t, store.SetPendingRewardCreditRounds(
+				[]models.RewardCreditRound{
+					{SnapshotEpoch: 1, BoundarySlot: 100},
+				}, nil,
+			))
+			require.NoError(t, store.SaveRewardAccountOutputs(
+				[]*models.RewardAccountOutput{{
+					Epoch: 1, StakingKey: key,
+					PoolKeyHash: bytesRepeat(0xe1, 28),
+					RewardType:  "member", Amount: 25, Spendable: true,
+					CapturedSlot: 100, BoundarySlot: 100,
+				}}, nil,
+			))
+			guard.hook = func() error {
+				return store.withWriteTransactionContext(t.Context(), nil,
+					func(db queryer, ctx context.Context) error {
+						if _, err := db.ExecContext(ctx,
+							`UPDATE reward_account_output SET folded = TRUE`,
+						); err != nil {
+							return err
+						}
+						_, err := db.ExecContext(ctx,
+							`UPDATE reward_live_stake SET total_stake = '1025'`,
+						)
+						return err
+					},
+				)
+			}
+
+			rows, _, err := list(10, 0, "asc")
+			require.NoError(t, err)
+			require.Nil(t, guard.hook, "the fold must have committed")
+			require.Len(t, rows, 1)
+			require.EqualValues(t, 1025, rows[0].Stake)
+		})
 	}
 }

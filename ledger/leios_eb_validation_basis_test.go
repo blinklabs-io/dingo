@@ -15,13 +15,17 @@
 package ledger
 
 import (
+	"bytes"
+	"sync/atomic"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
+	"github.com/blinklabs-io/gouroboros/ledger/babbage"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
+	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
@@ -197,4 +201,157 @@ func TestLeiosEndorserBlockSpendsCertifiedEndorserBlockOutput(t *testing.T) {
 		LeiosEndorserBlockBasisHash(header),
 		announcedTxs,
 	))
+}
+
+// An output the announcing block itself spent is gone from the state that block
+// leaves, so an endorser block spending it again is invalid and earns no vote.
+func TestLeiosEndorserBlockRejectsInputAnnouncingBlockSpent(t *testing.T) {
+	t.Parallel()
+	produced := leiosBasisFirstTxHash(t)
+	// The TTL only makes this a different transaction from the block's spend.
+	respend := leiosBasisSpend(produced)
+	respend.top.fields[3] = uint64(1_000_000)
+	f := newPathFixture(
+		t,
+		nil,
+		[]pathTx{{}, leiosBasisSpend(produced)},
+		respend,
+	)
+	header := f.block.Header()
+
+	f.storeOriginAndBlock(true)
+	require.NoError(t, f.applyBlock())
+	leiosBasisSetTip(f.ls, f.block)
+	err := f.ls.ValidateLeiosEndorserBlockTransactions(
+		t.Context(),
+		header,
+		LeiosEndorserBlockBasisHash(header),
+		[][]byte{leiosBasisEndorserTx(t, f.txs[2])},
+	)
+	require.ErrorIs(t, err, ErrInvalidLeiosEndorserBlockTransactions)
+	var badInputs shelley.BadInputsUtxoError
+	require.ErrorAs(t, err, &badInputs)
+}
+
+// basisViewCountingSet counts the historical views opened on it.
+// basisFullSet is the live set with every family the ledger asserts on it.
+type basisFullSet interface {
+	UtxoSetWriter
+	UtxoSetReader
+	AccountReader
+	BlockNonceReader
+	CertHistoryReader
+	CommitteeReader
+	DRepReader
+	EpochStateReader
+	EpochSummaryReader
+	GovernanceBoundaryReader
+	GovernanceReader
+	ImportBaselineReader
+	ImportedBlocksReader
+	LedgerChangesWriter
+	NetworkStateReader
+	OpCertReader
+	PoolHistoryLister
+	PoolHistoryReader
+	PoolReader
+	PParamsReader
+	PParamUpdateReader
+	RegistrationHistoryReader
+	RewardBlocksReader
+	RewardDerivedReader
+	RewardInputsReader
+	RewardOutputReader
+	RewardRowPruner
+	StateMarkReader
+	SyncMarkerReader
+	TxIndexReader
+	UtxoJournalRetainer
+	UtxoSetFailureMarker
+	UtxoSetHistory
+	UtxoSetIndex
+	UtxoSetIterator
+	UtxoSetRollbacker
+	UtxoSetSnapshotter
+	UtxoSetSums
+	UtxoSetTipReader
+	WitnessReader
+}
+
+type basisViewCountingSet struct {
+	basisFullSet
+	opened *atomic.Int32
+}
+
+func (s basisViewCountingSet) UtxoSetAt(
+	point ocommon.Point,
+) (UtxoSetView, error) {
+	s.opened.Add(1)
+	return s.basisFullSet.UtxoSetAt(point)
+}
+
+// Each view replays every change after its slot, so an endorser block whose
+// transactions spend several inputs a later block consumed must share one view
+// across the validation session rather than open one per transaction.
+func TestLeiosEndorserBlockValidationSharesBasisView(t *testing.T) {
+	t.Parallel()
+
+	const announcingSlot = uint64(10_100)
+	ls, db := newLeiosApplyTestLedger(t)
+	enableLeiosApplyBadInputsValidation(ls)
+	rawProducer, producerTx := leiosApplyTestProducerTx(t, 0xd1)
+	producerHash := producerTx.Hash().Bytes()
+	rawFirst, _ := leiosApplyTestSpendingTx(t, 0xd2, producerHash, 0)
+	rawSecond, _ := leiosApplyTestSpendingTx(t, 0xd3, producerHash, 1)
+	rawThird, _ := leiosApplyTestSpendingTx(t, 0xd4, producerHash, 0)
+	rawFourth, _ := leiosApplyTestSpendingTx(t, 0xd5, producerHash, 1)
+
+	_, err := leiosApplyTestApplyEndorserBlock(
+		t, ls, db, leiosApplyTestRankingPoint(0x31), 1, 920,
+		leiosApplyTestEbHash(0xe4), rawProducer,
+	)
+	require.NoError(t, err)
+	// A closure committed after the announcing block consumes both outputs.
+	spendPoint := leiosApplyTestRankingPoint(0x32)
+	spendPoint.Slot = announcingSlot + 1
+	_, err = leiosApplyTestApplyEndorserBlock(
+		t, ls, db, spendPoint, 2, 921,
+		leiosApplyTestEbHash(0xe5), rawFirst, rawSecond,
+	)
+	require.NoError(t, err)
+
+	header := &dijkstra.DijkstraBlockHeader{
+		BabbageBlockHeader: babbage.BabbageBlockHeader{
+			Body: babbage.BabbageBlockHeaderBody{
+				BlockNumber: 3,
+				Slot:        announcingSlot,
+				PrevHash: lcommon.NewBlake2b256(
+					bytes.Repeat([]byte{0xd6}, lcommon.Blake2b256Size),
+				),
+				ProtoVersion: babbage.BabbageProtoVersion{
+					Major: dijkstra.MinProtocolVersionDijkstra,
+				},
+			},
+		},
+	}
+	ls.currentTip = ochainsync.Tip{
+		Point:       ocommon.NewPoint(announcingSlot, header.Hash().Bytes()),
+		BlockNumber: 3,
+	}
+	ls.publishSnapshotsLocked()
+
+	var opened atomic.Int32
+	ls.config.UtxoSet = basisViewCountingSet{
+		basisFullSet: ls.config.UtxoSet.(basisFullSet),
+		opened:       &opened,
+	}
+	// Each transaction restores an input the previous ones did not.
+	require.NoError(t, ls.ValidateLeiosEndorserBlockTransactions(
+		t.Context(),
+		header,
+		LeiosEndorserBlockBasisHash(header),
+		[][]byte{rawThird, rawFourth},
+	))
+	require.Equal(t, int32(1), opened.Load(),
+		"each transaction opened its own historical view")
 }

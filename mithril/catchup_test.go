@@ -118,7 +118,7 @@ func TestSyncCatchUpDispatch(t *testing.T) {
 			Slot:     1000,
 			Hash:     wrongHash,
 			PrevHash: bytes.Repeat([]byte{0}, 32),
-			Cbor:     []byte{0x80},
+			Cbor:     emptyBlockCbor(t, shelley.BlockTypeShelley),
 			Number:   2,
 			Type:     uint(shelley.BlockTypeShelley),
 		}, nil))
@@ -174,7 +174,7 @@ func TestSyncCatchUpDispatch(t *testing.T) {
 			Slot:     1000,
 			Hash:     anchorHash,
 			PrevHash: bytes.Repeat([]byte{0}, 32),
-			Cbor:     []byte{0x80},
+			Cbor:     emptyBlockCbor(t, shelley.BlockTypeShelley),
 			Number:   2,
 			Type:     uint(shelley.BlockTypeShelley),
 		}, nil))
@@ -246,7 +246,7 @@ func TestSyncCatchUpDispatch(t *testing.T) {
 			Slot:     1000,
 			Hash:     anchorHash,
 			PrevHash: bytes.Repeat([]byte{0}, 32),
-			Cbor:     []byte{0x80},
+			Cbor:     emptyBlockCbor(t, shelley.BlockTypeShelley),
 			Number:   2,
 			Type:     uint(shelley.BlockTypeShelley),
 		}, nil))
@@ -254,7 +254,7 @@ func TestSyncCatchUpDispatch(t *testing.T) {
 			Slot:     1100,
 			Hash:     localTailHash,
 			PrevHash: anchorHash,
-			Cbor:     []byte{0x80},
+			Cbor:     emptyBlockCbor(t, shelley.BlockTypeShelley),
 			Number:   3,
 			Type:     uint(shelley.BlockTypeShelley),
 		}, nil))
@@ -338,7 +338,7 @@ func TestSyncCatchUpDispatch(t *testing.T) {
 			Slot:     1000,
 			Hash:     snapshotHash,
 			PrevHash: bytes.Repeat([]byte{0}, 32),
-			Cbor:     []byte{0x80},
+			Cbor:     emptyBlockCbor(t, shelley.BlockTypeShelley),
 			Number:   2,
 			Type:     uint(shelley.BlockTypeShelley),
 		}, nil))
@@ -407,7 +407,7 @@ func TestSyncCatchUpDispatch(t *testing.T) {
 			Slot:     1000,
 			Hash:     anchorHash,
 			PrevHash: bytes.Repeat([]byte{0}, 32),
-			Cbor:     []byte{0x80},
+			Cbor:     emptyBlockCbor(t, shelley.BlockTypeShelley),
 			Number:   2,
 			Type:     uint(shelley.BlockTypeShelley),
 		}, nil))
@@ -519,7 +519,7 @@ func testSyncRewardRepairBelowCertifiedTip(t *testing.T, withLocalTail bool) {
 		Slot:     999,
 		Hash:     stateHash,
 		PrevHash: bytes.Repeat([]byte{0}, 32),
-		Cbor:     []byte{0x80},
+		Cbor:     emptyBlockCbor(t, shelley.BlockTypeShelley),
 		Number:   1,
 		Type:     uint(shelley.BlockTypeShelley),
 	}, nil))
@@ -527,7 +527,7 @@ func testSyncRewardRepairBelowCertifiedTip(t *testing.T, withLocalTail bool) {
 		Slot:     1000,
 		Hash:     certifiedHash,
 		PrevHash: stateHash,
-		Cbor:     []byte{0x80},
+		Cbor:     emptyBlockCbor(t, shelley.BlockTypeShelley),
 		Number:   2,
 		Type:     uint(shelley.BlockTypeShelley),
 	}, nil))
@@ -667,7 +667,7 @@ func TestSyncRewardRepairUnspendsOutputsSpentAfterSnapshotState(t *testing.T) {
 			Slot:     1000,
 			Hash:     certifiedHash,
 			PrevHash: bytes.Repeat([]byte{0}, 32),
-			Cbor:     []byte{0x80},
+			Cbor:     emptyBlockCbor(t, shelley.BlockTypeShelley),
 			Number:   2,
 			Type:     uint(shelley.BlockTypeShelley),
 		},
@@ -760,7 +760,7 @@ func TestSyncRewardRepairKeepsSignedChunkPastLocalTip(t *testing.T) {
 			Slot:     1000,
 			Hash:     certifiedHash,
 			PrevHash: bytes.Repeat([]byte{0}, 32),
-			Cbor:     []byte{0x80},
+			Cbor:     emptyBlockCbor(t, shelley.BlockTypeShelley),
 			Number:   2,
 			Type:     uint(shelley.BlockTypeShelley),
 		},
@@ -841,12 +841,13 @@ func TestSyncRewardRepairWaitsForAStateItsSetReaches(t *testing.T) {
 	for _, block := range []models.Block{
 		{
 			Slot: 1000, Hash: anchorHash,
-			PrevHash: bytes.Repeat([]byte{0}, 32), Cbor: []byte{0x80},
-			Number: 2, Type: uint(shelley.BlockTypeShelley),
+			PrevHash: bytes.Repeat([]byte{0}, 32),
+			Cbor:     emptyBlockCbor(t, shelley.BlockTypeShelley),
+			Number:   2, Type: uint(shelley.BlockTypeShelley),
 		},
 		{
 			Slot: 1100, Hash: localTailHash, PrevHash: anchorHash,
-			Cbor: []byte{0x80}, Number: 3,
+			Cbor: emptyBlockCbor(t, shelley.BlockTypeShelley), Number: 3,
 			Type: uint(shelley.BlockTypeShelley),
 		},
 	} {

@@ -414,7 +414,8 @@ func (s *submitServiceServer) EvalTx(
 	if errors.Is(err, ledger.ErrEvaluationBusy) {
 		return nil, connect.NewError(connect.CodeUnavailable, err)
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) {
 		return nil, err
 	}
 	// A redeemer failure does not hide the redeemers that did evaluate, nor
@@ -437,13 +438,11 @@ func (s *submitServiceServer) EvalTx(
 	tmpRedeemers := make([]*cardano.Redeemer, 0, len(redeemerKeys))
 	for _, key := range redeemerKeys {
 		val := redeemerExUnits[key]
-		purpose := cardano.RedeemerPurpose(key.Tag + 1)
-		if _, ok := cardano.RedeemerPurpose_name[int32(purpose)]; !ok {
-			continue
-		}
+		// The v1alpha and v1beta enums share values, so the v1beta mapping
+		// also gives a guarding redeemer UNSPECIFIED here, as cardano-node
+		// reports it.
 		r := &cardano.Redeemer{
-			// gouroboros tags are 0-based; UTxO RPC values start at 1.
-			Purpose: purpose,
+			Purpose: cardano.RedeemerPurpose(betaRedeemerPurpose(key.Tag)),
 			Index:   key.Index,
 			ExUnits: &cardano.ExUnits{
 				Steps:  uint64(val.Steps),  // nolint:gosec
@@ -539,8 +538,7 @@ func evaluatedTxEval(
 
 // redeemerEvalErrors lists one EvalError per failed redeemer. The v1alpha
 // EvalError has only a message, which names the redeemer; a v1beta service
-// also sets the error's purpose and index. A guarding redeemer has no v1beta
-// purpose, so its error carries neither and is identified by message alone.
+// also sets the error's purpose and index.
 func (s *submitServiceServer) redeemerEvalErrors(
 	failure *eras.RedeemerEvaluationError,
 ) ([]*cardano.EvalError, error) {
@@ -548,13 +546,12 @@ func (s *submitServiceServer) redeemerEvalErrors(
 	for _, f := range failure.Failures {
 		evalErr := &cardano.EvalError{Msg: f.Error()}
 		if s.version == wireV1Beta {
-			if purpose, err := betaRedeemerPurpose(f.Key.Tag); err == nil {
-				if err := addUnknown(evalErr, &betacardano.EvalReport{
-					Purpose: purpose,
-					Index:   f.Key.Index,
-				}); err != nil {
-					return nil, fmt.Errorf("v1beta eval error fields: %w", err)
-				}
+			purpose := betaRedeemerPurpose(f.Key.Tag)
+			if err := addUnknown(evalErr, &betacardano.EvalReport{
+				Purpose: &purpose,
+				Index:   &f.Key.Index,
+			}); err != nil {
+				return nil, fmt.Errorf("v1beta eval error fields: %w", err)
 			}
 		}
 		ret = append(ret, evalErr)
@@ -578,8 +575,8 @@ var evalTraceFieldNumber = (&cardano.TxEval{}).ProtoReflect().Descriptor().
 
 // evalTraces lists the scripts' trace messages in redeemer order, each
 // redeemer's in emission order. The v1alpha EvalTrace has only a message; a
-// v1beta service also sets the trace's purpose and index, which a guarding
-// redeemer lacks, as redeemerEvalErrors does for errors. When MaxResponseBytes
+// v1beta service also sets the trace's purpose and index, as
+// redeemerEvalErrors does for errors. When MaxResponseBytes
 // is set, the list is cut before the first trace whose encoding within the
 // report would take it past that limit, so it stays an ordered prefix and
 // never drops a trace from the middle.
@@ -590,13 +587,13 @@ func (s *submitServiceServer) evalTraces(
 	var ret []*cardano.EvalTrace
 	var used int64
 	for _, key := range slices.SortedFunc(maps.Keys(logs), compareRedeemerKeys) {
-		purpose, purposeErr := betaRedeemerPurpose(key.Tag)
+		purpose := betaRedeemerPurpose(key.Tag)
 		for _, msg := range logs[key] {
 			trace := &cardano.EvalTrace{Msg: msg}
-			if s.version == wireV1Beta && purposeErr == nil {
+			if s.version == wireV1Beta {
 				if err := addUnknown(trace, &betacardano.EvalReport{
-					Purpose: purpose,
-					Index:   key.Index,
+					Purpose: &purpose,
+					Index:   &key.Index,
 				}); err != nil {
 					return nil, fmt.Errorf("v1beta eval trace fields: %w", err)
 				}
@@ -754,7 +751,12 @@ func (s *submitServiceServer) WatchMempool(
 	var predTree *txPredicateNode
 	if predicate != nil {
 		remaining := s.utxorpc.predicateNodeBudget()
-		if !predicateProtoWithinBudget(predicate, isNilPtr[submit.TxPredicate], &remaining, 0) {
+		if !predicateProtoWithinBudget(
+			predicate,
+			isNilPtr[submit.TxPredicate],
+			&remaining,
+			0,
+		) {
 			return predicateBudgetError(s.utxorpc.config.MaxPredicateNodes)
 		}
 		predTree = txPredicateFromSubmit(predicate)

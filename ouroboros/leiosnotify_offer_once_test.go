@@ -18,6 +18,7 @@ import (
 	"context"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/blinklabs-io/dingo/connmanager"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
@@ -233,7 +234,7 @@ func TestLeiosInvalidOfferClosesOnlyItsLiveConnection(t *testing.T) {
 		bystander.EnqueueLeiosPrototypeVote(lcommon.LeiosPrototypeVote{
 			VoterId:       voterID,
 			VoteSignature: make([]byte, lcommon.LeiosBlsSignatureSize),
-		})
+		}, time.Time{})
 	}
 	testutil.WaitForCondition(t, func() bool {
 		bystander.leiosEBLog.mu.Lock()

@@ -73,7 +73,7 @@ func (e *EventBus) initMetrics(promRegistry prometheus.Registerer) error {
 	e.metrics.asyncEnqueueBlocked = promutil.Register(r, prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "event_async_enqueue_blocked_total",
-			Help: "total async publishes that waited for queue capacity, " +
+			Help: "total async publishes that found their queue full, " +
 				"by event type",
 		},
 		[]string{"type"},

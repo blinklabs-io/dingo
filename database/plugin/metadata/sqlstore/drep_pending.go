@@ -17,11 +17,14 @@ package sqlstore
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"math/bits"
 	"slices"
 	"strings"
 
 	"github.com/blinklabs-io/dingo/database/models"
+	sqlitequery "github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/internal/query/sqlite"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/migrations"
 )
 
@@ -473,8 +476,7 @@ func (s drepPowerOps) rewardOutputEpochs(
 }
 
 // rewardOutputEpochsAfterSlot lists the distinct epochs of the reward outputs
-// captured after slot. SQLite is told to use the captured-slot index: left to
-// itself it walks the epoch index for the DISTINCT.
+// captured after slot.
 func (s drepPowerOps) rewardOutputEpochsAfterSlot(
 	ctx context.Context,
 	db queryer,
@@ -482,9 +484,9 @@ func (s drepPowerOps) rewardOutputEpochsAfterSlot(
 ) ([]int64, error) {
 	table := "reward_account_output"
 	if s.dialect.Name() == "sqlite" {
-		table += " INDEXED BY idx_reward_account_output_captured_slot"
+		table += rewardOutputByPrimaryKey
 	}
-	return s.rewardOutputEpochs(ctx, db, table, "captured_slot > ?", slot)
+	return s.rewardOutputEpochs(ctx, db, table, rewardOutputsAfterSlot, slot, slot)
 }
 
 // rebuildDRepPendingAll recomputes every epoch.
@@ -520,26 +522,10 @@ func (s drepPowerOps) rebuildDRepExpiringPendingAll(
 	return nil
 }
 
-// trackDRepPending runs fn, which writes reward_account_output rows of refs
-// only, and applies to drep_pending_credit the difference between the
-// credentials' pending credits before and after. Such a write leaves each
-// account's DRep, power and pool split as they were, so after reading each
-// credential's DRep key from account it reads the pending credits of only the
-// credentials whose account contributes to a DRep, and none when none does,
-// as before any DRep delegation exists.
-func (s drepPowerOps) trackDRepPending(
-	ctx context.Context,
-	db queryer,
-	refs []models.StakeCredentialRef,
-	fn func(context.Context) error,
-) error {
-	return s.trackDRepPendingKeys(ctx, db, refs, s.readDRepKeyChunk, fn)
-}
-
-// trackDRepPendingKeys is trackDRepPending with the DRep keys of each chunk of
-// refs, which share a credential tag, read by readKeys: it adds to out the key
-// of every account that contributes to a DRep, as readDRepKeyChunk does.
-func (s drepPowerOps) trackDRepPendingKeys(
+// delegatedPendingRefs returns the DRep key of every ref, which the
+// credentials a trackDRepPower bracket covers are left out of, that
+// contributes to a DRep, and those refs in order.
+func (s drepPowerOps) delegatedPendingRefs(
 	ctx context.Context,
 	db queryer,
 	refs []models.StakeCredentialRef,
@@ -547,8 +533,7 @@ func (s drepPowerOps) trackDRepPendingKeys(
 		context.Context, queryer, []models.StakeCredentialRef,
 		map[string]drepPowerKey,
 	) error,
-	fn func(context.Context) error,
-) error {
+) (map[string]drepPowerKey, []models.StakeCredentialRef, error) {
 	covered, _ := ctx.Value(trackedDRepPowerKey{}).(map[string]struct{})
 	uncovered := make([]models.StakeCredentialRef, 0, len(refs))
 	for _, ref := range uniqueRefs(refs) {
@@ -560,7 +545,7 @@ func (s drepPowerOps) trackDRepPendingKeys(
 	var delegated []models.StakeCredentialRef
 	for _, part := range chunkByTag(uncovered, s.credentialChunk()) {
 		if err := readKeys(ctx, db, part, keys); err != nil {
-			return err
+			return nil, nil, err
 		}
 	}
 	for _, ref := range uncovered {
@@ -568,41 +553,257 @@ func (s drepPowerOps) trackDRepPendingKeys(
 			delegated = append(delegated, ref)
 		}
 	}
+	return keys, delegated, nil
+}
+
+// trackDRepPendingSave runs fn, which upserts params and writes nothing else,
+// and applies to drep_pending_credit the change those rows make. params must
+// name each output key once. Such a write leaves each account's DRep, power
+// and pool split as they were, and only the rows of the params' own keys
+// change, so the change to a (credential, epoch) pending sum is the counted
+// amounts of the params less those of the rows they replace, and the pending
+// credits need not be read. Every counted row is in an unfolded epoch by
+// definition, so the change needs no list of those epochs either. Nothing is
+// read beyond the DRep keys when no account contributes to a DRep.
+func (s drepPowerOps) trackDRepPendingSave(
+	ctx context.Context,
+	db queryer,
+	params []sqlitequery.SaveRewardAccountOutputParams,
+	fn func(context.Context) error,
+) error {
+	refs := make([]models.StakeCredentialRef, len(params))
+	for i, p := range params {
+		refs[i] = rewardOutputCredential(p)
+	}
+	keys, delegated, err := s.delegatedPendingRefs(
+		ctx, db, refs, s.readDRepKeyChunk,
+	)
+	if err != nil {
+		return err
+	}
 	if len(delegated) == 0 {
 		return fn(ctx)
 	}
-	read := func() (map[string]accountPower, error) {
-		out := make(map[string]accountPower, len(delegated))
-		for _, ref := range delegated {
-			out[ref.MapKey()] = accountPower{ok: true, key: keys[ref.MapKey()]}
+	var saved []sqlitequery.SaveRewardAccountOutputParams
+	for i, p := range params {
+		if _, ok := keys[refs[i].MapKey()]; ok {
+			saved = append(saved, p)
 		}
-		epochs, err := s.readUnfoldedCreditEpochs(ctx, db)
-		if err != nil {
-			return nil, err
-		}
-		for _, part := range chunkByTag(delegated, s.credentialChunk()) {
-			if err := s.readPendingByEpoch(ctx, db, part, epochs, out); err != nil {
-				return nil, err
-			}
-		}
-		return out, nil
 	}
-	before, err := read()
+	replaced, err := s.readReplacedRewardOutputs(ctx, db, saved)
 	if err != nil {
 		return err
 	}
 	if err := fn(ctx); err != nil {
 		return err
 	}
-	after, err := read()
+	pending := drepPendingBatch{}
+	for _, p := range saved {
+		old, exists := replaced[rewardAccountOutputKeyOf(p)]
+		// The upsert keeps a replaced row's folded flag, and a folded row
+		// is pending neither before nor after it.
+		if old.folded {
+			continue
+		}
+		var change int64
+		if p.Spendable && !p.Guarded {
+			value, err := parseUint64("reward account amount", p.Amount)
+			if err != nil {
+				return err
+			}
+			if change, err = checkedInt64(value); err != nil {
+				return fmt.Errorf("saved reward credit amount: %w", err)
+			}
+		}
+		if exists && old.spendable && !old.guarded {
+			change -= old.amount
+		}
+		if change == 0 {
+			continue
+		}
+		key := pendingKey{
+			epoch: p.Epoch,
+			key:   keys[rewardOutputCredential(p).MapKey()],
+		}
+		sum, err := addInt64(pending[key], change)
+		if err != nil {
+			return fmt.Errorf("saved reward credit pending change: %w", err)
+		}
+		pending[key] = sum
+	}
+	return s.flushDRepPending(ctx, db, pending)
+}
+
+// addInt64 returns a+b, or an error when the sum does not fit in int64.
+func addInt64(a, b int64) (int64, error) {
+	sum := a + b
+	if (b > 0 && sum < a) || (b < 0 && sum > a) {
+		return 0, errors.New("integer overflow")
+	}
+	return sum, nil
+}
+
+func rewardOutputCredential(
+	p sqlitequery.SaveRewardAccountOutputParams,
+) models.StakeCredentialRef {
+	//nolint:gosec // stored from uint8
+	return models.NewStakeCredentialRef(uint8(p.CredentialTag), p.StakingKey)
+}
+
+// replacedRewardOutput is the part of a stored reward output that decides what
+// it contributes to the pending credits.
+type replacedRewardOutput struct {
+	amount    int64
+	spendable bool
+	guarded   bool
+	folded    bool
+}
+
+// readReplacedRewardOutputs returns the stored outputs that have the keys of
+// params, which an upsert of params replaces. Each is found by its primary
+// key, which a deferred-index cycle leaves in place.
+func (s drepPowerOps) readReplacedRewardOutputs(
+	ctx context.Context,
+	db queryer,
+	params []sqlitequery.SaveRewardAccountOutputParams,
+) (map[rewardAccountOutputKey]replacedRewardOutput, error) {
+	out := map[rewardAccountOutputKey]replacedRewardOutput{}
+	limit := max(1, min(500, s.dialect.ParameterLimit()/rewardOutputKeyColumns))
+	for start := 0; start < len(params); start += limit {
+		part := params[start:min(start+limit, len(params))]
+		// A power-of-two row count keeps the number of distinct statements
+		// small; the last key is repeated to fill it.
+		size := min(1<<bits.Len(uint(len(part)-1)), limit)
+		args := make([]any, 0, size*rewardOutputKeyColumns)
+		for i := range size {
+			p := part[min(i, len(part)-1)]
+			args = append(args, p.Epoch, p.PoolKeyHash, p.CredentialTag,
+				p.StakingKey, p.RewardType)
+		}
+		if err := s.scanReplacedRewardOutputs(
+			ctx, db, s.replacedRewardOutputsQuery(size), args, out,
+		); err != nil {
+			return nil, fmt.Errorf("read replaced reward outputs: %w", err)
+		}
+	}
+	return out, nil
+}
+
+// replacedRewardOutputsQuery selects the outputs named by size keys, under one
+// statement name for every size and dialect. SQLite and PostgreSQL join the
+// keys as a table, so that each is one primary key search: SQLite takes a
+// row-value list no other way (CROSS JOIN fixes the key list as the outer
+// loop), and PostgreSQL plans a list of hundreds of rows an order of magnitude
+// slower than the join. PostgreSQL types the table's columns by its first row,
+// which is therefore cast. Only a counted row's amount is cast, as the pending
+// credit sums do: PostgreSQL fails a cast beyond BIGINT.
+func (s drepPowerOps) replacedRewardOutputsQuery(size int) string {
+	const (
+		name = "-- name: GetReplacedRewardAccountOutputs :many\n"
+		row  = "(?, ?, ?, ?, ?)"
+	)
+	rest := strings.Repeat(","+row, size-1)
+	columns := `SELECT o.epoch, o.pool_key_hash, o.credential_tag, o.staking_key,
+       o.reward_type, CASE WHEN ` + credentialUnfoldedRewardCreditPredicate +
+		` THEN CAST(o.amount AS ` + s.castType() + `) ELSE 0 END,
+       o.spendable, o.guarded, o.folded
+`
+	first := row
+	switch s.dialect.Name() {
+	case "mysql":
+		return name + columns + `FROM reward_account_output AS o
+WHERE (o.epoch, o.pool_key_hash, o.credential_tag, o.staking_key, o.reward_type)
+IN (` + row + rest + `)`
+	case "postgres":
+		first = "(?::bigint, ?::bytea, ?::bigint, ?::bytea, ?::text)"
+	}
+	return name + `WITH saved_output(epoch, pool_key_hash, credential_tag, staking_key, reward_type)
+AS (VALUES ` + first + rest + `)
+` + columns + `FROM saved_output AS k CROSS JOIN reward_account_output AS o
+WHERE o.epoch = k.epoch AND o.pool_key_hash = k.pool_key_hash
+  AND o.credential_tag = k.credential_tag AND o.staking_key = k.staking_key
+  AND o.reward_type = k.reward_type`
+}
+
+func (s drepPowerOps) scanReplacedRewardOutputs(
+	ctx context.Context,
+	db queryer,
+	query string,
+	args []any,
+	out map[rewardAccountOutputKey]replacedRewardOutput,
+) error {
+	rows, err := s.store.queryBatch(ctx, db, s.dialect.Rebind(query), args...)
 	if err != nil {
 		return err
 	}
-	pending := drepPendingBatch{}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			key      rewardAccountOutputKey
+			poolHash []byte
+			stakeKey []byte
+			row      replacedRewardOutput
+		)
+		if err := rows.Scan(
+			&key.epoch, &poolHash, &key.credentialTag, &stakeKey,
+			&key.rewardType, &row.amount,
+			&row.spendable, &row.guarded, &row.folded,
+		); err != nil {
+			return err
+		}
+		key.poolKeyHash, key.stakingKey = string(poolHash), string(stakeKey)
+		out[key] = row
+	}
+	return rows.Err()
+}
+
+// trackDRepPendingClaim runs fn, which marks exactly the claimed rows folded
+// and writes nothing else. Those rows are the unfolded credits of their
+// credentials that the claim selected, so each (credential, epoch) pending sum
+// falls by the sum of its claimed amounts and the pending credits need not be
+// read before and after.
+func (s drepPowerOps) trackDRepPendingClaim(
+	ctx context.Context,
+	db queryer,
+	claimed []*models.RewardAccountOutput,
+	refs []models.StakeCredentialRef,
+	readKeys func(
+		context.Context, queryer, []models.StakeCredentialRef,
+		map[string]drepPowerKey,
+	) error,
+	fn func(context.Context) error,
+) error {
+	keys, delegated, err := s.delegatedPendingRefs(ctx, db, refs, readKeys)
+	if err != nil {
+		return err
+	}
+	if len(delegated) == 0 {
+		return fn(ctx)
+	}
+	if err := fn(ctx); err != nil {
+		return err
+	}
+	isDelegated := make(map[string]struct{}, len(delegated))
 	for _, ref := range delegated {
-		k := ref.MapKey()
-		pending.addAll(keys[k], before[k].pending, -1)
-		pending.addAll(keys[k], after[k].pending, 1)
+		isDelegated[ref.MapKey()] = struct{}{}
+	}
+	pending := drepPendingBatch{}
+	for _, output := range claimed {
+		k := models.NewStakeCredentialRef(
+			output.CredentialTag, output.StakingKey,
+		).MapKey()
+		if _, ok := isDelegated[k]; !ok {
+			continue
+		}
+		amount, err := checkedInt64(uint64(output.Amount))
+		if err != nil {
+			return fmt.Errorf("claimed reward credit amount: %w", err)
+		}
+		epoch, err := checkedInt64(output.Epoch)
+		if err != nil {
+			return fmt.Errorf("claimed reward credit epoch: %w", err)
+		}
+		pending[pendingKey{epoch: epoch, key: keys[k]}] -= amount
 	}
 	return s.flushDRepPending(ctx, db, pending)
 }

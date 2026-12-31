@@ -16,6 +16,7 @@ package database
 
 import (
 	"bytes"
+	"slices"
 	"context"
 	"database/sql"
 	"path/filepath"
@@ -421,7 +422,10 @@ func TestRepairAlonzoPParamsUnitKeepsDefiniteCostModel(t *testing.T) {
 	var items []cbor.RawMessage
 	_, err = cbor.Decode(canonical, &items)
 	require.NoError(t, err)
-	require.Len(t, items, 26)
+	// The cost models follow AdaPerUtxoByte in either stored layout.
+	adaIndex, ok := alonzoAdaPerUtxoByteIndexByLen[len(items)]
+	require.True(t, ok, "row has %d items", len(items))
+	costModels := adaIndex + 1
 	definiteCostModels, err := cbor.Encode(params.CostModels)
 	require.NoError(t, err)
 	definiteHead := []byte{0x98, 0xa6}
@@ -432,15 +436,15 @@ func TestRepairAlonzoPParamsUnitKeepsDefiniteCostModel(t *testing.T) {
 	)
 	require.True(
 		t,
-		bytes.Contains(items[19], []byte{0x00, 0x9f}),
+		bytes.Contains(items[costModels], []byte{0x00, 0x9f}),
 		"the current codec must write PlutusV1's list indefinite for the row to test anything",
 	)
 	require.False(
 		t,
-		bytes.Contains(items[19], definiteHead),
+		bytes.Contains(items[costModels], definiteHead),
 		"the current codec must not write PlutusV1's list definite",
 	)
-	items[19] = definiteCostModels
+	items[costModels] = definiteCostModels
 	stored, err := cbor.Encode(items)
 	require.NoError(t, err)
 
@@ -643,4 +647,42 @@ func openMetadataSQLite(dataDir string) (*sql.DB, error) {
 		filepath.Join(dataDir, "metadata.sqlite")+
 			"?_pragma=synchronous(OFF)",
 	)
+}
+
+// Rows written before the reference layout carry 26 items: the protocol
+// version as two items and a MinUtxoValue item. The repair rewrites key 17 in
+// that layout as well as in the current 24-item one.
+func TestReplaceAlonzoAdaPerUtxoByteInBothLayouts(t *testing.T) {
+	t.Parallel()
+	params := mockledger.NewMockAlonzoProtocolParams()
+	params.AdaPerUtxoByte = 4310
+	current, err := cbor.Encode(&params)
+	require.NoError(t, err)
+	var items []cbor.RawMessage
+	_, err = cbor.Decode(current, &items)
+	require.NoError(t, err)
+	require.Len(t, items, 24)
+	var version []cbor.RawMessage
+	_, err = cbor.Decode(items[14], &version)
+	require.NoError(t, err)
+	require.Len(t, version, 2)
+	minUtxo, err := cbor.Encode(uint64(0))
+	require.NoError(t, err)
+	legacyItems := slices.Concat(
+		items[:14], version, []cbor.RawMessage{minUtxo}, items[15:],
+	)
+	require.Len(t, legacyItems, 26)
+	legacy, err := cbor.Encode(legacyItems)
+	require.NoError(t, err)
+
+	for name, row := range map[string][]byte{"24 items": current, "26 items": legacy} {
+		corrected, err := replaceAlonzoAdaPerUtxoByte(row, 34482)
+		require.NoError(t, err, name)
+		var got alonzo.AlonzoProtocolParameters
+		_, err = cbor.Decode(corrected, &got)
+		require.NoError(t, err, name)
+		want := params
+		want.AdaPerUtxoByte = 34482
+		require.Equal(t, want, got, name)
+	}
 }

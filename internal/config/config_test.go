@@ -28,6 +28,7 @@ import (
 	hostplugin "github.com/blinklabs-io/dingo/plugin"
 	"github.com/blinklabs-io/dingo/topology"
 	ouroboros "github.com/blinklabs-io/gouroboros"
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -1608,4 +1609,213 @@ func TestValidateBarkEventSourcesErrorsOmitTheURL(t *testing.T) {
 			assert.NotContains(t, err.Error(), secret)
 		}
 	}
+}
+
+func TestCloneConfigDoesNotShareBarkOperatorPrincipals(t *testing.T) {
+	t.Parallel()
+	cfg := &Config{
+		BarkOperatorCertificateFingerprints:             []string{"db-fp"},
+		BarkOperatorClientCommonNames:                   []string{"db-cn"},
+		BarkLifecycleOperatorCertificateFingerprints:    []string{"lc-fp"},
+		BarkLifecycleOperatorClientCommonNames:          []string{"lc-cn"},
+		BarkEventPublishOperatorCertificateFingerprints: []string{"ev-fp"},
+		BarkEventPublishOperatorClientCommonNames:       []string{"ev-cn"},
+		BarkTlsCertFilePath:                             "/certs/bark.crt",
+		BarkTlsKeyFilePath:                              "/certs/bark.key",
+	}
+	clone := cloneConfig(cfg)
+	require.Equal(t, cfg, clone)
+	require.Equal(t, "/certs/bark.crt", clone.BarkTlsCertFilePath)
+	require.Equal(t, "/certs/bark.key", clone.BarkTlsKeyFilePath)
+	for _, s := range [][]string{
+		clone.BarkOperatorCertificateFingerprints,
+		clone.BarkOperatorClientCommonNames,
+		clone.BarkLifecycleOperatorCertificateFingerprints,
+		clone.BarkLifecycleOperatorClientCommonNames,
+		clone.BarkEventPublishOperatorCertificateFingerprints,
+		clone.BarkEventPublishOperatorClientCommonNames,
+	} {
+		s[0] = "mutated"
+	}
+	assert.Equal(t, []string{"db-fp"}, cfg.BarkOperatorCertificateFingerprints)
+	assert.Equal(t, []string{"db-cn"}, cfg.BarkOperatorClientCommonNames)
+	assert.Equal(
+		t, []string{"lc-fp"}, cfg.BarkLifecycleOperatorCertificateFingerprints,
+	)
+	assert.Equal(
+		t, []string{"lc-cn"}, cfg.BarkLifecycleOperatorClientCommonNames,
+	)
+	assert.Equal(
+		t,
+		[]string{"ev-fp"},
+		cfg.BarkEventPublishOperatorCertificateFingerprints,
+	)
+	assert.Equal(
+		t, []string{"ev-cn"}, cfg.BarkEventPublishOperatorClientCommonNames,
+	)
+}
+
+// Not t.Parallel: LoadConfig rewrites the process-global globalConfig.
+func TestLoad_BarkOperatorPrincipalsAndKESAgentCAFile(t *testing.T) {
+	globalConfig = newDefaultConfig()
+	t.Setenv("HOME", t.TempDir())
+	for _, name := range []string{
+		"DINGO_BARK_OPERATOR_CLIENT_COMMON_NAMES",
+		"DINGO_BARK_LIFECYCLE_OPERATOR_CLIENT_COMMON_NAMES",
+		"DINGO_BARK_EVENT_PUBLISH_OPERATOR_CERTIFICATE_FINGERPRINTS",
+		"DINGO_BARK_EVENT_PUBLISH_OPERATOR_CLIENT_COMMON_NAMES",
+		"SHELLEY_KES_AGENT_CA_FILE",
+	} {
+		unsetEnv(t, "CARDANO_"+name)
+		unsetEnv(t, name)
+	}
+	t.Setenv("DINGO_BARK_LIFECYCLE_OPERATOR_CLIENT_COMMON_NAMES", "ops-a,ops-b")
+	t.Setenv("CARDANO_SHELLEY_KES_AGENT_CA_FILE", "/keys/agent-ca.crt")
+	configFile := filepath.Join(t.TempDir(), "dingo.yaml")
+	require.NoError(t, os.WriteFile(configFile, []byte(`
+barkOperatorClientCommonNames: ["operator-admin"]
+barkEventPublishOperatorCertificateFingerprints: ["`+
+		strings.Repeat("ab", 32)+`"]
+barkEventPublishOperatorClientCommonNames: ["publisher"]
+`), 0o600))
+
+	cfg, err := LoadConfig(configFile)
+
+	require.NoError(t, err)
+	require.Equal(
+		t, []string{"operator-admin"}, cfg.BarkOperatorClientCommonNames,
+	)
+	require.Equal(
+		t,
+		[]string{"ops-a", "ops-b"},
+		cfg.BarkLifecycleOperatorClientCommonNames,
+	)
+	require.Equal(
+		t,
+		[]string{strings.Repeat("ab", 32)},
+		cfg.BarkEventPublishOperatorCertificateFingerprints,
+	)
+	require.Equal(
+		t, []string{"publisher"}, cfg.BarkEventPublishOperatorClientCommonNames,
+	)
+	require.Equal(t, "/keys/agent-ca.crt", cfg.ShelleyKESAgentCAFile)
+}
+
+func TestValidateRemoteKESAgentCAFile(t *testing.T) {
+	t.Parallel()
+	pool := BlockProducerPool{
+		ShelleyVRFKey:                 "/keys/vrf.skey",
+		ShelleyOperationalCertificate: "/keys/node.cert",
+		ShelleyKESAgentAddress:        "kes-agent.example:3443",
+		ShelleyKESAgentCAFile:         "/keys/agent-ca.crt",
+	}
+	require.Empty(t, validateRemoteKESAgent(pool, ""))
+
+	pinned := pool
+	pinned.ShelleyKESAgentServerSPKISHA256 = strings.Repeat("ab", 32)
+	require.Empty(t, validateRemoteKESAgent(pinned, ""))
+
+	plaintext := pool
+	plaintext.ShelleyKESAgentPlaintext = true
+	errs := validateRemoteKESAgent(plaintext, "")
+	require.Len(t, errs, 1)
+	require.ErrorContains(
+		t, errs[0], "shelleyKesAgentCaFile needs TLS",
+	)
+
+	noAddress := pool
+	noAddress.ShelleyKESAgentAddress = ""
+	errs = validateRemoteKESAgent(noAddress, "")
+	require.Len(t, errs, 1)
+	require.ErrorContains(t, errs[0], "shelleyKesAgentCaFile requires")
+	require.False(t, (&BlockProducerPool{
+		ShelleyKESAgentCAFile: "/keys/agent-ca.crt",
+	}).isZero())
+}
+
+// Not t.Parallel: LoadConfig rewrites the process-global globalConfig.
+func TestLoad_BarkTlsKeyPair(t *testing.T) {
+	barkTLSEnv := []string{
+		"DINGO_BARK_TLS_CERT_FILE_PATH",
+		"DINGO_BARK_TLS_KEY_FILE_PATH",
+		"TLS_CERT_FILE_PATH",
+		"TLS_KEY_FILE_PATH",
+	}
+	clearEnv := func(t *testing.T) {
+		t.Helper()
+		globalConfig = newDefaultConfig()
+		t.Setenv("HOME", t.TempDir())
+		for _, name := range barkTLSEnv {
+			unsetEnv(t, "CARDANO_"+name)
+			unsetEnv(t, name)
+		}
+	}
+	writeConfig := func(t *testing.T, body string) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "dingo.yaml")
+		require.NoError(t, os.WriteFile(path, []byte(body), 0o600))
+		return path
+	}
+	const sharedYAML = `
+tlsCertFilePath: /certs/shared.crt
+tlsKeyFilePath: /certs/shared.key
+`
+
+	t.Run("unset", func(t *testing.T) {
+		clearEnv(t)
+		cfg, err := LoadConfig(writeConfig(t, sharedYAML))
+		require.NoError(t, err)
+		require.Empty(t, cfg.BarkTlsCertFilePath)
+		require.Empty(t, cfg.BarkTlsKeyFilePath)
+		require.Equal(t, "/certs/shared.crt", cfg.TlsCertFilePath)
+		require.Equal(t, "/certs/shared.key", cfg.TlsKeyFilePath)
+	})
+
+	t.Run("yaml", func(t *testing.T) {
+		clearEnv(t)
+		cfg, err := LoadConfig(writeConfig(t, sharedYAML+`
+barkTlsCertFilePath: /certs/bark-yaml.crt
+barkTlsKeyFilePath: /certs/bark-yaml.key
+`))
+		require.NoError(t, err)
+		require.Equal(t, "/certs/bark-yaml.crt", cfg.BarkTlsCertFilePath)
+		require.Equal(t, "/certs/bark-yaml.key", cfg.BarkTlsKeyFilePath)
+		// The shared pair, which UTxO RPC reads, is left alone.
+		require.Equal(t, "/certs/shared.crt", cfg.TlsCertFilePath)
+		require.Equal(t, "/certs/shared.key", cfg.TlsKeyFilePath)
+	})
+
+	t.Run("env over yaml", func(t *testing.T) {
+		clearEnv(t)
+		t.Setenv("DINGO_BARK_TLS_CERT_FILE_PATH", "/certs/bark-env.crt")
+		t.Setenv("DINGO_BARK_TLS_KEY_FILE_PATH", "/certs/bark-env.key")
+		cfg, err := LoadConfig(writeConfig(t, sharedYAML+`
+barkTlsCertFilePath: /certs/bark-yaml.crt
+barkTlsKeyFilePath: /certs/bark-yaml.key
+`))
+		require.NoError(t, err)
+		require.Equal(t, "/certs/bark-env.crt", cfg.BarkTlsCertFilePath)
+		require.Equal(t, "/certs/bark-env.key", cfg.BarkTlsKeyFilePath)
+		require.Equal(t, "/certs/shared.crt", cfg.TlsCertFilePath)
+		require.Equal(t, "/certs/shared.key", cfg.TlsKeyFilePath)
+	})
+
+	t.Run("flag over env", func(t *testing.T) {
+		clearEnv(t)
+		t.Setenv("DINGO_BARK_TLS_CERT_FILE_PATH", "/certs/bark-env.crt")
+		t.Setenv("DINGO_BARK_TLS_KEY_FILE_PATH", "/certs/bark-env.key")
+		cfg, err := LoadConfig(writeConfig(t, sharedYAML))
+		require.NoError(t, err)
+		cmd := &cobra.Command{Use: "dingo"}
+		RegisterFlags(cmd)
+		require.NoError(t, cmd.ParseFlags([]string{
+			"--bark-tls-cert-file-path=/certs/bark-flag.crt",
+			"--bark-tls-key-file-path=/certs/bark-flag.key",
+		}))
+		require.NoError(t, ApplyFlags(cmd, cfg))
+		require.Equal(t, "/certs/bark-flag.crt", cfg.BarkTlsCertFilePath)
+		require.Equal(t, "/certs/bark-flag.key", cfg.BarkTlsKeyFilePath)
+		require.Equal(t, "/certs/shared.crt", cfg.TlsCertFilePath)
+		require.Equal(t, "/certs/shared.key", cfg.TlsKeyFilePath)
+	})
 }

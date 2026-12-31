@@ -34,6 +34,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/indexerdb"
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
@@ -47,6 +48,7 @@ import (
 	"github.com/blinklabs-io/dingo/ledger/epochengine"
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/dingo/ledger/governance"
+	"github.com/blinklabs-io/dingo/ledger/hardfork"
 	"github.com/blinklabs-io/dingo/mempool"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
@@ -123,6 +125,9 @@ var (
 	ErrProtocolParamsUnavailable = errors.New(
 		"protocol parameters not available",
 	)
+	// ErrMetadataLabelNotFound reports a metadata label no transaction
+	// carries.
+	ErrMetadataLabelNotFound = errors.New("metadata label not found")
 )
 
 // drepInactivityFromPParams reads the Conway-era drep_activity parameter from
@@ -923,6 +928,7 @@ func (a *NodeAdapter) LatestProtocolParamsJSON() ([]byte, error) {
 // EpochProtocolParams returns protocol parameters for the
 // requested epoch.
 func (a *NodeAdapter) EpochProtocolParams(
+	ctx context.Context,
 	epoch uint64,
 ) (ProtocolParamsInfo, error) {
 	// Resolve the era active at the requested epoch via the epoch
@@ -936,7 +942,7 @@ func (a *NodeAdapter) EpochProtocolParams(
 	// epoch-rollover commit landing between them can't surface a
 	// row whose era_id disagrees with the era chosen by GetEpoch.
 	db := a.db()
-	txn := db.Transaction(context.Background(), false)
+	txn := db.Transaction(ctx, false)
 	defer txn.Release()
 	epochRow, err := db.GetEpoch(epoch, txn)
 	if err != nil {
@@ -1010,9 +1016,21 @@ func (a *NodeAdapter) EpochProtocolParams(
 			ErrEpochNotFound,
 		)
 	}
+	var nodeCfg *cardano.CardanoNodeConfig
+	if a.ledgerState != nil {
+		nodeCfg = a.ledgerState.CardanoNodeConfig()
+	}
+	pparams, err = eras.RehydratePersistedPParams(nodeCfg, pparams)
+	if err != nil {
+		return ProtocolParamsInfo{}, fmt.Errorf(
+			"restore protocol parameters for epoch %d: %w",
+			epoch,
+			err,
+		)
+	}
 	if a.ledgerState != nil {
 		pparams, err = a.ledgerState.EpochPParamsForReporting(
-			context.Background(), db, txn, epoch, pparams,
+			ctx, db, txn, epoch, pparams,
 		)
 		if err != nil {
 			return ProtocolParamsInfo{}, fmt.Errorf(
@@ -1265,105 +1283,51 @@ func (a *NodeAdapter) Network(ctx context.Context) (NetworkInfo, error) {
 	}, nil
 }
 
-// NetworkEras returns hard-fork era summaries. Times are seconds since the
-// system start, as Blockfrost reports them. An era the chain forked through
-// at once, as Preview does from Byron to Alonzo at slot 0, has no epochs but
-// still has a summary of zero length at the end of the era before it; eras
-// after the latest one with epochs have not begun and are left out.
-func (a *NodeAdapter) NetworkEras() ([]NetworkEraInfo, error) {
-	activeEras := a.ledgerState.ActiveEras()
-	eraEpochs := make([][]models.Epoch, len(activeEras))
-	reached := 0
-	for i, era := range activeEras {
-		epochs, err := a.db().Metadata().
-			GetEpochsByEra(era.Id, nil)
-		if err != nil {
-			return nil, fmt.Errorf(
-				"get epochs for era %s: %w",
-				era.Name,
-				err,
-			)
-		}
-		eraEpochs[i] = epochs
-		if len(epochs) > 0 {
-			reached = i + 1
-		}
-	}
-	if reached == 0 {
-		return []NetworkEraInfo{}, nil
-	}
-	systemStart, err := a.ledgerState.SystemStart()
+// NetworkEras returns hard-fork era summaries, bounded as the node-to-client
+// era history is. Times are seconds since the system start, as Blockfrost
+// reports them. An era the chain forked through at once, as Preview does from
+// Byron to Alonzo at slot 0, has a summary of zero length; eras after the
+// current one have not begun and are left out.
+func (a *NodeAdapter) NetworkEras(
+	ctx context.Context,
+) ([]NetworkEraInfo, error) {
+	history, err := a.ledgerState.EraHistory(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("get system start: %w", err)
+		return nil, fmt.Errorf("get era history: %w", err)
 	}
-	ret := make([]NetworkEraInfo, 0, reached)
-	var bound NetworkEraBoundInfo
-	for i, era := range activeEras[:reached] {
-		params, err := eras.BuildEraParams(
-			a.ledgerState.CardanoNodeConfig(),
-			era,
-		)
-		if err != nil {
-			return nil, fmt.Errorf(
-				"build era params for %s: %w",
-				era.Name,
-				err,
-			)
+	ret := make([]NetworkEraInfo, 0, len(history))
+	for _, summary := range history {
+		era := eras.GetEraById(summary.EraID)
+		if era == nil {
+			return nil, fmt.Errorf("unknown era %d in history", summary.EraID)
 		}
-		epochs := eraEpochs[i]
-		if len(epochs) == 0 {
-			end := bound
-			ret = append(ret, NetworkEraInfo{
-				Era:   era.Name,
-				Start: bound,
-				End:   &end,
-				Params: NetworkEraParamsInfo{
-					EpochLength: params.EpochSize,
-					SlotLength: wholeSlotSeconds(
-						uint64(params.SlotLength.Milliseconds()), // #nosec G115 -- slot lengths are positive
-					),
-					SafeZone: params.SafeZoneSlots,
-				},
-			})
-			continue
+		var end *NetworkEraBoundInfo
+		if summary.End != nil {
+			bound := networkEraBound(*summary.End)
+			end = &bound
 		}
-		first := epochs[0]
-		last := epochs[len(epochs)-1]
-		startTime, err := a.ledgerState.SlotToTime(first.StartSlot)
-		if err != nil {
-			return nil, fmt.Errorf(
-				"get era %s start time: %w",
-				era.Name,
-				err,
-			)
-		}
-		endTime := startTime
-		for _, epoch := range epochs {
-			endTime = epochEndTime(endTime, epoch)
-		}
-		start := NetworkEraBoundInfo{
-			Time:  int64(startTime.Sub(systemStart) / time.Second),
-			Slot:  first.StartSlot,
-			Epoch: first.EpochId,
-		}
-		bound = NetworkEraBoundInfo{
-			Time:  int64(endTime.Sub(systemStart) / time.Second),
-			Slot:  last.StartSlot + uint64(last.LengthInSlots),
-			Epoch: last.EpochId + 1,
-		}
-		end := bound
+		slotLength := summary.Params.SlotLength.Milliseconds()
 		ret = append(ret, NetworkEraInfo{
 			Era:   era.Name,
-			Start: start,
-			End:   &end,
+			Start: networkEraBound(summary.Start),
+			End:   end,
 			Params: NetworkEraParamsInfo{
-				EpochLength: uint64(last.LengthInSlots),
-				SlotLength:  wholeSlotSeconds(uint64(last.SlotLength)),
-				SafeZone:    params.SafeZoneSlots,
+				EpochLength: summary.Params.EpochSize,
+				// #nosec G115 -- slot lengths are positive
+				SlotLength: wholeSlotSeconds(uint64(slotLength)),
+				SafeZone:   summary.Params.SafeZoneSlots,
 			},
 		})
 	}
 	return ret, nil
+}
+
+func networkEraBound(bound hardfork.Bound) NetworkEraBoundInfo {
+	return NetworkEraBoundInfo{
+		Time:  int64(bound.RelativeTime / time.Second),
+		Slot:  bound.Slot,
+		Epoch: bound.Epoch,
+	}
 }
 
 // wholeSlotSeconds rounds a slot length in milliseconds to the whole seconds
@@ -2625,6 +2589,7 @@ func (a *NodeAdapter) PoolsRetiring(
 // the on-chain anchor from the latest registration plus the off-chain
 // document fields when the cached fetch succeeded.
 func (a *NodeAdapter) PoolMetadata(
+	ctx context.Context,
 	poolID string,
 ) (PoolMetadataInfo, error) {
 	poolKeyHash, err := parsePoolID(poolID)
@@ -2633,7 +2598,7 @@ func (a *NodeAdapter) PoolMetadata(
 	}
 
 	db := a.db()
-	txn := db.Transaction(context.Background(), false)
+	txn := db.Transaction(ctx, false)
 	defer txn.Release()
 
 	pool, err := db.Metadata().GetPool(
@@ -3744,7 +3709,7 @@ func parseStakeAddress(
 		return lcommon.Address{}, 0, nil, ErrInvalidStakeAddress
 	}
 	zeroHash := lcommon.NewBlake2b224(nil)
-	if addr.PaymentKeyHash() != zeroHash ||
+	if models.HasPaymentCredential(addr) ||
 		addr.StakeKeyHash() == zeroHash {
 		return lcommon.Address{}, 0, nil, ErrInvalidStakeAddress
 	}
@@ -4175,7 +4140,7 @@ func parseAddressOrPaymentCred(
 	}
 	// Reject inputs without a payment part (e.g. stake addresses), which
 	// the Blockfrost address endpoints treat as malformed.
-	if addr.PaymentKeyHash() == lcommon.NewBlake2b224(nil) {
+	if !models.HasPaymentCredential(addr) {
 		return lcommon.Address{}, false, fmt.Errorf(
 			"address has no payment part: %w",
 			ErrInvalidAddress,
@@ -4192,9 +4157,9 @@ func exactAddressCandidates(
 ) (models.UtxoAddressPattern, bool) {
 	var pattern models.UtxoAddressPattern
 	zero := lcommon.NewBlake2b224(nil)
-	if pk := addr.PaymentKeyHash(); pk != zero {
+	if models.HasPaymentCredential(addr) {
 		script := models.PaymentScriptFromAddress(addr)
-		pattern.PaymentPart = pk.Bytes()
+		pattern.PaymentPart = addr.PaymentKeyHash().Bytes()
 		pattern.PaymentScript = &script
 	}
 	if sk := addr.StakeKeyHash(); sk != zero {
@@ -4556,18 +4521,9 @@ func (a *NodeAdapter) addressUTXOs(ctx context.Context,
 		return nil, 0, err
 	}
 
-	var pattern models.UtxoAddressPattern
-	if isPaymentCred {
-		paymentScript := models.PaymentScriptFromAddress(addr)
-		pattern = models.UtxoAddressPattern{
-			PaymentPart:   addr.PaymentKeyHash().Bytes(),
-			PaymentScript: &paymentScript,
-		}
-	} else {
-		pattern, err = models.ExactUtxoAddressPattern(addr)
-		if err != nil {
-			return nil, 0, err
-		}
+	pattern, err := utxoAddressPattern(addr, isPaymentCred)
+	if err != nil {
+		return nil, 0, err
 	}
 	db := a.db()
 	txn := db.Transaction(ctx, false)
@@ -4676,7 +4632,7 @@ func (a *NodeAdapter) addressUTXOs(ctx context.Context,
 	}
 	if len(paged) == 0 {
 		//nolint:contextcheck // UtxosWithHistory takes its context from txn
-		if err := a.checkUTxOListingTarget(
+		if err := a.checkListingTarget(
 			address, pattern, filter, txn,
 		); err != nil {
 			return nil, 0, err
@@ -4844,10 +4800,28 @@ func (a *NodeAdapter) lovelaceOnlyUtxoRefs(
 	return kept, nil
 }
 
-// checkUTxOListingTarget runs Blockfrost's existence checks for a UTxO
-// listing with no rows: an address no output ever paid is not found, and so
-// is an asset never minted, checked after the address.
-func (a *NodeAdapter) checkUTxOListingTarget(
+// utxoAddressPattern matches the outputs of an exact address, or of every
+// address of a bare payment credential.
+func utxoAddressPattern(
+	addr lcommon.Address,
+	isPaymentCred bool,
+) (models.UtxoAddressPattern, error) {
+	if !isPaymentCred {
+		return models.ExactUtxoAddressPattern(addr)
+	}
+	// Key and script hashes share one namespace; the credential's prefix
+	// says which one it names.
+	paymentScript := models.PaymentScriptFromAddress(addr)
+	return models.UtxoAddressPattern{
+		PaymentPart:   addr.PaymentKeyHash().Bytes(),
+		PaymentScript: &paymentScript,
+	}, nil
+}
+
+// checkListingTarget runs Blockfrost's existence checks for a listing with no
+// rows: an address no output ever paid is not found, and so is an asset never
+// minted, checked after the address.
+func (a *NodeAdapter) checkListingTarget(
 	address string,
 	pattern models.UtxoAddressPattern,
 	filter *assetFilter,
@@ -5036,9 +5010,6 @@ func (a *NodeAdapter) AddressTransactions(
 			err,
 		)
 	}
-	if !fromSatisfiable {
-		return []AddressTransactionInfo{}, 0, nil
-	}
 	to, toSatisfiable, err := a.resolveBlockRangeBound(
 		ctx, txn, params.To, false,
 	)
@@ -5048,18 +5019,36 @@ func (a *NodeAdapter) AddressTransactions(
 			err,
 		)
 	}
-	if !toSatisfiable {
-		return []AddressTransactionInfo{}, 0, nil
-	}
 
-	if isPaymentCred {
-		return a.paymentCredTransactions(
-			ctx, txn, addr, params.Pagination, from, to,
-		)
-	}
-	return a.exactAddressTransactions(
-		ctx, txn, address, addr, params.Pagination, from, to,
+	var (
+		txs   []AddressTransactionInfo
+		total int
 	)
+	if fromSatisfiable && toSatisfiable {
+		if isPaymentCred {
+			txs, total, err = a.paymentCredTransactions(
+				ctx, txn, addr, params.Pagination, from, to,
+			)
+		} else {
+			txs, total, err = a.exactAddressTransactions(
+				ctx, txn, address, addr, params.Pagination, from, to,
+			)
+		}
+	}
+	if err != nil || total > 0 {
+		return txs, total, err
+	}
+	// A listing without a transaction is empty for an address that was on
+	// chain; Blockfrost answers 404 for any other.
+	pattern, err := utxoAddressPattern(addr, isPaymentCred)
+	if err != nil {
+		return nil, 0, err
+	}
+	//nolint:contextcheck // checkListingTarget takes its context from txn
+	if err := a.checkListingTarget(address, pattern, nil, txn); err != nil {
+		return nil, 0, err
+	}
+	return []AddressTransactionInfo{}, 0, nil
 }
 
 // exactAddressTransactions pages the transactions of an exact address. Count
@@ -5238,6 +5227,12 @@ func (a *NodeAdapter) metadataLabelPage(
 			"count transactions by metadata label %d: %w",
 			label,
 			err,
+		)
+	}
+	// Blockfrost answers 404 for a label no transaction carries.
+	if total == 0 {
+		return nil, 0, fmt.Errorf(
+			"metadata label %d: %w", label, ErrMetadataLabelNotFound,
 		)
 	}
 	offset, ok := paginationOffset(params)

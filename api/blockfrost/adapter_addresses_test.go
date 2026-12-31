@@ -576,10 +576,11 @@ func TestNodeAdapterAddressTransactionsRejectForeignNetwork(t *testing.T) {
 		nil,
 	)
 	require.NoError(t, err)
+	// The testnet address is accepted and, never seen, is not found.
 	_, _, err = adapter.AddressTransactions(
 		context.Background(), testnet.String(), params,
 	)
-	require.NoError(t, err)
+	require.ErrorIs(t, err, ErrAddressNotFound)
 
 	mainnet, err := lcommon.NewAddressFromParts(
 		lcommon.AddressTypeKeyNone,
@@ -1004,6 +1005,69 @@ func TestNodeAdapterAddressTotalReadBudget(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// The totals sum stored columns, so output CBOR is read only where an exact
+// address has to be matched on it: neither with the address index complete nor
+// for a bare payment credential.
+func TestNodeAdapterAddressTotalReadsCborOnlyToMatch(t *testing.T) {
+	t.Parallel()
+	for name, indexed := range map[string]bool{
+		"complete address index":   true,
+		"incomplete address index": false,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			adapter, raw, db := newDBBackedAdapter(t)
+			addr, payment, _ := testKeyAddress(t, 0xd4, 0)
+			sibling, _, _ := testKeyAddress(t, 0xd4, 0xd5)
+			credential, err := bech32EncodeData("addr_vkh", payment)
+			require.NoError(t, err)
+			insertAdapterTransaction(t, raw, &models.Transaction{
+				Hash: fill32(0x70), Slot: 9, Valid: true,
+			})
+			seedAddressOutput(
+				t, raw, db, addr, fill32(0x71), 10, 2_000_000,
+				[]models.Asset{
+					{PolicyId: payment, Name: []byte("T"), Amount: 4},
+				},
+				fill32(0x70),
+			)
+			seedAddressOutput(
+				t, raw, db, addr, fill32(0x72), 11, 3_000_000, nil, nil,
+			)
+			seedAddressOutput(
+				t, raw, db, sibling, fill32(0x73), 12, 7_000_000, nil, nil,
+			)
+			if indexed {
+				for _, hash := range []byte{0x71, 0x72, 0x73} {
+					require.NoError(t, db.BlobTxn(true).Do(
+						func(txn *database.Txn) error {
+							return db.Blob().DeleteUtxo(
+								txn.Blob(), fill32(hash), 0,
+							)
+						},
+					))
+				}
+			} else {
+				markAddressIndexIncomplete(t, db)
+			}
+
+			for address, received := range map[string]string{
+				addr.String(): "5000000",
+				credential:    "12000000",
+			} {
+				got, err := adapter.AddressTotal(t.Context(), address)
+				require.NoError(t, err)
+				require.Len(t, got.ReceivedSum, 2)
+				require.Equal(t, received, got.ReceivedSum[0].Quantity)
+				require.Equal(t, "4", got.ReceivedSum[1].Quantity)
+				require.Len(t, got.SentSum, 2)
+				require.Equal(t, "2000000", got.SentSum[0].Quantity)
+				require.Equal(t, "4", got.SentSum[1].Quantity)
+			}
+		})
+	}
+}
+
 func TestNodeAdapterAddressTotalStopsOnCancelledContext(t *testing.T) {
 	t.Parallel()
 	adapter, raw, db := newDBBackedAdapter(t)
@@ -1061,4 +1125,27 @@ func TestNodeAdapterAddressAssetUTXOsByPaymentCredential(t *testing.T) {
 	require.Len(t, lovelace, 1)
 	require.Equal(t, base.String(), lovelace[0].Address)
 	require.Equal(t, "3000000", lovelace[0].Amount[0].Quantity)
+}
+
+func TestNodeAdapterAddressWithZeroPaymentHash(t *testing.T) {
+	t.Parallel()
+	for name, paymentByte := range map[string]byte{
+		"other hash (control)": 0x81,
+		"zero hash":            0x00,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			adapter, raw, db := newDBBackedAdapter(t)
+			addr, _, _ := testKeyAddress(t, paymentByte, 0)
+			tx := seedAddressOutput(
+				t, raw, db, addr, fill32(0x11), 10, 5_000_000, nil, nil,
+			)
+			linkAddressTransaction(t, raw, addr, tx.ID, 10)
+
+			got, err := adapter.AddressTotal(t.Context(), addr.String())
+			require.NoError(t, err)
+			require.Equal(t, "5000000", got.ReceivedSum[0].Quantity)
+			require.Equal(t, 1, got.TxCount)
+		})
+	}
 }

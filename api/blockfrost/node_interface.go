@@ -110,13 +110,16 @@ type BlockfrostNode interface {
 
 	// EpochProtocolParams returns protocol parameters for a
 	// specific epoch.
-	EpochProtocolParams(epoch uint64) (ProtocolParamsInfo, error)
+	EpochProtocolParams(
+		ctx context.Context,
+		epoch uint64,
+	) (ProtocolParamsInfo, error)
 
 	// Network returns current network supply and stake information.
 	Network(ctx context.Context) (NetworkInfo, error)
 
 	// NetworkEras returns hard-fork era summaries.
-	NetworkEras() ([]NetworkEraInfo, error)
+	NetworkEras(ctx context.Context) ([]NetworkEraInfo, error)
 
 	// Genesis returns Shelley genesis configuration values.
 	Genesis() (GenesisInfo, error)
@@ -283,7 +286,10 @@ type BlockfrostNode interface {
 	) ([]PoolUpdateInfo, int, error)
 
 	// PoolMetadata returns the registered metadata for a pool.
-	PoolMetadata(poolID string) (PoolMetadataInfo, error)
+	PoolMetadata(
+		ctx context.Context,
+		poolID string,
+	) (PoolMetadataInfo, error)
 
 	// PoolDetail returns the OpenAPI pool detail object for the requested
 	// pool (bech32 or hex ID), computing epoch-sensitive aggregates
@@ -303,7 +309,8 @@ type BlockfrostNode interface {
 	// AddressTransactions returns the paginated transaction
 	// history for an address, optionally restricted to an
 	// inclusive from/to block-range position, along with the total
-	// number of matching results before pagination.
+	// number of matching results before pagination. An address that
+	// was never on chain yields ErrAddressNotFound.
 	AddressTransactions(
 		ctx context.Context,
 		address string,
@@ -311,7 +318,9 @@ type BlockfrostNode interface {
 	) ([]AddressTransactionInfo, int, error)
 
 	// MetadataTransactions returns the paginated transactions
-	// containing the requested metadata label, with JSON values.
+	// containing the requested metadata label, with JSON values. A
+	// label no transaction carries yields ErrMetadataLabelNotFound,
+	// here and in MetadataTransactionsCBOR.
 	MetadataTransactions(
 		ctx context.Context,
 		label uint64,

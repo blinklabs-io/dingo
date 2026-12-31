@@ -47,6 +47,12 @@ const (
 	eraDijkstra
 )
 
+// limitsRefScripts reports whether blocks of the era carry a reference-script
+// size limit: they do from Conway on.
+func (e eraKind) limitsRefScripts() bool {
+	return e >= eraConway
+}
+
 // isTPraos reports whether the era runs on TPraos (Shelley→Alonzo).
 // TPraos eras carry two VRF proofs (nonce + leader) in flat header
 // fields; Praos eras (Babbage/Conway) carry a single combined VRF
@@ -73,10 +79,12 @@ func (e eraKind) usesIndefInvalidList() bool {
 // It is filled by extractPParamsLimits via per-era type-switch so the
 // builder does not depend on a single era's pparams struct.
 type pparamsLimits struct {
-	era              eraKind
-	maxTxSize        uint64
-	maxBlockSize     uint64
-	maxExUnits       lcommon.ExUnits // zero for pre-Alonzo eras (no Plutus)
+	era          eraKind
+	maxTxSize    uint64
+	maxBlockSize uint64
+	maxExUnits   lcommon.ExUnits // zero for pre-Alonzo eras (no Plutus)
+	// maxRefScriptSize bounds a block's reference-script bytes from Conway
+	// on; earlier eras have no such limit and leave it zero.
 	maxRefScriptSize uint64
 	protoMajor       uint64
 	protoMinor       uint64
@@ -120,12 +128,13 @@ func extractPParamsLimits(p lcommon.ProtocolParameters) (pparamsLimits, error) {
 		}, nil
 	case *conway.ConwayProtocolParameters:
 		return pparamsLimits{
-			era:          eraConway,
-			maxTxSize:    uint64(pp.MaxTxSize),
-			maxBlockSize: uint64(pp.MaxBlockBodySize),
-			maxExUnits:   pp.MaxBlockExUnits,
-			protoMajor:   headerMajorAtLeast(pp.ProtocolVersion.Major, conway.MinProtocolVersionConway),
-			protoMinor:   uint64(pp.ProtocolVersion.Minor),
+			era:              eraConway,
+			maxTxSize:        uint64(pp.MaxTxSize),
+			maxBlockSize:     uint64(pp.MaxBlockBodySize),
+			maxExUnits:       pp.MaxBlockExUnits,
+			maxRefScriptSize: conway.MaxRefScriptSizePerBlock,
+			protoMajor:       headerMajorAtLeast(pp.ProtocolVersion.Major, conway.MinProtocolVersionConway),
+			protoMinor:       uint64(pp.ProtocolVersion.Minor),
 		}, nil
 	case *babbage.BabbageProtocolParameters:
 		return pparamsLimits{
@@ -188,55 +197,54 @@ func decodeMempoolTx(mempoolTx MempoolTransaction) (ledger.Transaction, error) {
 	return tx, nil
 }
 
-// splitTxCbor decomposes a transaction's CBOR into the raw body and
-// witness-set bytes. Working at the byte level keeps block assembly
-// era-agnostic: we don't need typed body / witness slices once we
-// have the canonical encoded forms.
+// splitTxCborParts returns the raw transaction components used by block
+// assembly. Working at the byte level keeps block assembly era-agnostic:
+// we don't need typed body / witness slices once we have the encoded forms.
 //
 // Pre-Alonzo (Shelley/Allegra/Mary) txs are 2- or 3-element arrays
 // ([body, witnesses] or [body, witnesses, metadata]); Alonzo+ txs are
 // 4-element arrays ([body, witnesses, isValid, auxData]). We accept
 // both and always pull positions 0 and 1.
-func splitTxCbor(txCbor []byte) (body, witnesses cbor.RawMessage, err error) {
+func splitTxCborParts(txCbor []byte) ([4]txCBORView, int, error) {
 	parts, count, decErr := decodeTxCBORParts(txCbor)
 	if decErr != nil {
-		return nil, nil, fmt.Errorf("decode tx as array: %w", decErr)
+		return parts, count, fmt.Errorf("decode tx as array: %w", decErr)
 	}
 	if count < 2 || count > 4 {
-		return nil, nil, fmt.Errorf(
+		return parts, count, fmt.Errorf(
 			"expected 2-4 element tx array, got %d", count,
 		)
 	}
-	return cbor.RawMessage(parts[0]), cbor.RawMessage(parts[1]), nil
+	return parts, count, nil
 }
 
-// dijkstraBlockTransactionCbor returns the Dijkstra block-body form of a
+// dijkstraBlockTransactionParts returns the Dijkstra block-body form of a
 // transaction. Local tx submission uses [body, witnesses, is_valid, aux],
 // while Dijkstra blocks use [body, witnesses, aux, is_valid]. Dijkstra
 // removed the block-body invalid transaction index field but keeps validity
 // per transaction. Older mempool encodings without the validity flag are
 // normalized to that form.
-func dijkstraBlockTransactionCbor(
-	txCbor []byte,
+func dijkstraBlockTransactionParts(
+	parts [4]txCBORView,
+	count int,
 ) (cbor.RawMessage, error) {
-	parts, count, decErr := decodeTxCBORParts(txCbor)
-	if decErr != nil {
-		return nil, fmt.Errorf("decode Dijkstra tx as array: %w", decErr)
-	}
 	switch count {
 	case 3:
 		return encodeFourRawCBORParts(
 			parts[0], parts[1], parts[2], []byte{0xf5},
 		), nil
 	case 4:
-		var isValid bool
-		if _, decErr := cbor.Decode(parts[2], &isValid); decErr != nil {
-			return nil, fmt.Errorf("decode Dijkstra is_valid: %w", decErr)
-		}
-		if !isValid {
-			return nil, errors.New(
-				"dijkstra admitted transaction has is_valid=false",
-			)
+		if len(parts[2]) != 1 || parts[2][0] != 0xf5 {
+			// Preserve decoder errors for every other encoding.
+			var isValid bool
+			if _, decErr := cbor.Decode(parts[2], &isValid); decErr != nil {
+				return nil, fmt.Errorf("decode Dijkstra is_valid: %w", decErr)
+			}
+			if !isValid {
+				return nil, errors.New(
+					"dijkstra admitted transaction has is_valid=false",
+				)
+			}
 		}
 		return encodeFourRawCBORParts(
 			parts[0], parts[1], parts[3], parts[2],

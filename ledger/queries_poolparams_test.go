@@ -615,15 +615,17 @@ func TestStakePoolParamsBlsKeyEncoding(t *testing.T) {
 	require.Equal(t, []byte(keyCbor), []byte(fields[2]))
 }
 
-// TestQueryStakePoolParams_BlsKeyFromProtocolVersion12 reports the registered
-// BLS key only once the live protocol version is 12.
-func TestQueryStakePoolParams_BlsKeyFromProtocolVersion12(t *testing.T) {
+// TestQueryStakePoolParams_NeverReportsBlsKey: the ledger answers
+// GetStakePoolParams by converting the stored pool state back to parameters,
+// and the state keeps no proof of possession, so the record has nine fields
+// at every protocol version, a registered BLS key included.
+func TestQueryStakePoolParams_NeverReportsBlsKey(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
 		major  uint
 		fields byte
-	}{{11, 0x89}, {12, 0x8a}} {
+	}{{11, 0x89}, {12, 0x89}} {
 		db := newTestDB(t)
 		ls := newPoolDistr2Ledger(t, db)
 		ls.config.CardanoNodeConfig = newTestEraHistoryCfg(t)
@@ -655,17 +657,62 @@ func TestQueryStakePoolParams_BlsKeyFromProtocolVersion12(t *testing.T) {
 		require.NoError(t, err)
 		// 81 a1 581c<pool> then the record header.
 		require.Equal(t, tc.fields, gotCbor[2+2+28+0], "pv %d", tc.major)
-		if tc.fields == 0x8a {
-			require.Contains(
-				t,
-				hex.EncodeToString(gotCbor),
-				"5860"+strings.Repeat("66", 96)+"5830"+strings.Repeat("77", 48),
-			)
-		}
+		require.NotContains(
+			t,
+			hex.EncodeToString(gotCbor),
+			strings.Repeat("66", 96),
+			"pv %d",
+			tc.major,
+		)
 	}
 }
 
-func TestQueryStakePoolParams_GenesisRelayWireOrderAndBlsKey(t *testing.T) {
+// TestQueryStakePoolParams_OmitsAKeyImportedWithoutProof: the record encodes a
+// key together with its proof, so a key a snapshot imported without one is
+// left out rather than encoded as a key with a null proof.
+func TestQueryStakePoolParams_OmitsAKeyImportedWithoutProof(t *testing.T) {
+	t.Parallel()
+
+	db := newTestDB(t)
+	ls := newPoolDistr2Ledger(t, db)
+	ls.config.CardanoNodeConfig = newTestEraHistoryCfg(t)
+	setStakePoolParamsLiveState(ls, 0, 0, 10)
+	pool := repeatedBytes(28, 0x11)
+	setProtocolMajorEra(t, ls, 12)
+	epoch := uint64(3)
+	require.NoError(t, fxImportPool(t, ls.db, t.Context(), nil, &models.Pool{
+		PoolKeyHash:    pool,
+		VrfKeyHash:     repeatedBytes(32, 0xAA),
+		RewardAccount:  repeatedBytes(28, 0x22),
+		LeiosKeyPublic: repeatedBytes(96, 0x66),
+	}, &models.PoolRegistration{
+		PoolKeyHash:               pool,
+		VrfKeyHash:                repeatedBytes(32, 0xAA),
+		RewardAccount:             repeatedBytes(28, 0x22),
+		LeiosKeyPublic:            repeatedBytes(96, 0x66),
+		LeiosKeyRegistrationEpoch: &epoch,
+		AddedSlot:                 1,
+	}))
+
+	got, err := ls.Query(
+		t.Context(),
+		inLedgerEra(t, ls, stakePoolParamsQuery(pool)),
+		QueryPoint{},
+	)
+	require.NoError(t, err)
+	gotCbor, err := cbor.Encode(got)
+	require.NoError(t, err)
+	// 81 a1 581c<pool> then the record header: nine fields, no key.
+	t.Logf("DBG %x", gotCbor)
+	require.Equal(t, byte(0x89), gotCbor[2+2+28+0])
+	require.NotContains(
+		t,
+		hex.EncodeToString(gotCbor),
+		strings.Repeat("66", 96),
+	)
+}
+
+func TestQueryStakePoolParams_GenesisRelayWireOrder(t *testing.T) {
 	t.Parallel()
 
 	db := fxOpenDB(t)
@@ -738,11 +785,7 @@ func TestQueryStakePoolParams_GenesisRelayWireOrderAndBlsKey(t *testing.T) {
 	encoded := hex.EncodeToString(gotCbor)
 	require.Contains(t, encoded, "44c0a80101")
 	require.Contains(t, encoded, "50b80d0120000000000000000001000000")
-	require.Contains(
-		t,
-		encoded,
-		"5860"+strings.Repeat("66", 96)+"5830"+strings.Repeat("77", 48),
-	)
+	require.NotContains(t, encoded, strings.Repeat("66", 96))
 }
 
 func TestQueryStakePoolParams_SnapshotRelayWireOrder(t *testing.T) {
@@ -817,4 +860,59 @@ func TestInitialPoolsReadsGenesisLeiosKey(t *testing.T) {
 	require.NotNil(t, got)
 	require.Equal(t, key.PublicKey, got.PublicKey)
 	require.Equal(t, key.PossessionProof, got.PossessionProof)
+}
+
+// A key imported from a ledger state snapshot has no proof, and the pool
+// parameters encode a key together with its proof, so the stake pool params
+// and pool state replies leave it out rather than write a key with a null
+// proof that a client cannot decode.
+func TestQueryPoolParamsAndPoolState_OmitAKeyImportedWithoutProof(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	db := newTestDB(t)
+	ls := newPoolDistr2Ledger(t, db)
+	ls.config.CardanoNodeConfig = newTestEraHistoryCfg(t)
+	setStakePoolParamsLiveState(ls, 0, 0, 10)
+	pool := repeatedBytes(28, 0x11)
+	setProtocolMajorEra(t, ls, 12)
+	registeredIn := uint64(3)
+	require.NoError(t, fxImportPool(t, ls.db, t.Context(), nil, &models.Pool{
+		PoolKeyHash:    pool,
+		VrfKeyHash:     repeatedBytes(32, 0xAA),
+		RewardAccount:  repeatedBytes(28, 0x22),
+		LeiosKeyPublic: repeatedBytes(96, 0x66),
+	}, &models.PoolRegistration{
+		PoolKeyHash:               pool,
+		VrfKeyHash:                repeatedBytes(32, 0xAA),
+		RewardAccount:             repeatedBytes(28, 0x22),
+		LeiosKeyPublic:            repeatedBytes(96, 0x66),
+		LeiosKeyRegistrationEpoch: &registeredIn,
+		AddedSlot:                 1,
+	}))
+	keyBytes := strings.Repeat("66", 96)
+
+	got, err := ls.Query(
+		t.Context(),
+		inLedgerEra(t, ls, stakePoolParamsQuery(pool)),
+		QueryPoint{},
+	)
+	require.NoError(t, err)
+	gotCbor, err := cbor.Encode(got)
+	require.NoError(t, err)
+	// 81 a1 581c<pool> then the record header: nine fields, no BLS key.
+	t.Logf("DBG %x", gotCbor)
+	require.Equal(t, byte(0x89), gotCbor[2+2+28+0])
+	require.NotContains(t, hex.EncodeToString(gotCbor), keyBytes)
+
+	got, err = ls.Query(
+		t.Context(),
+		inLedgerEra(t, ls, poolStateQuery([][]byte{pool})),
+		QueryPoint{},
+	)
+	require.NoError(t, err)
+	gotCbor, err = cbor.Encode(got)
+	require.NoError(t, err)
+	require.NotContains(t, hex.EncodeToString(gotCbor), keyBytes)
 }

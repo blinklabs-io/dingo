@@ -927,15 +927,60 @@ func incrementalSession(
 		}
 	}
 
-	// cardanoConn is predeclared and assigned (not :=) below so the
-	// RollForward/RollBackward closures, built as part of the same
-	// ouroboros.New call that produces it, capture this variable by
-	// reference: they only ever run after Sync starts, well after
+	// cardanoConn is assigned after the callbacks are built, so they capture
+	// the same variable by reference. They only run after Sync starts, when
 	// cardanoConn holds its real value. Its LocalStateQuery half is reused
 	// for cardano-node's own per-block queries -- Ouroboros multiplexes
 	// ChainSync and LocalStateQuery over one connection by design, so this
 	// needs no separate dial to cardano-node at all.
 	var cardanoConn *ouroboros.Connection
+	chainSyncConfig, configErr := chainsync.NewConfig(
+		chainsync.WithRollForwardFunc(
+			func(
+				_ chainsync.CallbackContext,
+				blockType uint,
+				blockData any,
+				_ chainsync.Tip,
+			) error {
+				block, ok := blockData.(lcommon.Block)
+				if !ok {
+					err := fmt.Errorf(
+						"unexpected roll-forward payload type %T for block type %d",
+						blockData,
+						blockType,
+					)
+					reportBlockErr(err)
+					return err
+				}
+				if err := handleIncrementalBlock(
+					ctx, cfg, cursor, worker, dingoConn, cardanoConn, block,
+				); err != nil {
+					reportBlockErr(err)
+					return err
+				}
+				blockValidated.Store(true)
+				return nil
+			},
+		),
+		chainsync.WithRollBackwardFunc(
+			func(
+				_ chainsync.CallbackContext,
+				point pcommon.Point,
+				_ chainsync.Tip,
+			) error {
+				if err := handleIncrementalRollback(cfg, cursor, worker, point); err != nil {
+					reportBlockErr(err)
+					return err
+				}
+				return nil
+			},
+		),
+	)
+	if configErr != nil {
+		stopDialCancel()
+		rawConn.Close() //nolint:errcheck
+		return false, fmt.Errorf("create ChainSync config: %w", configErr)
+	}
 	cardanoConn, connErr := ouroboros.New(
 		ouroboros.WithConnection(rawConn),
 		ouroboros.WithNetworkMagic(cfg.Magic),
@@ -957,48 +1002,7 @@ func incrementalSession(
 				maxLocalStateQueryReadBufferSize,
 			),
 		)),
-		ouroboros.WithChainSyncConfig(chainsync.NewConfig(
-			chainsync.WithRollForwardFunc(
-				func(
-					_ chainsync.CallbackContext,
-					blockType uint,
-					blockData any,
-					_ chainsync.Tip,
-				) error {
-					block, ok := blockData.(lcommon.Block)
-					if !ok {
-						err := fmt.Errorf(
-							"unexpected roll-forward payload type %T for block type %d",
-							blockData,
-							blockType,
-						)
-						reportBlockErr(err)
-						return err
-					}
-					if err := handleIncrementalBlock(
-						ctx, cfg, cursor, worker, dingoConn, cardanoConn, block,
-					); err != nil {
-						reportBlockErr(err)
-						return err
-					}
-					blockValidated.Store(true)
-					return nil
-				},
-			),
-			chainsync.WithRollBackwardFunc(
-				func(
-					_ chainsync.CallbackContext,
-					point pcommon.Point,
-					_ chainsync.Tip,
-				) error {
-					if err := handleIncrementalRollback(cfg, cursor, worker, point); err != nil {
-						reportBlockErr(err)
-						return err
-					}
-					return nil
-				},
-			),
-		)),
+		ouroboros.WithChainSyncConfig(chainSyncConfig),
 	)
 	stopDialCancel()
 	if connErr != nil {

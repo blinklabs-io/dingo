@@ -20,9 +20,11 @@ import (
 )
 
 type dijkstraProtocolPolicy struct {
-	proofDomain lcommon.DijkstraBlsProofDomain
-	keyEncoding lcommon.DijkstraBlsKeyEncoding
-	headerHash  lcommon.DijkstraHeaderHashEncoding
+	proofDomain         lcommon.DijkstraBlsProofDomain
+	keyEncoding         lcommon.DijkstraBlsKeyEncoding
+	headerHash          lcommon.DijkstraHeaderHashEncoding
+	legacyPraosHeader   bool
+	legacyNodeToNodeV16 bool
 }
 
 // DijkstraPoolBlsProofDomain selects the proof domain for the configured
@@ -55,6 +57,28 @@ func DijkstraBlockHeaderHashEncoding(
 	magic uint32,
 ) lcommon.DijkstraHeaderHashEncoding {
 	return dijkstraProtocolPolicyFor(c, network, magic).headerHash
+}
+
+// DijkstraLegacyPraosHeader reports whether the exact historical chain uses
+// the pre-Node-12 ten-field header body. Current Dijkstra chains require twelve
+// fields even when they carry no certificate or announcement.
+func DijkstraLegacyPraosHeader(
+	c *CardanoNodeConfig,
+	network string,
+	magic uint32,
+) bool {
+	return dijkstraProtocolPolicyFor(c, network, magic).legacyPraosHeader
+}
+
+// DijkstraLegacyNodeToNodeV16 selects the five-field version-16 proposal only
+// for exact historical DijkstraNet genesis identities. Current chains keep the
+// reference four-field proposal independently of their block-header encoding.
+func DijkstraLegacyNodeToNodeV16(
+	c *CardanoNodeConfig,
+	network string,
+	magic uint32,
+) bool {
+	return dijkstraProtocolPolicyFor(c, network, magic).legacyNodeToNodeV16
 }
 
 func dijkstraProtocolPolicyFor(
@@ -100,9 +124,11 @@ func dijkstraProtocolPolicyFor(
 			"ad58e282eff1f48c241faf6319f88ed54843821627a6be69470f05d7904e4601",
 		)) {
 		return dijkstraProtocolPolicy{
-			proofDomain: lcommon.DijkstraBlsProofDomainLegacySig,
-			keyEncoding: lcommon.DijkstraBlsKeyEncodingCompressed,
-			headerHash:  lcommon.DijkstraHeaderHashFullCbor,
+			proofDomain:         lcommon.DijkstraBlsProofDomainLegacySig,
+			legacyPraosHeader:   true,
+			legacyNodeToNodeV16: true,
+			keyEncoding:         lcommon.DijkstraBlsKeyEncodingCompressed,
+			headerHash:          lcommon.DijkstraHeaderHashFullCbor,
 		}
 	}
 	musashi := ouroboros.NetworkCardanoMusashi

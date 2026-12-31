@@ -276,7 +276,7 @@ func TestCompleteTracingWiresNativeRecorders(t *testing.T) {
 	span.End()
 	require.NotNil(t, n.requestWriteRecorder)
 	require.NotNil(t, n.bodyReceiveRecorder)
-	cfg := n.newOuroborosConfig(false, 0, 0)
+	cfg := n.newOuroborosConfig(false, 0)
 	require.Same(t, n.requestWriteRecorder, cfg.RequestWriteRecorder)
 	require.Same(t, n.bodyReceiveRecorder, cfg.BodyReceiveRecorder)
 	for _, stop := range n.shutdownFuncs {

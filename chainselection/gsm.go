@@ -85,7 +85,8 @@ type HistoricityDisconnect struct {
 
 // gsmPeer is one ChainSync connection as the exit rule sees it.
 type gsmPeer struct {
-	connId ouroboros.ConnectionId
+	connId  ouroboros.ConnectionId
+	sortKey string
 	// idle is true when the peer's latest MsgAwaitReply is at its delivered
 	// frontier and no delivered header waits for admission.
 	idle bool
@@ -159,17 +160,36 @@ func (cs *ChainSelector) appliedLocalTipLocked() (ochainsync.Tip, bool) {
 // from: the node's ChainSync connections, observers included, and every
 // connection the selector tracks.
 func (cs *ChainSelector) gsmConnectionsLocked() []ouroboros.ConnectionId {
-	seen := make(map[ouroboros.ConnectionId]struct{})
+	var seen map[ouroboros.ConnectionId]struct{}
 	var conns []ouroboros.ConnectionId
 	add := func(connId ouroboros.ConnectionId) {
-		if _, ok := seen[connId]; ok {
-			return
+		if seen == nil {
+			if slices.Contains(conns, connId) {
+				return
+			}
+		} else {
+			if _, ok := seen[connId]; ok {
+				return
+			}
 		}
 		if cs.config.ConnectionLive != nil &&
 			!cs.config.ConnectionLive(connId) {
 			return
 		}
-		seen[connId] = struct{}{}
+		if seen != nil {
+			seen[connId] = struct{}{}
+		} else if len(conns) == 16 {
+			seen = make(map[ouroboros.ConnectionId]struct{}, max(
+				17,
+				len(cs.peerTips),
+				len(cs.deliveredPeerTips),
+				len(cs.awaiting),
+			))
+			for _, existing := range conns {
+				seen[existing] = struct{}{}
+			}
+			seen[connId] = struct{}{}
+		}
 		conns = append(conns, connId)
 	}
 	if cs.config.ChainSyncConnections != nil {
@@ -196,7 +216,9 @@ func (cs *ChainSelector) gsmConnectionsLocked() []ouroboros.ConnectionId {
 func (cs *ChainSelector) gsmSnapshotLocked() gsmSnapshot {
 	snap := gsmSnapshot{now: time.Now(), cutoff: cs.historicityCutoffLocked()}
 	snap.localTip, snap.localTipKnown = cs.appliedLocalTipLocked()
-	for _, connId := range cs.gsmConnectionsLocked() {
+	conns := cs.gsmConnectionsLocked()
+	snap.peers = make([]gsmPeer, 0, len(conns))
+	for _, connId := range conns {
 		peer := gsmPeer{
 			connId:       connId,
 			pendingCount: len(cs.pendingPeerTips[connId]),
@@ -217,10 +239,15 @@ func (cs *ChainSelector) gsmSnapshotLocked() gsmSnapshot {
 			(!peer.haveTip || pointsEqual(*peer.await, peer.tip.Point))
 		snap.peers = append(snap.peers, peer)
 	}
-	// Map iteration order is random; sameAs compares snapshots positionally.
-	slices.SortFunc(snap.peers, func(a, b gsmPeer) int {
-		return cmp.Compare(a.connId.String(), b.connId.String())
-	})
+	if len(snap.peers) > 1 {
+		for i := range snap.peers {
+			snap.peers[i].sortKey = snap.peers[i].connId.String()
+		}
+		// Map iteration order is random; sameAs compares snapshots positionally.
+		slices.SortFunc(snap.peers, func(a, b gsmPeer) int {
+			return cmp.Compare(a.sortKey, b.sortKey)
+		})
+	}
 	return snap
 }
 

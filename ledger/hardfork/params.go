@@ -45,6 +45,10 @@ type EraParams struct {
 	// also expressed in slots. Summary does not use it; the era history
 	// query reports it.
 	GenesisWindow uint64
+	// PerasRoundLength is the Peras round length in slots, or zero for an
+	// era without Peras. Summary does not use it; the era history query
+	// reports it and counts Peras rounds by it.
+	PerasRoundLength uint64
 }
 
 // Validate returns nil if the EraParams values are internally consistent.

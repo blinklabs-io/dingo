@@ -1922,9 +1922,12 @@ func (a Adapter) ResetDormantDRepEpochs(
 func (a Adapter) ResolvePoolRewardAccountAutoVotes(
 	ctx context.Context,
 	snapshots []*models.PoolStakeSnapshot,
+	rewardAccounts map[string]models.StakeCredentialRef,
 	txn ledgerdb.Txn,
 ) error {
-	return a.db.ResolvePoolRewardAccountAutoVotes(ctx, snapshots, dbTxn(txn))
+	return a.db.ResolvePoolRewardAccountAutoVotes(
+		ctx, snapshots, rewardAccounts, dbTxn(txn),
+	)
 }
 
 func (a Adapter) SetCommitteeMembers(

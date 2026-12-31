@@ -25,8 +25,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/blinklabs-io/dingo/internal/test/livesettest"
-
 	"github.com/blinklabs-io/dingo/chain"
 	"github.com/blinklabs-io/dingo/chainselection"
 	dchainsync "github.com/blinklabs-io/dingo/chainsync"
@@ -34,6 +32,7 @@ import (
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
+	"github.com/blinklabs-io/dingo/internal/test/livesettest"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/dingo/ledger"
 	ouroboros "github.com/blinklabs-io/gouroboros"
@@ -65,7 +64,11 @@ func newHoldFixture(t *testing.T) *holdFixture {
 	f.o.config.ChainsyncIngressEligible = func(ouroboros.ConnectionId) bool {
 		return true
 	}
-	f.o.chainsyncState = dchainsync.NewStateWithConfig(bus, nil, dchainsync.DefaultConfig())
+	f.o.chainsyncState = dchainsync.NewStateWithConfig(
+		bus,
+		nil,
+		dchainsync.DefaultConfig(),
+	)
 	conn := newTestConnId("127.0.0.1:6020", "10.0.0.50:3001")
 	require.True(t, f.o.chainsyncState.AddClientConnId(conn))
 	_, ledgerCh := bus.Subscribe(ledger.ChainsyncEventType)
@@ -483,7 +486,10 @@ func TestHoldTakenDuringWaitDropsHeader(t *testing.T) {
 
 func heldTestTip(slot uint64) ochainsync.Tip {
 	return ochainsync.Tip{
-		Point:       ocommon.NewPoint(slot, bytes.Repeat([]byte{byte(slot)}, 32)),
+		Point: ocommon.NewPoint(
+			slot,
+			bytes.Repeat([]byte{byte(slot)}, 32),
+		),
 		BlockNumber: slot / 10,
 	}
 }
@@ -502,7 +508,7 @@ func TestHoldStopsRequestingHeaders(t *testing.T) {
 		var peerSlot atomic.Uint64
 		peerSlot.Store(initialSlot)
 		intersections := make(chan []ocommon.Point, 4)
-		serverConfig := ochainsync.NewConfig(
+		serverConfig := chainsyncConfig(
 			ochainsync.WithFindIntersectFunc(func(
 				_ ochainsync.CallbackContext, points []ocommon.Point,
 			) (ocommon.Point, ochainsync.Tip, error) {
@@ -513,19 +519,23 @@ func TestHoldStopsRequestingHeaders(t *testing.T) {
 				}
 				return origin, tip, nil
 			}),
-			ochainsync.WithRequestNextFunc(func(cb ochainsync.CallbackContext) error {
-				tip := heldTestTip(peerSlot.Load())
-				count := requestNext.Add(1)
-				if count == 1 {
-					return cb.Server.RollBackward(origin, tip)
-				}
-				if count > 1+pipelineLimit {
-					return cb.Server.AwaitReply()
-				}
-				return cb.Server.RollForward(
-					gledger.BlockHeaderTypeBabbage, []byte{0x82, 0x01, 0x02}, tip,
-				)
-			}),
+			ochainsync.WithRequestNextFunc(
+				func(cb ochainsync.CallbackContext) error {
+					tip := heldTestTip(peerSlot.Load())
+					count := requestNext.Add(1)
+					if count == 1 {
+						return cb.Server.RollBackward(origin, tip)
+					}
+					if count > 1+pipelineLimit {
+						return cb.Server.AwaitReply()
+					}
+					return cb.Server.RollForward(
+						gledger.BlockHeaderTypeBabbage,
+						[]byte{0x82, 0x01, 0x02},
+						tip,
+					)
+				},
+			),
 		)
 		logger := slog.New(slog.DiscardHandler)
 		serverPipe, clientPipe := net.Pipe()
@@ -545,9 +555,11 @@ func TestHoldStopsRequestingHeaders(t *testing.T) {
 			)
 			serverReady <- err
 		}()
-		clientConfig := ochainsync.NewConfig(
+		clientConfig := chainsyncConfig(
 			ochainsync.WithPipelineLimit(pipelineLimit),
-			ochainsync.WithRollForwardRawFunc(f.o.chainsyncClientRollForwardRaw),
+			ochainsync.WithRollForwardRawFunc(
+				f.o.chainsyncClientRollForwardRaw,
+			),
 			ochainsync.WithRollBackwardFunc(f.o.chainsyncClientRollBackward),
 			ochainsync.WithAwaitReplyFunc(f.o.chainsyncClientAwaitReply),
 		)
@@ -560,16 +572,30 @@ func TestHoldStopsRequestingHeaders(t *testing.T) {
 			ouroboros.WithChainSyncConfig(clientConfig),
 		)
 		require.NoError(t, err)
-		require.NoError(t, testutil.RequireReceive(t, serverReady, time.Second, "server handshake"))
+		require.NoError(
+			t,
+			testutil.RequireReceive(
+				t,
+				serverReady,
+				time.Second,
+				"server handshake",
+			),
+		)
 		f.o.connManager = connmanager.NewConnectionManager(
-			connmanager.ConnectionManagerConfig{EventBus: f.o.eventBus, Logger: logger},
+			connmanager.ConnectionManagerConfig{
+				EventBus: f.o.eventBus,
+				Logger:   logger,
+			},
 		)
 		t.Cleanup(func() {
 			_ = client.Close(context.Background())
 			_ = server.Close(context.Background())
 			_ = f.o.connManager.Stop(context.Background())
 		})
-		require.True(t, f.o.connManager.AddConnection(client, false, "127.0.0.1:3001"))
+		require.True(
+			t,
+			f.o.connManager.AddConnection(client, false, "127.0.0.1:3001"),
+		)
 		require.True(t, f.o.chainsyncState.AddClientConnId(client.Id()))
 		server.ChainSync().Server.Start()
 		client.ChainSync().Client.Start()
@@ -577,7 +603,10 @@ func TestHoldStopsRequestingHeaders(t *testing.T) {
 		release := testLedgerState(t, f.o).HoldNetworkIngest()
 		defer release()
 		defer f.o.stopHeldTipRefresher()
-		require.NoError(t, client.ChainSync().Client.Sync([]ocommon.Point{origin}))
+		require.NoError(
+			t,
+			client.ChainSync().Client.Sync([]ocommon.Point{origin}),
+		)
 		require.Equal(t, []ocommon.Point{origin}, testutil.RequireReceive(
 			t, intersections, time.Second, "initial ChainSync intersection",
 		))
@@ -594,7 +623,12 @@ func TestHoldStopsRequestingHeaders(t *testing.T) {
 			), "a refresh asks only for the tip")
 			slot, ok := f.o.chainsyncState.PeerTipSlot()
 			require.True(t, ok)
-			require.Equal(t, want, slot, "PeerTipSlot must follow the refreshed tip")
+			require.Equal(
+				t,
+				want,
+				slot,
+				"PeerTipSlot must follow the refreshed tip",
+			)
 			require.EqualValues(t, 1, requestNext.Load(),
 				"a refresher must only request the peer's tip")
 		}

@@ -227,14 +227,21 @@ const sqliteCommonPragmas = "&_pragma=busy_timeout(30000)" +
 // read pool relies on the shared map with a modest cache per connection, so
 // the total does not grow with maxConnections. An API store (the IndexerDB
 // when one is configured) takes the replay's writes during catch-up and the
-// API's reads, so it gets a larger write cache and map than a core store.
+// API's reads, so it gets a larger write cache and map than a core store. Its
+// epoch-boundary write transactions spill into the WAL when the write cache is
+// too small, so that cache is sized from host memory: see apiWriteCacheSizeMb.
 // Pages are allocated as they are used, so a small database stays small.
 const (
 	defaultCoreWriteCacheSizeMb uint64 = 128
-	defaultAPIWriteCacheSizeMb  uint64 = 256
-	defaultReadCacheSizeMb      uint64 = 32
-	defaultCoreMmapSizeMb       uint64 = 256
-	defaultAPIMmapSizeMb        uint64 = 1024
+	// The API write cache default is host memory divided by
+	// apiWriteCacheHostDivisor, within these bounds. The minimum also
+	// applies when host memory is unknown.
+	apiWriteCacheHostDivisor uint64 = 16
+	minAPIWriteCacheSizeMb   uint64 = 256
+	maxAPIWriteCacheSizeMb   uint64 = 2048
+	defaultReadCacheSizeMb   uint64 = 32
+	defaultCoreMmapSizeMb    uint64 = 256
+	defaultAPIMmapSizeMb     uint64 = 1024
 	// maxSQLiteMemorySizeMb bounds each size so its conversion to KiB or
 	// bytes cannot overflow the int64 SQLite takes.
 	maxSQLiteMemorySizeMb uint64 = 1 << 20
@@ -249,10 +256,14 @@ type sqliteMemorySizes struct {
 }
 
 // resolveSQLiteMemorySizes applies config over the defaults for storageMode.
-// A zero field selects the default.
+// A zero field selects the default. profile names a partial IndexerDB store
+// and is empty otherwise. hostMemoryBytes is the memory available to the
+// process, or zero when it is unknown.
 func resolveSQLiteMemorySizes(
 	config Config,
 	storageMode string,
+	profile string,
+	hostMemoryBytes uint64,
 ) (sqliteMemorySizes, error) {
 	sizes := sqliteMemorySizes{
 		writeCacheMb: defaultCoreWriteCacheSizeMb,
@@ -260,7 +271,12 @@ func resolveSQLiteMemorySizes(
 		mmapMb:       defaultCoreMmapSizeMb,
 	}
 	if storageMode == types.StorageModeAPI {
-		sizes.writeCacheMb = defaultAPIWriteCacheSizeMb
+		// A core node opens partial profile stores in API mode too, and
+		// may run on a small machine, so only the full store scales.
+		sizes.writeCacheMb = minAPIWriteCacheSizeMb
+		if profile == "" {
+			sizes.writeCacheMb = apiWriteCacheSizeMb(hostMemoryBytes)
+		}
 		sizes.mmapMb = defaultAPIMmapSizeMb
 	}
 	for _, field := range []struct {
@@ -284,6 +300,18 @@ func resolveSQLiteMemorySizes(
 		}
 	}
 	return sizes, nil
+}
+
+// apiWriteCacheSizeMb is an API store's default write cache in MiB on a host
+// with hostMemoryBytes of memory, or with an unknown amount when zero.
+func apiWriteCacheSizeMb(hostMemoryBytes uint64) uint64 {
+	return min(
+		max(
+			(hostMemoryBytes/apiWriteCacheHostDivisor)>>20,
+			minAPIWriteCacheSizeMb,
+		),
+		maxAPIWriteCacheSizeMb,
+	)
 }
 
 // sqliteMemoryPragmas is the DSN fragment setting one pool's page cache and
@@ -918,14 +946,13 @@ func openSQLStoreWithDialectProfile(
 	memorySizes, err := resolveSQLiteMemorySizes(
 		config,
 		dependencies.StorageMode,
+		profile,
+		hostMemoryBytes(),
 	)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	dataDir := dependencies.DataDir
-	if config.DataDir != "" {
-		dataDir = config.DataDir
-	}
+	dataDir := ResolveDataDir(config, dependencies.DataDir)
 	maxConnections := dependencies.MaxConnections
 	if config.MaxConnections > 0 {
 		maxConnections = config.MaxConnections

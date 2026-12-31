@@ -83,6 +83,7 @@ import (
 	"sort"
 
 	"github.com/blinklabs-io/gouroboros/cbor"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 )
 
 // mempackReader is a cursor over a byte slice for reading MemPack
@@ -219,7 +220,7 @@ type decodedMempackTxOut struct {
 	DatumHash     []byte // 32 bytes, optional
 	Datum         []byte // inline datum bytes, optional
 	ScriptRef     []byte // reference script bytes, optional
-	ScriptRefType uint8  // 0=native, 1=Plutus V1, 2=Plutus V2, 3=Plutus V3
+	ScriptRefType uint8  // 0=native, 1=Plutus V1, 2=Plutus V2, 3=Plutus V3, 4=Plutus V4
 }
 
 // decodeMempackTxOut decodes a MemPack-encoded BabbageTxOut (also
@@ -388,7 +389,7 @@ func encodeMempackScriptRef(scriptType uint8, script []byte) ([]byte, error) {
 	if scriptType == alonzoScriptNative {
 		scriptValue = cbor.RawMessage(script)
 	} else {
-		if scriptType > 3 {
+		if scriptType > lcommon.ScriptRefTypePlutusV4 {
 			return nil, fmt.Errorf("unsupported MemPack script type %d", scriptType)
 		}
 		scriptValue = script
@@ -685,33 +686,139 @@ func decodeCompactValue(
 				"reading MultiAsset Coin: %w", err,
 			)
 		}
-		// Number of assets (VarLen Word32)
-		numAssets, err := r.readVarLen()
-		if err != nil {
-			return 0, nil, fmt.Errorf(
-				"reading asset count: %w", err,
-			)
+		start := r.pos
+		assets, err := decodeFlatMultiAssetValue(r)
+		if err == nil {
+			return coin, assets, nil
 		}
-		// Flattened multi-asset representation (ShortByteString)
-		flatBytes, err := r.readLengthPrefixedBytes()
-		if err != nil {
-			return 0, nil, fmt.Errorf(
-				"reading multi-asset bytes: %w", err,
-			)
-		}
-		assets, err := decodeFlatMultiAsset(numAssets, flatBytes)
-		if err != nil {
+		// Newer snapshots store the assets as one length-prefixed
+		// block of nested policies. The flat layout's own bounds
+		// checks reject that data, so a flat failure is the signal to
+		// retry from the same position.
+		r.pos = start
+		nested, nestedErr := decodeNestedMultiAssetValue(r)
+		if nestedErr != nil {
 			return coin, nil, fmt.Errorf(
-				"decoding multi-asset: %w", err,
+				"decoding multi-asset: %w (nested layout: %w)",
+				err, nestedErr,
 			)
 		}
-		return coin, assets, nil
+		return coin, nested, nil
 
 	default:
 		return 0, nil, fmt.Errorf(
 			"unknown CompactValue tag: %d", tag,
 		)
 	}
+}
+
+// decodeFlatMultiAssetValue reads the flat multi-asset layout that follows
+// the coin of a CompactValue: VarLen(numAssets) and a length-prefixed
+// ShortByteString holding the flat representation.
+func decodeFlatMultiAssetValue(
+	r *mempackReader,
+) ([]ParsedAsset, error) {
+	numAssets, err := r.readVarLen()
+	if err != nil {
+		return nil, fmt.Errorf("reading asset count: %w", err)
+	}
+	flatBytes, err := r.readLengthPrefixedBytes()
+	if err != nil {
+		return nil, fmt.Errorf("reading multi-asset bytes: %w", err)
+	}
+	return decodeFlatMultiAsset(numAssets, flatBytes)
+}
+
+// decodeNestedMultiAssetValue reads the nested multi-asset layout: one
+// length-prefixed block that decodeNestedMultiAsset parses.
+func decodeNestedMultiAssetValue(
+	r *mempackReader,
+) ([]ParsedAsset, error) {
+	block, err := r.readLengthPrefixedBytes()
+	if err != nil {
+		return nil, fmt.Errorf("reading multi-asset block: %w", err)
+	}
+	return decodeNestedMultiAsset(block)
+}
+
+// maxMultiAssetNameLen is the longest asset name a ledger accepts.
+const maxMultiAssetNameLen = 32
+
+// decodeNestedMultiAsset decodes the nested multi-asset block:
+//
+//	VarLen(numPolicies)
+//	  policy ID (28 bytes), VarLen(numAssets)
+//	    header byte: nameLen<<2 | quantity width code
+//	    quantity: 1, 2, 4 or 8 bytes little-endian for width code 0..3
+//	    asset name (nameLen bytes)
+//
+// The block must be consumed exactly.
+func decodeNestedMultiAsset(block []byte) ([]ParsedAsset, error) {
+	r := newMempackReader(block)
+	numPolicies, err := r.readVarLen()
+	if err != nil {
+		return nil, fmt.Errorf("reading policy count: %w", err)
+	}
+	if numPolicies < 1 || numPolicies > len(block)/28 {
+		return nil, fmt.Errorf(
+			"policy count %d invalid for block size %d",
+			numPolicies, len(block),
+		)
+	}
+	var assets []ParsedAsset
+	for range numPolicies {
+		policyID, err := r.readBytes(28)
+		if err != nil {
+			return nil, fmt.Errorf("reading policy ID: %w", err)
+		}
+		numAssets, err := r.readVarLen()
+		if err != nil {
+			return nil, fmt.Errorf("reading asset count: %w", err)
+		}
+		if numAssets < 1 || numAssets > len(block)-r.pos {
+			return nil, fmt.Errorf(
+				"asset count %d invalid with %d bytes left",
+				numAssets, len(block)-r.pos,
+			)
+		}
+		for range numAssets {
+			header, err := r.readByte()
+			if err != nil {
+				return nil, fmt.Errorf("reading asset header: %w", err)
+			}
+			nameLen := int(header >> 2)
+			if nameLen > maxMultiAssetNameLen {
+				return nil, fmt.Errorf(
+					"asset name length %d exceeds %d",
+					nameLen, maxMultiAssetNameLen,
+				)
+			}
+			qtyBytes, err := r.readBytes(1 << (header & 3))
+			if err != nil {
+				return nil, fmt.Errorf("reading asset quantity: %w", err)
+			}
+			// The width is 1, 2, 4 or 8 bytes, little-endian.
+			var qtyBuf [8]byte
+			copy(qtyBuf[:], qtyBytes)
+			qty := binary.LittleEndian.Uint64(qtyBuf[:])
+			name, err := r.readBytes(nameLen)
+			if err != nil {
+				return nil, fmt.Errorf("reading asset name: %w", err)
+			}
+			assets = append(assets, ParsedAsset{
+				PolicyId: policyID,
+				Name:     name,
+				Amount:   qty,
+			})
+		}
+	}
+	if r.pos != len(block) {
+		return nil, fmt.Errorf(
+			"%d trailing bytes in multi-asset block",
+			len(block)-r.pos,
+		)
+	}
+	return assets, nil
 }
 
 // decodeFlatMultiAsset decodes the compact multi-asset
@@ -1012,6 +1119,7 @@ const (
 //	Tag 0 = PlutusV1
 //	Tag 1 = PlutusV2
 //	Tag 2 = PlutusV3
+//	Tag 3 = PlutusV4 (Dijkstra era)
 //
 // NativeScript (Timelock) stores its CBOR via MemoBytes, which
 // packs as a length-prefixed ShortByteString.
@@ -1047,7 +1155,7 @@ func decodeMempackScript(
 				err,
 			)
 		}
-		if versionTag > 2 {
+		if versionTag > 3 {
 			return 0, nil, fmt.Errorf(
 				"unknown PlutusScript version tag: %d",
 				versionTag,

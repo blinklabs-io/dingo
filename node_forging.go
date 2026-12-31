@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/blinklabs-io/dingo/chain"
+	"github.com/blinklabs-io/dingo/config/cardano"
 	nodeconsensus "github.com/blinklabs-io/dingo/consensus"
 	"github.com/blinklabs-io/dingo/consensus/praos"
 	"github.com/blinklabs-io/dingo/database"
@@ -667,19 +668,24 @@ func (n *Node) newPoolForger(
 
 	// Create block builder
 	builder, err := forging.NewDefaultBlockBuilder(forging.BlockBuilderConfig{
-		Logger:          n.config.logger,
-		Mempool:         mempoolAdapter,
-		PParamsProvider: n.ledgerState,
-		ChainTip:        n.chainManager.PrimaryChain(),
-		EpochNonce:      epochNonceAdapter,
-		Credentials:     creds,
-		CIP0203Enabled:  n.config.cip0203Enabled,
-		TxValidator:     n.ledgerState,
-		// The 12-field prototype header body belongs to Leios networks only.
+		Logger:               n.config.logger,
+		Mempool:              mempoolAdapter,
+		PParamsProvider:      n.ledgerState,
+		ChainTip:             n.chainManager.PrimaryChain(),
+		EpochNonce:           epochNonceAdapter,
+		Credentials:          creds,
+		CIP0203Enabled:       n.config.cip0203Enabled,
+		TxValidator:          n.ledgerState,
 		LeiosHeaderExtension: n.config.leiosForgingEnabled(),
+		DijkstraLegacyPraosHeader: cardano.DijkstraLegacyPraosHeader(
+			n.config.cardanoNodeConfig, n.config.network, n.config.networkMagic,
+		),
 	})
 	if err != nil {
-		return poolForging{}, fmt.Errorf("failed to create block builder: %w", err)
+		return poolForging{}, fmt.Errorf(
+			"failed to create block builder: %w",
+			err,
+		)
 	}
 
 	// Create block broadcaster for synchronous local chain adoption.
@@ -939,10 +945,11 @@ func classifyLeiosAnnouncementValidationError(err error) error {
 }
 
 type mempoolTxView struct {
-	Hash    string
-	Cbor    []byte
-	Type    uint
-	Decoded gledger.Transaction
+	Hash                  string
+	Cbor                  []byte
+	Type                  uint
+	Decoded               gledger.Transaction
+	ReferenceScriptsBytes uint64
 }
 
 type mempoolTransactionSource interface {
@@ -969,9 +976,10 @@ func mempoolTransactions(source mempoolTransactionSource) []mempoolTxView {
 	result := make([]mempoolTxView, len(txs))
 	for i, tx := range txs {
 		result[i] = mempoolTxView{
-			Hash: tx.Hash,
-			Cbor: tx.Cbor,
-			Type: tx.Type,
+			Hash:                  tx.Hash,
+			Cbor:                  tx.Cbor,
+			Type:                  tx.Type,
+			ReferenceScriptsBytes: tx.ReferenceScriptsBytes,
 		}
 	}
 	return result
@@ -1015,7 +1023,12 @@ func (a *forgingMempoolAdapter) Transactions() []forging.MempoolTransaction {
 		ordered, decoded := candidates.BlockCandidatesForForging()
 		txs = make([]mempoolTxView, len(ordered))
 		for i, tx := range ordered {
-			txs[i] = mempoolTxView{Hash: tx.Hash, Cbor: tx.Cbor, Type: tx.Type}
+			txs[i] = mempoolTxView{
+				Hash:                  tx.Hash,
+				Cbor:                  tx.Cbor,
+				Type:                  tx.Type,
+				ReferenceScriptsBytes: tx.ReferenceScriptsBytes,
+			}
 			if i < len(decoded) {
 				txs[i].Decoded = decoded[i]
 			}
@@ -1026,10 +1039,11 @@ func (a *forgingMempoolAdapter) Transactions() []forging.MempoolTransaction {
 	result := make([]forging.MempoolTransaction, len(txs))
 	for i, tx := range txs {
 		result[i] = forging.MempoolTransaction{
-			Hash:    tx.Hash,
-			Cbor:    tx.Cbor,
-			Type:    tx.Type,
-			Decoded: tx.Decoded,
+			Hash:                  tx.Hash,
+			Cbor:                  tx.Cbor,
+			Type:                  tx.Type,
+			Decoded:               tx.Decoded,
+			ReferenceScriptsBytes: tx.ReferenceScriptsBytes,
 		}
 	}
 	return result

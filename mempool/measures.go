@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"math"
 
+	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/utxoref"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -71,10 +72,12 @@ func admissionLookupInputs(
 }
 
 // admissionUtxoState resolves outputs from what admission read: pool
-// outputs, then confirmed outputs. An output in neither resolves without a
-// script, so it adds nothing to a measure rather than failing admission of a
-// transaction ledger validation already accepted.
+// outputs, then confirmed outputs. An output a pool transaction consumed, or
+// one in neither set, resolves without a script, so it adds nothing to a
+// measure, as an output absent from the reference mempool's UTxO adds nothing
+// to txNonDistinctRefScriptsSize.
 type admissionUtxoState struct {
+	consumed map[utxoref.Key]struct{}
 	created  map[utxoref.Key]lcommon.Utxo
 	resolved map[utxoref.Key]lcommon.TransactionOutput
 }
@@ -83,10 +86,38 @@ func (s admissionUtxoState) UtxoById(
 	input lcommon.TransactionInput,
 ) (lcommon.Utxo, error) {
 	key := utxoref.ForInput(input)
+	if _, ok := s.consumed[key]; ok {
+		return lcommon.Utxo{Id: input}, nil
+	}
 	if utxo, ok := s.created[key]; ok {
 		return utxo, nil
 	}
 	return lcommon.Utxo{Id: input, Output: s.resolved[key]}, nil
+}
+
+// measureAdmission resolves the confirmed outputs admission reads for tx and
+// measures tx against them, the pool outputs in created and the pool's spent
+// set in consumed.
+func measureAdmission(
+	tx gledger.Transaction,
+	txType uint,
+	consumed map[utxoref.Key]struct{},
+	created map[utxoref.Key]lcommon.Utxo,
+	resolve func([]models.UtxoId) ([]models.Utxo, error),
+) (map[utxoref.Key]lcommon.TransactionOutput, txMeasures, error) {
+	resolved, err := resolveConfirmedOutputs(
+		admissionLookupInputs(tx, txType),
+		created,
+		resolve,
+	)
+	if err != nil {
+		return nil, txMeasures{}, err
+	}
+	measures, err := measureTransaction(tx, txType, consumed, created, resolved)
+	if err != nil {
+		return nil, txMeasures{}, err
+	}
+	return resolved, measures, nil
 }
 
 // measureTransaction returns tx's measures, as the reference mempool's
@@ -97,6 +128,7 @@ func (s admissionUtxoState) UtxoById(
 func measureTransaction(
 	tx gledger.Transaction,
 	txType uint,
+	consumed map[utxoref.Key]struct{},
 	created map[utxoref.Key]lcommon.Utxo,
 	resolved map[utxoref.Key]lcommon.TransactionOutput,
 ) (txMeasures, error) {
@@ -125,7 +157,11 @@ func measureTransaction(
 	if !measuresReferenceScripts(txType) {
 		return ret, nil
 	}
-	state := admissionUtxoState{created: created, resolved: resolved}
+	state := admissionUtxoState{
+		consumed: consumed,
+		created:  created,
+		resolved: resolved,
+	}
 	for _, body := range measuredBodies(tx) {
 		size, err := lcommon.ConsumedReferenceScriptSize(body, state)
 		if err != nil {

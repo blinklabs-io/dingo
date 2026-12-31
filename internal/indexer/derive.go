@@ -23,6 +23,7 @@ import (
 	"math/big"
 	"slices"
 	"strconv"
+	"sync"
 	"sync/atomic"
 
 	"github.com/blinklabs-io/dingo/config/cardano"
@@ -92,6 +93,13 @@ type Deriver struct {
 	// batch's last block before that boundary, so the chunks run ahead of
 	// the batch judge the reward update window as the batch will.
 	indexed *ochainsync.Tip
+	// pendingMu guards pendingTxn, which FoldWithdrawalCredits sets from the
+	// writer's goroutine and the transaction's OnFinish callback clears.
+	pendingMu sync.Mutex
+	// pendingTxn is the write transaction in which credited reward rounds
+	// were last found waiting unfolded. Only a true answer is cached: a
+	// boundary in the same transaction can credit a round after a false one.
+	pendingTxn *database.Txn
 	// precompute is the reward round being computed ahead of the boundary
 	// that applies it.
 	precompute rewardPrecompute
@@ -445,7 +453,11 @@ func (d *Deriver) currentPParams(
 			prev.EpochId, prev.EraId,
 		)
 	}
-	return era.DecodePParamsFunc(rows[0].Cbor)
+	pparams, err := era.DecodePParamsFunc(rows[0].Cbor)
+	if err != nil {
+		return nil, err
+	}
+	return eras.RehydratePersistedPParams(d.cfg.NodeConfig, pparams)
 }
 
 // jumpEpoch writes the sparse row of an epoch reached after epochs that held

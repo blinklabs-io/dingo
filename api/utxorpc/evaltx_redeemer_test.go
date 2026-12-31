@@ -72,50 +72,67 @@ func (s *evalTxLedgerStub) EvaluateTxContext(
 	return 1, lcommon.ExUnits{Memory: 3, Steps: 3}, s.redeemers, nil
 }
 
-// The UTxO RPC v1alpha RedeemerPurpose enum has no value for a Dijkstra
-// guarding redeemer; emitting Tag+1 for it would put an undefined enum value
-// on the wire.
-func TestEvalTxOmitsRedeemerPurposesOutsideSchema(t *testing.T) {
+// UTxO RPC has no purpose for a Dijkstra guarding redeemer. cardano-node
+// reports it with purpose UNSPECIFIED and its index, after the other
+// purposes, in the redeemers, errors and traces of an evaluation.
+func TestEvalTxReportsGuardingRedeemerAsUnspecified(t *testing.T) {
 	t.Parallel()
-	_, txCbor, _ := firstTxInFixtureBlocks(t, 40)
-	stub := &evalTxLedgerStub{
-		redeemers: map[lcommon.RedeemerKey]lcommon.ExUnits{
-			{Tag: lcommon.RedeemerTagSpend, Index: 0}: {
-				Memory: 1,
-				Steps:  1,
-			},
-			{Tag: lcommon.RedeemerTagGuarding, Index: 0}: {
-				Memory: 2,
-				Steps:  2,
+	spend := lcommon.RedeemerKey{Tag: lcommon.RedeemerTagSpend, Index: 0}
+	guard := func(i uint32) lcommon.RedeemerKey {
+		return lcommon.RedeemerKey{Tag: lcommon.RedeemerTagGuarding, Index: i}
+	}
+	alpha, beta := evalTxWithStub(t, &evalTxLedgerStub{
+		traces: map[lcommon.RedeemerKey][]string{
+			guard(1): {"guard-trace"},
+		},
+		err: &eras.RedeemerEvaluationError{
+			Failures: []eras.RedeemerFailure{{
+				Key: guard(2),
+				Err: errors.New("execute script: error explicitly called"),
+			}},
+			Evaluated: map[lcommon.RedeemerKey]lcommon.ExUnits{
+				guard(1): {Memory: 2, Steps: 2},
+				spend:    {Memory: 1, Steps: 1},
 			},
 		},
-	}
-	srv := &submitServiceServer{utxorpc: NewUtxorpc(UtxorpcConfig{
-		Logger:        slog.New(slog.NewJSONHandler(io.Discard, nil)),
-		LedgerState:   stub,
-		QueryDatabase: stubQueryDB(stub),
-	})}
+	})
 
-	out, err := srv.EvalTx(
-		context.Background(),
-		connect.NewRequest(&submit.EvalTxRequest{
-			Tx: &submit.AnyChainTx{
-				Type: &submit.AnyChainTx_Raw{Raw: txCbor},
-			},
-		}),
-	)
-
-	require.NoError(t, err)
-	report := out.Msg.GetReport().GetCardano()
-	require.Empty(t, report.GetErrors())
-	require.Len(t, report.GetRedeemers(), 1)
-	r := report.GetRedeemers()[0]
+	require.Len(t, alpha.GetRedeemers(), 2)
 	require.Equal(
 		t,
 		cardano.RedeemerPurpose_REDEEMER_PURPOSE_SPEND,
-		r.GetPurpose(),
+		alpha.GetRedeemers()[0].GetPurpose(),
 	)
-	require.Equal(t, uint64(1), r.GetExUnits().GetSteps())
+	require.Equal(
+		t,
+		cardano.RedeemerPurpose_REDEEMER_PURPOSE_UNSPECIFIED,
+		alpha.GetRedeemers()[1].GetPurpose(),
+	)
+	require.Equal(t, uint32(1), alpha.GetRedeemers()[1].GetIndex())
+	require.Equal(t, uint64(2), alpha.GetRedeemers()[1].GetExUnits().GetSteps())
+
+	require.Len(t, beta.GetRedeemers(), 2)
+	require.Equal(
+		t,
+		betacardano.RedeemerPurpose_REDEEMER_PURPOSE_UNSPECIFIED,
+		beta.GetRedeemers()[1].GetPurpose(),
+	)
+	require.Equal(t, uint32(1), beta.GetRedeemers()[1].GetIndex())
+
+	require.Len(t, beta.GetErrors(), 1)
+	require.NotNil(t, beta.GetErrors()[0].Purpose)
+	require.Equal(
+		t,
+		betacardano.RedeemerPurpose_REDEEMER_PURPOSE_UNSPECIFIED,
+		beta.GetErrors()[0].GetPurpose(),
+	)
+	require.NotNil(t, beta.GetErrors()[0].Index)
+	require.Equal(t, uint32(2), beta.GetErrors()[0].GetIndex())
+
+	require.Len(t, beta.GetTraces(), 1)
+	require.NotNil(t, beta.GetTraces()[0].Purpose)
+	require.NotNil(t, beta.GetTraces()[0].Index)
+	require.Equal(t, uint32(1), beta.GetTraces()[0].GetIndex())
 }
 
 // buildThreeSpendRedeemerTx returns a Conway transaction with three spend
@@ -252,7 +269,9 @@ func evalTxWithLimit(
 	for _, version := range []wireVersion{wireV1Alpha, wireV1Beta} {
 		srv := &submitServiceServer{
 			utxorpc: NewUtxorpc(UtxorpcConfig{
-				Logger:           slog.New(slog.NewJSONHandler(io.Discard, nil)),
+				Logger: slog.New(
+					slog.NewJSONHandler(io.Discard, nil),
+				),
 				LedgerState:      stub,
 				QueryDatabase:    stubQueryDB(stub),
 				MaxResponseBytes: maxResponseBytes,
@@ -554,7 +573,7 @@ func TestEvalTxBoundsScriptTraceBytes(t *testing.T) {
 	const bigSize = 400 << 10
 	big := func(c byte) string { return strings.Repeat(string(c), bigSize) }
 	bigTraces := [][]string{{big('a'), big('b'), big('c')}, {"tail"}}
-	// Empty messages encode to nothing but their tag and length prefix.
+	// Empty messages isolate the per-trace protobuf overhead.
 	emptyTraces := [][]string{make([]string, 100), {"tail"}}
 	for _, tc := range []struct {
 		name             string
@@ -579,8 +598,9 @@ func TestEvalTxBoundsScriptTraceBytes(t *testing.T) {
 			traces:           emptyTraces,
 			maxResponseBytes: 100,
 			// A v1alpha trace with an empty message is 2 bytes, its tag and
-			// length; a v1beta one adds 2 bytes for its spend purpose.
-			wantLen: [2]int{50, 25},
+			// length; v1beta adds 2 bytes each for its spend purpose and
+			// explicitly present zero index.
+			wantLen: [2]int{50, 16},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -705,8 +725,10 @@ func dijkstraTracingFailureEval(
 	redeemers := map[lcommon.RedeemerKey]lcommon.RedeemerValue{}
 	for i, script := range scripts {
 		keys[i] = lcommon.RedeemerKey{
-			Tag:   lcommon.RedeemerTagMint,
-			Index: uint32(slices.Index(sorted, script.Hash())), //nolint:gosec // two policies
+			Tag: lcommon.RedeemerTagMint,
+			Index: uint32(
+				slices.Index(sorted, script.Hash()),
+			), //nolint:gosec // two policies
 		}
 		assets[script.Hash()] = map[cbor.ByteString]lcommon.MultiAssetTypeMint{
 			cbor.NewByteString([]byte("t")): big.NewInt(1),
@@ -748,8 +770,11 @@ func dijkstraTracingFailureEval(
 			ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
 				Major: gdijkstra.MinProtocolVersionDijkstra,
 			},
-			CostModels:   costModels,
-			MaxTxExUnits: lcommon.ExUnits{Memory: 10_000_000, Steps: 10_000_000},
+			CostModels: costModels,
+			MaxTxExUnits: lcommon.ExUnits{
+				Memory: 10_000_000,
+				Steps:  10_000_000,
+			},
 		},
 	}
 	return func(ctx context.Context) error {

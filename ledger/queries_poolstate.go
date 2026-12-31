@@ -179,20 +179,26 @@ func (ls *LedgerState) queryShelleyPoolState(
 			return nil, err
 		}
 		reg := &effective[i]
+		// The parameters in effect are the stored pool state converted back,
+		// which keeps no proof of possession and so no BLS key; the future
+		// parameters are the certificate as registered, key included
+		// (cardano-ledger mkQueryPoolStateResult).
 		params, err := stakePoolParamsFromRegistration(
 			reg,
 			networkID,
 			tagSets,
-			includeBlsKey,
+			false,
 		)
 		if err != nil {
 			return nil, err
 		}
 		id := ledger.PoolId(params.Operator)
 		pstate[id] = params
-		if deposit, ok := held[string(reg.PoolKeyHash)]; ok {
-			deposits[id] = deposit
+		deposit, ok := held[string(reg.PoolKeyHash)]
+		if !ok {
+			return nil, registeredDepositMissing("pool", reg.PoolKeyHash)
 		}
+		deposits[id] = deposit
 		if epochNo, ok := retiringEpoch[string(reg.PoolKeyHash)]; ok {
 			retiring[id] = epochNo
 		}

@@ -85,26 +85,39 @@ func (n *Node) migrateReleasedLedger(
 	stores database.Stores,
 	deps internalplugins.StorageDependencies,
 ) error {
-	m := n.releasedMigration()
+	m, err := n.releasedMigration()
+	if err != nil {
+		return err
+	}
 	m.Blob = stores.Blob
 	m.Immutable = stores.Immutable
 	m.OpenMetadata = internalplugins.ReleasedMetadataOpener(
 		n.storageSelections(), deps,
 	)
-	_, err := m.Run(ctx)
+	_, err = m.Run(ctx)
 	return err
 }
 
-func (n *Node) releasedMigration() nodestorage.ReleasedMigration {
+func (n *Node) releasedMigration() (nodestorage.ReleasedMigration, error) {
+	dbConfig := n.databaseConfig()
+	metadataDir, err := nodestorage.ResolveReleasedMetadataDataDir(
+		dbConfig.MetadataPlugin,
+		n.storageSelections().Metadata.Config,
+		n.config.dataDir,
+	)
+	if err != nil {
+		return nodestorage.ReleasedMigration{}, err
+	}
 	return nodestorage.ReleasedMigration{
-		Config:                     n.databaseConfig(),
+		Config:                     dbConfig,
 		UtxoSet:                    n.utxoSetConfig(),
+		MetadataDataDir:            metadataDir,
 		Set:                        n.utxoSet,
 		Logger:                     n.config.logger,
 		RewindBlocks:               n.shelleySecurityParam(),
 		DelegatorInactivityEnabled: n.config.delegatorInactivityEnabled,
 		DelegatorInactivity:        n.config.delegatorInactivity,
-	}
+	}, nil
 }
 
 // reconcileUtxoSet makes the live UTxO set equal to the ledger's live set,

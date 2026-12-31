@@ -52,6 +52,38 @@ type EpochSettings struct {
 // epoch.
 type ProtocolConfiguration struct {
 	ProtocolParameters ProtocolParameters `json:"protocol_parameters"`
+	// AvailableSignedEntityTypes names the signed entity types the
+	// aggregator opens rounds for, and CardanoTransactionsSigningConfig
+	// selects the block the Cardano transactions rounds certify. Signers
+	// read both from the configuration of the epoch before the one they
+	// sign in.
+	AvailableSignedEntityTypes       []string                          `json:"available_signed_entity_types,omitempty"`
+	CardanoTransactionsSigningConfig *CardanoTransactionsSigningConfig `json:"cardano_transactions_signing_config,omitempty"`
+}
+
+// CardanoTransactionsSigningConfig is how an aggregator picks the latest
+// block of a Cardano transactions round: at least SecurityParameter blocks
+// behind the tip, on a multiple of Step.
+type CardanoTransactionsSigningConfig struct {
+	SecurityParameter uint64 `json:"security_parameter"`
+	Step              uint64 `json:"step"`
+}
+
+// Beacon returns the latest block number of the round opened at tip, and false
+// while the chain is too short to have one. It is one less than the highest
+// multiple of the step at least SecurityParameter blocks behind tip, where the
+// step is Step rounded down to a multiple of 15, and at least 15.
+func (c CardanoTransactionsSigningConfig) Beacon(tip uint64) (uint64, bool) {
+	// The step is rounded down to whole block ranges, at least one.
+	step := max(c.Step/blockRangeLength*blockRangeLength, blockRangeLength)
+	if tip < c.SecurityParameter {
+		return 0, false
+	}
+	end := (tip - c.SecurityParameter) / step * step
+	if end == 0 {
+		return 0, false
+	}
+	return end - 1, true
 }
 
 // RegisteredSigners holds the stake of the signers registered in one epoch.
@@ -71,14 +103,58 @@ type SingleSignatureRegistration struct {
 	SignedMessage string           `json:"signed_message"`
 }
 
+// Signed entity type names, as the aggregator spells them.
+const (
+	SignedEntityKindMithrilStakeDistribution = "MithrilStakeDistribution"
+	SignedEntityKindCardanoStakeDistribution = "CardanoStakeDistribution"
+	SignedEntityKindCardanoDatabase          = "CardanoDatabase"
+	SignedEntityKindCardanoTransactions      = "CardanoTransactions"
+)
+
 // MithrilStakeDistributionEntityType returns the signed entity type for the
 // Mithril stake distribution of an epoch.
 func MithrilStakeDistributionEntityType(epoch uint64) SignedEntityType {
+	return signerEntityType(
+		SignedEntityKindMithrilStakeDistribution,
+		strconv.FormatUint(epoch, 10),
+	)
+}
+
+// CardanoStakeDistributionEntityType returns the signed entity type for the
+// Cardano stake distribution of an epoch.
+func CardanoStakeDistributionEntityType(epoch uint64) SignedEntityType {
+	return signerEntityType(
+		SignedEntityKindCardanoStakeDistribution,
+		strconv.FormatUint(epoch, 10),
+	)
+}
+
+// CardanoDatabaseEntityType returns the signed entity type for the Cardano
+// database up to immutableFileNumber in epoch.
+func CardanoDatabaseEntityType(
+	epoch, immutableFileNumber uint64,
+) SignedEntityType {
+	return signerEntityType(
+		SignedEntityKindCardanoDatabase,
+		`{"epoch":`+strconv.FormatUint(epoch, 10)+
+			`,"immutable_file_number":`+
+			strconv.FormatUint(immutableFileNumber, 10)+`}`,
+	)
+}
+
+// CardanoTransactionsEntityType returns the signed entity type for the Cardano
+// transactions up to latestBlock in epoch.
+func CardanoTransactionsEntityType(epoch, latestBlock uint64) SignedEntityType {
+	return signerEntityType(
+		SignedEntityKindCardanoTransactions,
+		`[`+strconv.FormatUint(epoch, 10)+`,`+
+			strconv.FormatUint(latestBlock, 10)+`]`,
+	)
+}
+
+func signerEntityType(kind, beacon string) SignedEntityType {
 	return SignedEntityType{
-		raw: json.RawMessage(
-			`{"` + signedEntityTypeMithrilStakeDistribution + `":` +
-				strconv.FormatUint(epoch, 10) + `}`,
-		),
+		raw: json.RawMessage(`{"` + kind + `":` + beacon + `}`),
 	}
 }
 

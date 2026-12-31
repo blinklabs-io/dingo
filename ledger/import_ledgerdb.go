@@ -22,7 +22,9 @@ import (
 	"log/slog"
 	"maps"
 	"math"
+	"net"
 	"reflect"
+	"slices"
 	"sync/atomic"
 
 	"github.com/blinklabs-io/dingo/database"
@@ -182,8 +184,121 @@ func (s *ImportLedgerDB) ImportPool(
 	return nil
 }
 
+// ImportPoolsInForce adds to the pool history that registrations, the
+// parameters a snapshot in epoch holds in force, were in force when epoch
+// began at epochStart. ImportPool dates them to the snapshot's slot, inside
+// the epoch, where they look like re-registrations still waiting for the next
+// boundary to every read of the epoch's effective registration.
+//
+// Only a pool whose kept history answers that read with another registration
+// from before the epoch needs it: one that changed its parameters in the gap
+// a catch-up skipped. Its entry is dated to the last slot before the epoch. A
+// pool with no earlier registration, or one retired by then, already answers
+// with the snapshot's, and the history below that slot is left as it is.
+func (s *ImportLedgerDB) ImportPoolsInForce(
+	registrations []*models.PoolRegistration,
+	epoch, epochStart uint64,
+	txn ledgerdb.Txn,
+) error {
+	if epochStart == 0 || len(registrations) == 0 {
+		return nil
+	}
+	keys := make([]lcommon.PoolKeyHash, 0, len(registrations))
+	var importSlot uint64
+	for _, r := range registrations {
+		if r == nil {
+			return errors.New("import pools in force: registration is nil")
+		}
+		key, err := lcommon.NewBlake2b224Checked(r.PoolKeyHash)
+		if err != nil {
+			return fmt.Errorf("import pools in force: pool key hash: %w", err)
+		}
+		keys = append(keys, lcommon.PoolKeyHash(key))
+		importSlot = max(importSlot, r.AddedSlot)
+	}
+	effective, err := s.GetPoolRegistrationsEffectiveForEpoch(
+		keys, epochStart, epoch, importSlot, txn,
+	)
+	if err != nil {
+		return fmt.Errorf("import pools in force: %w", err)
+	}
+	held := make(map[string]*models.PoolRegistration, len(effective))
+	for i := range effective {
+		held[string(effective[i].PoolKeyHash)] = &effective[i]
+	}
+	for _, r := range registrations {
+		prior := held[string(r.PoolKeyHash)]
+		if prior == nil || prior.AddedSlot >= epochStart {
+			continue
+		}
+		params := withHeldLeiosKey(CleanPoolRegistration(r), prior)
+		if samePoolParameters(prior, params) {
+			continue
+		}
+		params.AddedSlot = epochStart - 1
+		s.ls.stagePoolEvent(txn, r.PoolKeyHash, PoolEvent{
+			Slot:         params.AddedSlot,
+			Position:     poolEventInForcePosition,
+			Registration: params,
+		})
+	}
+	return nil
+}
+
+// withHeldLeiosKey fills in what a snapshot leaves out of params' Leios key,
+// its possession proof and at times its registration epoch, from held when that
+// carries the same key.
+func withHeldLeiosKey(
+	params, held *models.PoolRegistration,
+) *models.PoolRegistration {
+	if len(params.LeiosKeyPublic) == 0 ||
+		!bytes.Equal(params.LeiosKeyPublic, held.LeiosKeyPublic) {
+		return params
+	}
+	if len(params.LeiosKeyPossessionProof) == 0 {
+		params.LeiosKeyPossessionProof = held.LeiosKeyPossessionProof
+	}
+	if params.LeiosKeyRegistrationEpoch == nil {
+		params.LeiosKeyRegistrationEpoch = held.LeiosKeyRegistrationEpoch
+		params.LeiosKeyRegistrationAgeUnknown = held.LeiosKeyRegistrationAgeUnknown
+	}
+	return params
+}
+
+// samePoolParameters reports whether a and b state the same pool parameters,
+// whenever they were registered. One may come from a certificate and the other
+// from a snapshot, which order owners and encode empty values and addresses
+// differently.
+func samePoolParameters(a, b *models.PoolRegistration) bool {
+	x, y := *a, *b
+	x.AddedSlot, y.AddedSlot = 0, 0
+	sameIP := func(p, q *net.IP) bool {
+		if p == nil || q == nil {
+			return p == q
+		}
+		return p.Equal(*q)
+	}
+	return samePoolRegistration(&x, &y) &&
+		x.PresenceKnown() == y.PresenceKnown() &&
+		bytes.Equal(x.LeiosKeyPublic, y.LeiosKeyPublic) &&
+		bytes.Equal(x.LeiosKeyPossessionProof, y.LeiosKeyPossessionProof) &&
+		x.LeiosKeyRegistrationAgeUnknown == y.LeiosKeyRegistrationAgeUnknown &&
+		reflect.DeepEqual(
+			x.LeiosKeyRegistrationEpoch, y.LeiosKeyRegistrationEpoch,
+		) &&
+		slices.EqualFunc(x.Relays, y.Relays,
+			func(p, q models.PoolRegistrationRelay) bool {
+				return reflect.DeepEqual(p.Type, q.Type) &&
+					p.HasPort() == q.HasPort() && p.Port == q.Port &&
+					p.Hostname == q.Hostname &&
+					sameIP(p.Ipv4, q.Ipv4) && sameIP(p.Ipv6, q.Ipv6)
+			},
+		)
+}
+
 // RetirePools schedules pools to retire at epoch, as a retirement the
-// snapshot holds pending does. slot is the snapshot's.
+// snapshot holds pending does. slot is the slot the retirement is dated to:
+// the snapshot's, or the last one before epoch for a pool reaped by then.
 func (s *ImportLedgerDB) RetirePools(
 	pools [][]byte,
 	epoch, slot uint64,
@@ -216,7 +331,8 @@ func (s *ImportLedgerDB) RetirePools(
 
 // ImportDrep writes a DRep as the snapshot holds it, with its deposit and
 // the accounts the snapshot lists as delegating to it. A DRep the set
-// already holds keeps the slot and activity epoch it was written with.
+// already holds keeps the slot, activity epoch and deposit it was written
+// with, and takes the snapshot's deposit only when it has none.
 func (s *ImportLedgerDB) ImportDrep(
 	drep *models.Drep,
 	deposit uint64,
@@ -241,7 +357,22 @@ func (s *ImportLedgerDB) ImportDrep(
 		next.LastActivityEpoch = held.LastActivityEpoch
 	}
 	s.ls.stageDrep(txn, slot, next)
-	if held == nil {
+	needsDeposit := held == nil
+	if held != nil {
+		// A held DRep keeps a deposit it recorded; one held without it, as a
+		// database that predates deposit tracking leaves it, takes the
+		// snapshot's.
+		if h := s.ls.registrationHistoryReader(txn); h != nil {
+			recorded, err := s.ls.drepDepositView(
+				h, txn, drep.CredentialTag, drep.Credential,
+			)
+			if err != nil {
+				return fmt.Errorf("import drep: %w", err)
+			}
+			needsDeposit = recorded == nil
+		}
+	}
+	if needsDeposit {
 		// The registration predates the snapshot by an unknown span; at slot
 		// zero it stands for any slot the set can be read as of.
 		s.ls.stageDRepDeposit(

@@ -166,8 +166,10 @@ func (p *PeerGovernor) reconcile(ctx context.Context) {
 				if p.countEligibleUpstreamsLocked() == 0 {
 					continue
 				}
-				p.denyList[peer.NormalizedAddress] = now.
-					Add(p.config.DenyDuration)
+				if !p.liveConnectionReachesLocked(i, peer) {
+					p.denyList[peer.NormalizedAddress] = now.
+						Add(p.config.DenyDuration)
+				}
 				knownRemoved++
 				p.config.Logger.Debug(
 					"removing failed peer",
@@ -834,8 +836,12 @@ func (p *PeerGovernor) enforceStateLimit(
 			p.inboundPruned++
 			if p.metrics != nil {
 				p.metrics.inboundPruned.Inc()
-				p.metrics.inboundPrunedByReason.WithLabelValues("limit_exceeded").
-					Inc()
+				// A cold entry is a peer that already disconnected.
+				reason := "limit_exceeded"
+				if state == PeerStateCold {
+					reason = "cold_limit_exceeded"
+				}
+				p.metrics.inboundPrunedByReason.WithLabelValues(reason).Inc()
 			}
 		}
 	}

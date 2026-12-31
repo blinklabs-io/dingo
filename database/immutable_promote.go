@@ -737,6 +737,11 @@ func (d *Database) promoteBatch(
 	if err := store.Sync(); err != nil {
 		return 0, err
 	}
+	d.logger.Debug(
+		"committing ImmutableDB markers for promoted blocks",
+		"blocks", len(promoted),
+		"tip_index", lastIndex,
+	)
 	newState := ImmutableState{
 		Geometry: st.Geometry,
 		HasTip:   hasTip,

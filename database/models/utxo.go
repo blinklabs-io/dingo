@@ -208,7 +208,10 @@ func AppendUtxoAddressPatternOrBranch(
 				lcommon.AddressHashSize,
 			)
 		}
-		ands = append(ands, "utxo.payment_key_id = "+CredentialIDSubquery)
+		ands = append(
+			ands,
+			paymentKeyPredicate(lcommon.NewBlake2b224(pattern.PaymentPart)),
+		)
 		branchArgs = append(branchArgs, pattern.PaymentPart)
 		if pattern.PaymentScript != nil {
 			ands = append(ands, "utxo.payment_script = ?")
@@ -359,7 +362,7 @@ func AppendUtxoAddressOrBranchMode(
 	zeroHash := lcommon.NewBlake2b224(nil)
 	pk := addr.PaymentKeyHash()
 	sk := addr.StakeKeyHash()
-	hasPayment := pk != zeroHash
+	hasPayment := HasPaymentCredential(addr)
 	hasStake := sk != zeroHash
 	paymentScript := PaymentScriptFromAddress(addr)
 	switch {
@@ -370,8 +373,8 @@ func AppendUtxoAddressOrBranchMode(
 		}
 		*ors = append(
 			*ors,
-			"(utxo.payment_script = ? AND utxo.payment_key_id = "+
-				CredentialIDSubquery+" AND utxo.credential_tag = ? AND "+
+			"(utxo.payment_script = ? AND "+paymentKeyPredicate(pk)+
+				" AND utxo.credential_tag = ? AND "+
 				"utxo.staking_key_id = "+CredentialIDSubquery+")",
 		)
 		*args = append(
@@ -384,8 +387,7 @@ func AppendUtxoAddressOrBranchMode(
 	case hasPayment:
 		*ors = append(
 			*ors,
-			"(utxo.payment_script = ? AND utxo.payment_key_id = "+
-				CredentialIDSubquery+")",
+			"(utxo.payment_script = ? AND "+paymentKeyPredicate(pk)+")",
 		)
 		*args = append(*args, paymentScript, pk.Bytes())
 	case hasStake:
@@ -401,6 +403,19 @@ func AppendUtxoAddressOrBranchMode(
 		*args = append(*args, credentialTag, sk.Bytes())
 	}
 	return nil
+}
+
+// paymentKeyPredicate matches utxo.payment_key_id against the credential
+// pk. An output whose payment hash is 28 zero bytes may be stored with no
+// payment key, as older indexing treated that hash as no credential, so a zero
+// pk also matches a NULL payment_key_id; the caller's other conditions still
+// bound the match.
+func paymentKeyPredicate(pk lcommon.Blake2b224) string {
+	if pk == lcommon.NewBlake2b224(nil) {
+		return "(utxo.payment_key_id = " + CredentialIDSubquery +
+			" OR utxo.payment_key_id IS NULL)"
+	}
+	return "utxo.payment_key_id = " + CredentialIDSubquery
 }
 
 // UtxoSpendState records whether a stored output has been consumed, without
@@ -563,6 +578,11 @@ type UtxoHistoryQuery struct {
 	// coordinated Database sets it; a store must not assume it otherwise,
 	// because an incomplete index would drop rows.
 	ExactAddressIndexed bool
+	// SkipCbor leaves the output CBOR of the rows unloaded, for a caller that
+	// reads only their stored columns and assets. The coordinated Database
+	// still loads it where an exact address can be matched only on the
+	// decoded output.
+	SkipCbor bool
 	// AssetPath is the access path of a FilterByAsset read with
 	// MatchAllAddresses. When it is unset the store chooses one by counting
 	// the asset's holdings, spent ones included, unless the query names a
@@ -695,9 +715,8 @@ func UtxoLedgerToModel(
 		OutputIdx: utxo.Id.Index(),
 	}
 	var zeroHash ledger.Blake2b224
-	pkh := outAddr.PaymentKeyHash()
-	if pkh != zeroHash {
-		ret.PaymentKey = pkh.Bytes()
+	if HasPaymentCredential(outAddr) {
+		ret.PaymentKey = outAddr.PaymentKeyHash().Bytes()
 	}
 	// The low bit of the address type distinguishes a script payment
 	// credential from a key-hash credential. Byron addresses (type
@@ -756,6 +775,22 @@ func StakeCredentialTagFromAddress(addr ledger.Address) (uint8, bool) {
 		return 1, true
 	default:
 		return 0, false
+	}
+}
+
+// HasPaymentCredential reports whether addr carries a payment credential.
+// PaymentKeyHash returns the zero hash both for an address with no payment
+// part and for a credential whose hash is 28 zero bytes, so it cannot tell the
+// two apart. A Byron root hash counts only when non-zero.
+func HasPaymentCredential(addr ledger.Address) bool {
+	if addr.Type() == lcommon.AddressTypeByron {
+		return addr.PaymentKeyHash() != lcommon.NewBlake2b224(nil)
+	}
+	switch addr.PayloadPayload().(type) {
+	case lcommon.AddressPayloadKeyHash, lcommon.AddressPayloadScriptHash:
+		return true
+	default:
+		return false
 	}
 }
 

@@ -143,7 +143,9 @@ func (ls *LedgerState) queryClassicGovState(
 		// accepted proposal for the epoch changes that.
 		future, err = cbor.Encode([]any{uint64(0)})
 	} else {
-		future, err = ls.govStateFuturePParamsReply(txn, at, epoch, predicted)
+		future, err = ls.govStateFuturePParamsReply(
+			ctx, txn, at, epoch, predicted,
+		)
 	}
 	if err != nil {
 		return nil, err

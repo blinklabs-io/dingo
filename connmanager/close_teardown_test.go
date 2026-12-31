@@ -15,9 +15,11 @@
 package connmanager
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/stretchr/testify/require"
@@ -120,5 +122,52 @@ func TestEvictedConnectionIsTornDownBeforeReplacement(t *testing.T) {
 		synctest.Wait()
 		require.Len(t, torn, 2, "only the replacement's own close adds a teardown")
 		require.Same(t, replacement, torn[1].Connection)
+	})
+}
+
+// Stop snapshots the connection map while an eviction is still tearing down
+// the old connection with the manager mutex released. The replacement that
+// registers afterwards would be missing from that snapshot, so it must be
+// refused rather than left open for the rest of the process.
+func TestReplacementRegisteredDuringStopIsRejected(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		entered := make(chan struct{}, 1)
+		release := make(chan struct{})
+		cm := NewConnectionManager(ConnectionManagerConfig{
+			ConnTeardownFunc: func(ConnectionClosedEvent) {
+				select {
+				case entered <- struct{}{}:
+					<-release
+				default:
+				}
+			},
+		})
+		existing := newUnstartedConnection(t)
+		replacement := newUnstartedConnection(t)
+		require.Equal(t, existing.Id(), replacement.Id())
+		require.True(t, cm.AddConnection(existing, false, "127.0.0.1:3001"))
+
+		added := make(chan bool, 1)
+		go func() {
+			added <- cm.AddConnection(replacement, false, "127.0.0.1:3001")
+		}()
+		synctest.Wait()
+		<-entered
+
+		ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+		defer cancel()
+		stopped := make(chan error, 1)
+		go func() { stopped <- cm.Stop(ctx) }()
+		synctest.Wait()
+
+		close(release)
+		synctest.Wait()
+		require.False(t, <-added, "connection registered after Stop began")
+		require.Nil(t, cm.GetConnectionById(replacement.Id()))
+		// The evicted connection's watcher still holds Stop's wait group.
+		existing.ErrorChan() <- errors.New("test done")
+		synctest.Wait()
+		require.NoError(t, <-stopped)
 	})
 }

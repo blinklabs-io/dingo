@@ -108,10 +108,12 @@ type ConnectionManager struct {
 	// messages. Protocol callbacks look their connection up in the manager,
 	// so this must not run before the connection is registered.
 	startMuxer func(*ouroboros.Connection)
-	// connectionWatcherExited, when set, runs as a connection's close watcher
-	// exits, after the close event and callbacks that watcher itself handles.
-	// Eviction callbacks run on the goroutine that replaces a connection and
-	// are not ordered against this hook.
+	// connectionWatcherExited, when set, runs once a connection's close
+	// watcher has handled the close, after the close event and callbacks that
+	// watcher itself handles, and before the watcher waits for the
+	// connection's mini-protocol callbacks to return. Eviction callbacks run
+	// on the goroutine that replaces a connection and are not ordered against
+	// this hook.
 	connectionWatcherExited func(*ouroboros.Connection)
 	// resolveDeferredOnce guards the one-time evaluation of
 	// ListenersProvider/OutboundConnOptsProvider. Using sync.Once also
@@ -170,7 +172,11 @@ type ConnectionManagerConfig struct {
 	// take every dependency in its constructor.
 	ListenersProvider        func() []ListenerConfig
 	OutboundConnOptsProvider func() []ouroboros.ConnectionOptionFunc
-	OutboundSourcePort       uint
+	// OutboundConnRetryOpts supplies one alternative handshake option set.
+	// The first failed socket is closed before retrying; registration still
+	// precedes all mini-protocol callbacks.
+	OutboundConnRetryOpts func(error) []ouroboros.ConnectionOptionFunc
+	OutboundSourcePort    uint
 	// OutboundDialer overrides TCP dialing for controlled tests.
 	OutboundDialer  func(context.Context, string) (net.Conn, error)
 	MaxInboundConns int // 0 means use DefaultMaxInboundConnections
@@ -215,15 +221,23 @@ type connectionManagerMetrics struct {
 
 type peerConnectionSummary struct {
 	inboundCount int
-	hasOutbound  bool
+	// duplexInbound counts the inbound connections that negotiated full
+	// duplex, each of which is a duplex peer on its own.
+	duplexInbound int
+	hasOutbound   bool
 }
 
 func (s peerConnectionSummary) hasInbound() bool {
 	return s.inboundCount > 0
 }
 
-func (s peerConnectionSummary) withInbound() peerConnectionSummary {
+func (s peerConnectionSummary) withInbound(
+	duplex bool,
+) peerConnectionSummary {
 	s.inboundCount++
+	if duplex {
+		s.duplexInbound++
+	}
 	return s
 }
 
@@ -232,9 +246,14 @@ func (s peerConnectionSummary) withOutbound() peerConnectionSummary {
 	return s
 }
 
-func (s peerConnectionSummary) withoutInbound() peerConnectionSummary {
+func (s peerConnectionSummary) withoutInbound(
+	duplex bool,
+) peerConnectionSummary {
 	if s.inboundCount > 0 {
 		s.inboundCount--
+	}
+	if duplex && s.duplexInbound > 0 {
+		s.duplexInbound--
 	}
 	return s
 }
@@ -426,7 +445,8 @@ func connectionSummaryTotals(summary peerConnectionSummary) (int, int, int) {
 	duplexCount := 0
 	unidirectionalCount := 0
 	prunableCount := 0
-	if summary.hasInbound() && summary.hasOutbound {
+	if summary.duplexInbound > 0 ||
+		(summary.hasInbound() && summary.hasOutbound) {
 		duplexCount = 1
 	} else if summary.hasInbound() || summary.hasOutbound {
 		unidirectionalCount = 1
@@ -469,6 +489,7 @@ func (c *ConnectionManager) tracksInboundPeerAddresses() bool {
 func (c *ConnectionManager) updatePeerConnectivityLocked(
 	peerAddr string,
 	isInbound bool,
+	duplex bool,
 	add bool,
 ) {
 	if peerAddr == "" {
@@ -479,12 +500,12 @@ func (c *ConnectionManager) updatePeerConnectivityLocked(
 	after := before
 	if add {
 		if isInbound {
-			after = after.withInbound()
+			after = after.withInbound(duplex)
 		} else {
 			after = after.withOutbound()
 		}
 	} else if isInbound {
-		after = after.withoutInbound()
+		after = after.withoutInbound(duplex)
 	} else {
 		after = after.withoutOutbound()
 	}
@@ -518,20 +539,27 @@ func (c *ConnectionManager) updateConnectionMetricsLocked(
 		} else {
 			c.outboundCount++
 		}
-		if c.hasFullDuplex(info) {
+		duplex := c.hasFullDuplex(info)
+		if duplex {
 			c.fullDuplexCount++
 		}
-		c.updatePeerConnectivityLocked(info.peerAddr, info.isInbound, true)
+		c.updatePeerConnectivityLocked(
+			info.peerAddr,
+			info.isInbound,
+			duplex,
+			true,
+		)
 	} else {
 		if info.isInbound {
 			c.inboundCount--
 		} else {
 			c.outboundCount--
 		}
-		if c.hasFullDuplex(info) {
+		duplex := c.hasFullDuplex(info)
+		if duplex {
 			c.fullDuplexCount--
 		}
-		c.updatePeerConnectivityLocked(info.peerAddr, info.isInbound, false)
+		c.updatePeerConnectivityLocked(info.peerAddr, info.isInbound, duplex, false)
 	}
 	c.trackedConnCount = len(c.connections)
 }
@@ -553,10 +581,16 @@ func (c *ConnectionManager) rebuildConnectionMetricsLocked() {
 		} else {
 			c.outboundCount++
 		}
-		if c.hasFullDuplex(info) {
+		duplex := c.hasFullDuplex(info)
+		if duplex {
 			c.fullDuplexCount++
 		}
-		c.updatePeerConnectivityLocked(info.peerAddr, info.isInbound, true)
+		c.updatePeerConnectivityLocked(
+			info.peerAddr,
+			info.isInbound,
+			duplex,
+			true,
+		)
 	}
 	c.trackedConnCount = len(c.connections)
 }
@@ -1036,6 +1070,29 @@ func (c *ConnectionManager) addConnectionImplWithAdmission(
 			c.releaseCloseBarrierLocked(connId, barrier)
 		}
 	}
+	// Stop may have snapshotted the connection map while this registration was
+	// waiting or evicting with connectionsMutex released. Stop sets closing
+	// before it takes connectionsMutex to snapshot, so a false reading here,
+	// under connectionsMutex, means the snapshot is still ahead and will
+	// include this connection.
+	c.listenersMutex.Lock()
+	closing := c.closing
+	c.listenersMutex.Unlock()
+	if closing {
+		if inboundSlotReserved {
+			c.inboundReserved--
+		}
+		c.connectionsMutex.Unlock()
+		c.releaseIPSlot(ipKey)
+		closeConnAndLog(
+			c.config.Logger,
+			OuroborosCloser{Conn: conn},
+			"error closing connection rejected during shutdown",
+			"peer_addr", peerAddr,
+		)
+		c.goroutineWg.Done()
+		return false
+	}
 	if inboundSlotReserved {
 		c.inboundReserved--
 	}
@@ -1068,6 +1125,20 @@ func (c *ConnectionManager) addConnectionImplWithAdmission(
 	c.updateConnectionMetrics()
 	go func() {
 		defer c.goroutineWg.Done()
+		// The connection error can arrive before the connection's
+		// mini-protocol callbacks have returned. Stop waits on goroutineWg,
+		// so hold it until they have, or Stop reports success while a
+		// callback still runs. The wait has no bound of its own: Stop's
+		// context is the bound, so a callback that outlasts
+		// ouroborosCloseTimeout makes Stop fail rather than succeed. This
+		// runs after the connection is removed and its close handlers have
+		// run, so it delays nothing but Stop.
+		defer closeConnAndLog(
+			c.config.Logger,
+			OuroborosCloser{Conn: conn, Unbounded: true},
+			"error waiting for connection callbacks",
+			"peer_addr", peerAddr,
+		)
 		if exited := c.connectionWatcherExited; exited != nil {
 			defer exited(conn)
 		}

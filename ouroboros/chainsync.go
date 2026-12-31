@@ -426,10 +426,14 @@ func (o *Ouroboros) parkDeferredHeader(
 	if o.peerTipBelowLocalTip(tip) {
 		o.config.Logger.Debug(
 			"chainsync: withholding deferred header from peer behind the local tip",
-			"component", "ouroboros",
-			"slot", point.Slot,
-			"peer_tip_block_number", tip.BlockNumber,
-			"connection_id", connId.String(),
+			"component",
+			"ouroboros",
+			"slot",
+			point.Slot,
+			"peer_tip_block_number",
+			tip.BlockNumber,
+			"connection_id",
+			connId.String(),
 		)
 		return
 	}
@@ -937,14 +941,15 @@ func (o *Ouroboros) chainsyncConnectionConfigOption(
 			opts = slices.Concat(o.chainsyncClientConnOpts(), opts)
 		}
 		ouroboros.WithChainSyncConfig(
-			ochainsync.NewConfig(opts...),
+			chainsyncConfig(opts...),
 		)(c)
 	}
 }
 
 // waitForLedger selects the local-client wrapper. Both local clients and peers
-// wait for ledger application before a roll-forward is served; the wrappers
-// differ only in whether trusted local activity is tracked.
+// wait for ledger application before a roll-forward is served, apart from the
+// tentative header a node-to-node peer is sent early; the wrappers differ only
+// in whether trusted local activity is tracked.
 func (o *Ouroboros) chainsyncServerConnOpts(
 	ctx context.Context,
 	limiter *chainsyncFindIntersectRateLimiter,
@@ -1664,14 +1669,13 @@ func (o *Ouroboros) chainsyncServerRequestNextTrustedLocal(
 // client.
 //
 // With waitForLedger set a roll-forward is held
-// until the ledger has applied the block. A local client follows chainsync to
+// until the ledger has applied the block, except that a node-to-node peer is
+// sent the tentative header early (see chainsync_pipelining.go). A local client follows chainsync to
 // read ledger state at the points it receives, and cardano-node serves its
 // local clients only blocks on its selected chain, which it adopts after
 // validating them against the ledger, so every point it delivers can be
 // acquired by LocalStateQuery. Serving a block the ledger has not reached yet
 // makes Acquire of that point fail with AcquireFailurePointNotOnChain.
-// Node-to-node peers use the same gate because they must only receive blocks
-// on the validated selected chain.
 func (o *Ouroboros) chainsyncServerRequestNext(
 	ctx ochainsync.CallbackContext,
 	waitForLedger bool,
@@ -1747,7 +1751,8 @@ func (o *Ouroboros) chainsyncServerRequestNext(
 	// rather than waited for here: the client's CanAwait timeout is 10s and
 	// the ledger can lag longer than that.
 	var pending *chain.ChainIteratorResult
-	if waitForLedger && o.chainsyncServerAheadOfLedger(next) {
+	if waitForLedger && o.chainsyncServerAheadOfLedger(next) &&
+		!o.chainsyncServerMayPipeline(ctx, next) {
 		pending = next
 		next = nil
 	}
@@ -1755,6 +1760,7 @@ func (o *Ouroboros) chainsyncServerRequestNext(
 		tip = o.refreshTip(next)
 		var sendSpan trace.Span
 		if next.Rollback {
+			o.settleTentative()
 			sendSpan = startChainsyncSend(
 				o.tracingContext(), ctx, next.Point, nil, tip, false,
 			)
@@ -1849,7 +1855,8 @@ func (o *Ouroboros) chainsyncServerAwaitNext(
 		}
 	}
 	if nextErr == nil && next != nil && waitForLedger &&
-		o.chainsyncServerAheadOfLedger(next) {
+		o.chainsyncServerAheadOfLedger(next) &&
+		!o.chainsyncServerMayPipeline(ctx, next) {
 		waitCtx, cancel := context.WithCancel(context.Background())
 		applied := make(chan error, 1)
 		go func() {
@@ -1870,7 +1877,8 @@ func (o *Ouroboros) chainsyncServerAwaitNext(
 					o.chainsyncServerServeAwaited(ctx, conn, next, nextErr)
 					return
 				}
-				if !o.chainsyncServerAheadOfLedger(next) {
+				if !o.chainsyncServerAheadOfLedger(next) ||
+					o.chainsyncServerMayPipeline(ctx, next) {
 					cancel()
 					o.chainsyncServerServeAwaited(ctx, conn, next, nextErr)
 					return
@@ -2048,6 +2056,7 @@ func (o *Ouroboros) chainsyncServerServeAwaited(
 	}
 	tip := o.refreshTip(next)
 	if next.Rollback {
+		o.settleTentative()
 		sendSpan := startChainsyncSend(
 			o.tracingContext(), ctx, next.Point, nil, tip, true,
 		)
@@ -2349,7 +2358,8 @@ func (o *Ouroboros) chainsyncCursorFarBehindLocalTip(
 	if o.chainLedger == nil {
 		return false
 	}
-	if hasBestPeer := o.config.ChainsyncHasBestPeer; hasBestPeer != nil && hasBestPeer() {
+	if hasBestPeer := o.config.ChainsyncHasBestPeer; hasBestPeer != nil &&
+		hasBestPeer() {
 		return false
 	}
 	tipBlock, k := o.chainsyncLocalTipBlock()
@@ -3887,8 +3897,10 @@ func (o *Ouroboros) dropPromotedObserverHeader(
 	}
 	o.config.Logger.Debug(
 		"chainsync: observer header dropped, connection promoted while it waited",
-		"component", "ouroboros",
-		"connection_id", ctx.ConnectionId.String(),
+		"component",
+		"ouroboros",
+		"connection_id",
+		ctx.ConnectionId.String(),
 	)
 	o.updateChainsyncMetrics(ctx.ConnectionId, tip)
 	return nil
@@ -4561,10 +4573,17 @@ func (o *Ouroboros) SubscribeChainsyncResync(ctx context.Context) {
 					// AwaitReply. Keep the ordered stream that already continues
 					// from the authoritative rollback point instead.
 					if o.chainsyncState != nil &&
-						o.chainsyncState.ClientProtocolChainContains(connId, e.Point) {
+						o.chainsyncState.ClientProtocolChainContains(
+							connId,
+							e.Point,
+						) {
 						continue
 					}
-					if o.localRollbackReintersectsInbound(ctx, connId, e.Reason) {
+					if o.localRollbackReintersectsInbound(
+						ctx,
+						connId,
+						e.Reason,
+					) {
 						continue
 					}
 					if o.chainsyncState != nil {
@@ -4837,8 +4856,10 @@ func (o *Ouroboros) reintersectChainsyncClient(
 	for err == nil && o.takeChainsyncReintersectAgain(connId, client) {
 		o.config.Logger.Debug(
 			"chainsync re-intersect absorbed a resync, re-intersecting with fresh points",
-			"connection_id", connId.String(),
-			"reason", reason,
+			"connection_id",
+			connId.String(),
+			"reason",
+			reason,
 		)
 		point, err = o.reintersectWithWatchdog(ctx, connId, client)
 	}

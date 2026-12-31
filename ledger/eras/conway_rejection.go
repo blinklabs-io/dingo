@@ -236,6 +236,9 @@ func conwayRuleFailureDetail(
 	if _, ok := errors.AsType[alonzo.CollateralContainsNonAdaError](err); ok {
 		return collateralNonAdaDetail(err, tx, ls)
 	}
+	if isScriptsNotPaidFailure(err) {
+		return scriptsNotPaidDetail(err, tx, ls)
+	}
 	if _, ok := errors.AsType[conway.WrongNetworkProposalAddressError](err); ok {
 		return proposalNetworkDetail(err, tx, ls)
 	}
