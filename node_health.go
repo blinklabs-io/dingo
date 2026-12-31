@@ -15,12 +15,16 @@
 package dingo
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync"
 	"time"
 
+	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/database/indexerdb"
 	"github.com/blinklabs-io/dingo/ledger/forging"
+	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 )
 
 // nodeHealth holds the cheap always-available signals the node's readiness
@@ -219,6 +223,62 @@ func (n *Node) DatabaseReady() error {
 			return nil
 		}, nil
 	})
+}
+
+// IndexerReady reports why an API node's IndexerDB cannot serve current data,
+// or nil: it trails the ledger beyond the bound current-state routes allow, it
+// has a deferred-index cycle open, it has indexed nothing, or its tip has left
+// the chain. A core node has no IndexerDB, and a block producer's readiness is
+// about forging, so neither is gated here.
+func (n *Node) IndexerReady() error {
+	if !n.hasIndexerDB() || n.config.blockProducer {
+		return nil
+	}
+	return n.checkSettledComponents(func() (func() error, error) {
+		store, db, ledgerState := n.indexerStore, n.db, n.ledgerState
+		if store == nil || db == nil || ledgerState == nil {
+			return nil, errors.New("indexer is not open")
+		}
+		return func() error {
+			return indexedViewCurrent(store, db, ledgerState.Tip())
+		}, nil
+	})
+}
+
+func indexedViewCurrent(
+	store *indexerdb.Store,
+	db *database.Database,
+	ledgerTip ochainsync.Tip,
+) error {
+	ready, err := store.Ready(indexerdb.KindCurrent, ledgerTip.BlockNumber)
+	if err != nil {
+		return fmt.Errorf("read indexer readiness: %w", err)
+	}
+	if !ready {
+		return errors.New(
+			"indexer is behind the ledger or rebuilding its indexes",
+		)
+	}
+	indexed, err := store.Tip(nil)
+	if err != nil {
+		return fmt.Errorf("read indexer tip: %w", err)
+	}
+	if indexed.IsZero() {
+		if len(ledgerTip.Point.Hash) > 0 {
+			return errors.New("indexer has indexed no block")
+		}
+		return nil
+	}
+	canonical, err := database.IsCanonicalBlock(
+		context.Background(), db, indexed.Hash,
+	)
+	if err != nil {
+		return fmt.Errorf("check indexer tip: %w", err)
+	}
+	if !canonical {
+		return errors.New("indexer tip is not on the chain")
+	}
+	return nil
 }
 
 // BlockProducerReady reports why a node configured as a block producer cannot

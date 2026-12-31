@@ -716,7 +716,7 @@ var flagSpecs = []flagSpec{
 	uintFlag(
 		"Indexer.MaxReadyLagBlocks",
 		"indexer-max-ready-lag-blocks",
-		"blocks the IndexerDB may trail the ledger tip before current-state endpoints report not ready",
+		"blocks the IndexerDB may trail the ledger tip before current-state endpoints and readiness report not ready",
 	),
 
 	// Koios reward-parity observer (one-off validation aid, not a

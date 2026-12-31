@@ -5844,12 +5844,20 @@ rows with the new tip in one SQL transaction. It wakes at startup and when the
 ledger tip advances. Failed passes retry after one second, doubling the delay
 up to thirty seconds; a wake can retry sooner, and cancellation interrupts the
 wait. `dingo_indexer_tip_slot`, `dingo_indexer_lag_blocks` and
-`dingo_indexer_lag_seconds` report progress, from before the Byron block nonce
-repair that precedes the first pass, from the start of each pass and after each
-commit, so a pass still preparing its first batch reports the persisted tip's
-real lag rather than zero. An IndexerDB with no block is behind every ledger
-block, so the first block counts toward the lag; lag in seconds uses the ledger's
-slot clock, or one second per slot until that clock exists.
+`dingo_indexer_lag_seconds` report progress. They are refreshed from the
+persisted IndexerDB tip and the ledger tip every second, independently of the
+writer, and also at the start of each batch and after each commit, so a busy or
+blocked pass shows its growing lag. An IndexerDB with no block is behind every
+ledger block, so the first block counts toward the lag; lag in seconds uses the
+ledger's slot clock, or one second per slot until that clock exists. Both lag
+gauges read `+Inf` while the lag is unknown: before the first reading, when
+either tip cannot be read, while the IndexerDB tip is off the canonical chain,
+and after the writer stops.
+
+On an API node that does not produce blocks, `/readyz` answers 503 while the
+IndexerDB cannot serve current data: it trails the ledger tip by more than
+`indexer.maxReadyLagBlocks`, a deferred-index cycle is open, it holds no block,
+or its tip is off the canonical chain.
 
 The deriver uses the configured genesis, era history and reward/governance
 settings to advance the epoch engine over the IndexerDB's existing rows. It

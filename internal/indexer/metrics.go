@@ -16,6 +16,7 @@ package indexer
 
 import (
 	"errors"
+	"math"
 	"time"
 
 	"github.com/blinklabs-io/dingo/database/indexerdb"
@@ -37,7 +38,8 @@ type Metrics struct {
 	slotTime func(uint64) (time.Time, error)
 }
 
-// NewMetrics registers the indexer gauges on reg, which may be nil. slotTime
+// NewMetrics registers the indexer gauges on reg, which may be nil. The lag
+// gauges start unknown, as after Unknown. slotTime
 // converts a slot to wall-clock time for the lag in seconds; without it the
 // lag in seconds is the lag in slots, one second each.
 func NewMetrics(
@@ -68,6 +70,7 @@ func NewMetrics(
 		}),
 	}
 	if reg == nil {
+		m.Unknown()
 		return m, nil
 	}
 	for _, g := range []*prometheus.Gauge{
@@ -88,6 +91,7 @@ func NewMetrics(
 		}
 		m.noAncestor = are.ExistingCollector.(prometheus.Counter)
 	}
+	m.Unknown()
 	return m, nil
 }
 
@@ -102,7 +106,14 @@ func (m *Metrics) NoRollbackAncestor() {
 	m.noAncestor.Inc()
 }
 
-// Observe records the tips a writer pass ended on.
+// Unknown records that the lag cannot be measured. Both lag gauges read +Inf,
+// so an unmeasured IndexerDB never satisfies a "caught up" comparison.
+func (m *Metrics) Unknown() {
+	m.lagBlocks.Set(math.Inf(1))
+	m.lagSeconds.Set(math.Inf(1))
+}
+
+// Observe records an IndexerDB tip against the ledger's.
 func (m *Metrics) Observe(tip indexerdb.Tip, ledgerTip ochainsync.Tip) {
 	m.tipSlot.Set(float64(tip.Slot))
 	var blocks uint64
