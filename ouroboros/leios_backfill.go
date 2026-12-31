@@ -350,10 +350,12 @@ func (o *Ouroboros) leiosPeerHoldsEndorserBlock(
 }
 
 // peerChainHasBlock reports whether the chain the peer on connId has delivered
-// is known to have block on it: the peer's retained history holds block, or the
-// first point it holds above block descends from block on the local chain. A
-// history that merely starts above block proves nothing, since a peer on a fork
-// that left before block has one too.
+// is known to have block on it: the peer's retained history holds block, or a
+// point of the peer's chain above block descends from block on the local chain.
+// That point is the first one retained above block or, when the local chain
+// does not hold it, the newest one that was found on the local chain as the
+// peer delivered it. A history that merely starts above block proves nothing,
+// since a peer on a fork that left before block has one too.
 func (o *Ouroboros) peerChainHasBlock(
 	ctx context.Context,
 	connId ouroboros.ConnectionId,
@@ -363,10 +365,7 @@ func (o *Ouroboros) peerChainHasBlock(
 		return false
 	}
 	point, ok := o.chainsyncState.ClientProtocolChainFrom(connId, block.Slot)
-	if !ok {
-		return false
-	}
-	if point.Slot == block.Slot {
+	if ok && point.Slot == block.Slot {
 		return bytes.Equal(point.Hash, block.Hash)
 	}
 	if o.ledgerState == nil {
@@ -379,8 +378,22 @@ func (o *Ouroboros) peerChainHasBlock(
 	withdrawals := local.WithdrawalGeneration()
 	// A peer delivers headers ahead of their blocks, so its point may still be
 	// queued. The queue is read first because a queued header becomes a block.
-	return (local.HoldsQueuedHeader(point) || local.HoldsPoint(ctx, point)) &&
-		local.HoldsPoint(ctx, block) &&
+	holds := func(p ocommon.Point) bool {
+		return local.HoldsQueuedHeader(p) || local.HoldsPoint(ctx, p)
+	}
+	if !ok || !holds(point) {
+		// The retained history can start inside a fork the local chain has not
+		// adopted, above every block the two share. The local chain may have
+		// withdrawn the recorded point since, so it is checked again here.
+		point, ok = o.chainsyncState.ClientVerifiedPoint(connId)
+		if !ok || point.Slot < block.Slot ||
+			(point.Slot == block.Slot &&
+				!bytes.Equal(point.Hash, block.Hash)) ||
+			!holds(point) {
+			return false
+		}
+	}
+	return local.HoldsPoint(ctx, block) &&
 		local.WithdrawalGeneration() == withdrawals
 }
 
