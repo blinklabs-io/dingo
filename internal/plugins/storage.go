@@ -85,6 +85,8 @@ type StorageDependencies struct {
 	MaxConnections      int
 	Logger              *slog.Logger
 	PromRegistry        prometheus.Registerer
+	// OnDiskFull is forwarded to blob.ProviderDependencies.
+	OnDiskFull func(error)
 	// TracingEnabled is forwarded to metadata.ProviderDependencies; see its
 	// doc comment.
 	TracingEnabled bool
@@ -126,6 +128,7 @@ func ResolveStorage(
 			StorageMode:  deps.StorageMode,
 			Logger:       deps.Logger,
 			PromRegistry: deps.PromRegistry,
+			OnDiskFull:   deps.OnDiskFull,
 		},
 	)
 	if err != nil {

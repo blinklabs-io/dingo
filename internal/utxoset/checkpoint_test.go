@@ -33,6 +33,7 @@ import (
 	"github.com/blinklabs-io/dingo/database/ledgerdb/badgerutxo"
 	"github.com/blinklabs-io/dingo/database/ledgerdb/dbadapter"
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/internal/diskspace"
 	"github.com/blinklabs-io/dingo/internal/utxoset"
 	"github.com/blinklabs-io/dingo/ledger"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
@@ -606,7 +607,7 @@ func (b *syncBuffer) String() string {
 func withLargeBadgerDataEstimate(t *testing.T, dir string, run func()) {
 	t.Helper()
 	const size = 1 << 60
-	free, err := utxoset.AvailableDiskBytes(dir)
+	free, err := diskspace.Available(dir)
 	require.NoError(t, err)
 	require.Less(t, free, uint64(size))
 	reportedSize, ok := y.LSMSizeGet(true, dir).(*expvar.Int)

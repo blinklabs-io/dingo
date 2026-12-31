@@ -20,8 +20,8 @@ import (
 	"path/filepath"
 
 	"github.com/blinklabs-io/dingo/database/indexerdb"
+	"github.com/blinklabs-io/dingo/internal/diskspace"
 	internalplugins "github.com/blinklabs-io/dingo/internal/plugins"
-	"github.com/blinklabs-io/dingo/internal/utxoset"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 )
 
@@ -52,7 +52,7 @@ func localIndexerCapacity(dataDir string) (uint64, uint64, error) {
 		// FileInfo.Size is non-negative here.
 		current += uint64(info.Size()) //nolint:gosec
 	}
-	available, err := utxoset.AvailableDiskBytes(dir)
+	available, err := diskspace.Available(dir)
 	if err != nil {
 		return 0, 0, fmt.Errorf("inspect IndexerDB capacity: %w", err)
 	}

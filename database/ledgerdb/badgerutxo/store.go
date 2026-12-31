@@ -40,6 +40,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/database/internal/badgermem"
 	"github.com/blinklabs-io/dingo/database/internal/dirlock"
+	"github.com/blinklabs-io/dingo/internal/diskspace"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/dgraph-io/badger/v4"
 )
@@ -132,6 +133,8 @@ type Store struct {
 	stakeCodec StakeKeyCodec
 	// log receives the progress of long rebuilds; nil discards it.
 	log *slog.Logger
+	// availableBytes reports the free space of a directory.
+	availableBytes func(string) (uint64, error)
 	// retryNotify observes the retry of an open that met an empty memtable.
 	// Only tests set it.
 	retryNotify badgermem.Notify
@@ -153,7 +156,7 @@ func (s *Store) RefuseLoads() {
 
 // Open opens or creates the store in dir.
 func Open(dir string, options ...Option) (*Store, error) {
-	s := &Store{}
+	s := &Store{availableBytes: diskspace.Available}
 	for _, o := range options {
 		o(s)
 	}
@@ -649,6 +652,12 @@ func (s *Store) ApplyLedgerBatch(
 				"badgerutxo: a reward epoch wipe needs an 8-byte epoch",
 			)
 		}
+	}
+	opts := s.db.Opts()
+	if err := diskspace.Check(
+		s.availableBytes, opts.Dir, diskspace.Reserve(opts.MemTableSize),
+	); err != nil {
+		return ApplyResult{}, fmt.Errorf("badgerutxo: %w", err)
 	}
 	changes := batch.Changes
 	var res ApplyResult
