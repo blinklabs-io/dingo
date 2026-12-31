@@ -35,6 +35,10 @@ type pqCryptoGenesis struct {
 	KES string `json:"kes"`
 	// OpCertReuse selects the operational certificate reuse header form.
 	OpCertReuse bool `json:"opcertReuse"`
+	// PlutusBuiltins opens the CIP-0206 prototype Plutus builtins
+	// verifyMlDsaSignature and verifySlhDsaSignature to PlutusV3 and
+	// PlutusV4 scripts.
+	PlutusBuiltins bool `json:"plutusBuiltins"`
 }
 
 // Values of "pqCrypto.kes" in the Shelley genesis.
@@ -120,9 +124,10 @@ func parsePQCryptoGenesis(data []byte) (*pqcrypto.Config, error) {
 		return nil, err
 	}
 	cfg := &pqcrypto.Config{
-		Enabled:     true,
-		KES:         kesAlg,
-		OpCertReuse: doc.PQCrypto.OpCertReuse,
+		Enabled:        true,
+		KES:            kesAlg,
+		OpCertReuse:    doc.PQCrypto.OpCertReuse,
+		PlutusBuiltins: doc.PQCrypto.PlutusBuiltins,
 	}
 	copy(cfg.VRFSeed[:], seed)
 	return cfg, nil

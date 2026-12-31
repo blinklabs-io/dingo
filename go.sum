@@ -139,12 +139,12 @@ github.com/blinklabs-io/go-bip39 v0.2.1 h1:kE44ZAhBJ75ITHFpKT+LS+Sg4iXwo2xENRdW+
 github.com/blinklabs-io/go-bip39 v0.2.1/go.mod h1:QvidBC8rXEWuylfpTNA2WbbeIDJmYvq9D6xdjFmK/Io=
 github.com/blinklabs-io/go-scls v0.2.0 h1:qvkB7RiVPi597quvPheqF6NA4jibHTTMUMD2bTKye84=
 github.com/blinklabs-io/go-scls v0.2.0/go.mod h1:fc/UToxDGnde6tp1+EKUQ036VLHZkfr1ihqWCorOFDA=
-github.com/blinklabs-io/gouroboros v0.234.3-0.20261230172844-767abc549b04 h1:nlnScbnLhCfsIAf350rnEwC7Z0iCF7L0SgHokJ1K8UM=
-github.com/blinklabs-io/gouroboros v0.234.3-0.20261230172844-767abc549b04/go.mod h1:9CY6QvE9RPCd3lnJLV0Fana2BohOVeqrmZOEwov/hYU=
+github.com/blinklabs-io/gouroboros v0.234.3-0.20261231162756-bf8e77665412 h1:zrx+MWDCsv0EoasNjYFeXKrotZY50tWJoaxfL6Y+7jQ=
+github.com/blinklabs-io/gouroboros v0.234.3-0.20261231162756-bf8e77665412/go.mod h1:HjFOUCMez5brwoxHHzH7mHqF2gWmqB7AHq4v1avqFyo=
 github.com/blinklabs-io/ouroboros-mock v0.23.0 h1:Bdc2QtRxqCyJ8HI4xH/Y/sTsHEaPiTyQh4inKXRebnk=
 github.com/blinklabs-io/ouroboros-mock v0.23.0/go.mod h1:Xocj5r97Yc/H8hNbTWvAxUnNw4Na+9+rmM9UM8eS67w=
-github.com/blinklabs-io/plutigo v0.13.6 h1:LQKD09ml88GtegQ2XbjWvkQDEvi6rJpOHX1PKfFJnm8=
-github.com/blinklabs-io/plutigo v0.13.6/go.mod h1:wIJM02m5JkC6csXayIcOX8dYgsRoR7WbqZ0pwVRAzuQ=
+github.com/blinklabs-io/plutigo v0.13.7-0.20261231160621-5a9a468dbe59 h1:ym/oK0uooXwf8W4CkpM9l2Gr3QFrF+B5bFaeEGA2238=
+github.com/blinklabs-io/plutigo v0.13.7-0.20261231160621-5a9a468dbe59/go.mod h1:3tKN4ERb8MKjjJ0tdlQoO1r3HxSIBdwUBoJH3WhtGXc=
 github.com/blockfrost/blockfrost-go v0.5.0 h1:I+qEQw5Re9UHolKZGJE0FtuQL3a7L0WqEYkEO4GisIw=
 github.com/blockfrost/blockfrost-go v0.5.0/go.mod h1:XdD+mryM/Rd/MqW1MfSQ0+Xfu2YnOGuwqMpLQa0jHvM=
 github.com/btcsuite/btcd/btcec/v2 v2.5.1 h1:zDnj4h0PTlFz69xIhoGGXYkkkYxPgTv/AfjBxQQLlnE=

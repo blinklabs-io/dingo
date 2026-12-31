@@ -199,6 +199,10 @@ func (c *PlutusEvalContextCache) evictLeastRecentlyUsedLocked() {
 // plutusEvalContext returns the *cek.EvalContext for the given key, using
 // ls's PlutusEvalContextCache when it provides one and falling back to an
 // uncached construction (identical to this cache's absence) otherwise.
+//
+// On a network that opens the CIP-0206 prototype builtins, the context comes
+// from gouroboros's pool instead, the one the ledger rules use: its key
+// includes the switch, and this cache's does not.
 func plutusEvalContext(
 	ls lcommon.LedgerState,
 	version lang.LanguageVersion,
@@ -206,6 +210,14 @@ func plutusEvalContext(
 	costModelParams []int64,
 	syntheticV2 bool,
 ) (*cek.EvalContext, error) {
+	if pq := lcommon.PQConfigOf(ls); pq.PlutusBuiltinsActive() {
+		return lcommon.PooledEvalContextWithPQ(
+			version,
+			protoVersion.Major,
+			costModelParams,
+			pq,
+		)
+	}
 	if provider, ok := stateCapability[PlutusEvalContextCacheProvider](ls); ok {
 		if cache := provider.PlutusEvalContextCache(); cache != nil {
 			return cache.get(

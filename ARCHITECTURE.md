@@ -503,6 +503,11 @@ restart. Every header verification path hands gOuroboros a lookup into that
 ancestry, and the block forger asks the same lookup before omitting the
 signature.
 
+`pqCrypto.plutusBuiltins` opens the CIP-0206 prototype Plutus builtins,
+`verifyMlDsaSignature` and `verifySlhDsaSignature`, to PlutusV3 and PlutusV4
+scripts. It is a genesis field because nodes that disagree on script validity
+split, and it has effect only while `pqCrypto.enabled` is true.
+
 A pool's Mithril signer registers an STM key bound to the pool by its KES key
 and signs for an aggregator that serves the reference Mithril aggregator API;
 Dingo's own aggregator does not. It signs each epoch's Mithril stake

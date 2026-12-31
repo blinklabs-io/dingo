@@ -232,3 +232,50 @@ func TestPQConfigOpCertReuseIsOptIn(t *testing.T) {
 		})
 	}
 }
+
+func TestPQConfigPlutusBuiltinsIsOptIn(t *testing.T) {
+	t.Parallel()
+	seed := hex.EncodeToString(make([]byte, 32))
+	for name, tc := range map[string]struct {
+		gate map[string]any
+		want bool
+	}{
+		"absent": {
+			map[string]any{"enabled": true, "vrfParamsSeed": seed}, false,
+		},
+		"false": {
+			map[string]any{
+				"enabled": true, "vrfParamsSeed": seed, "plutusBuiltins": false,
+			}, false,
+		},
+		"true": {
+			map[string]any{
+				"enabled": true, "vrfParamsSeed": seed, "plutusBuiltins": true,
+			}, true,
+		},
+		"true without the gate": {
+			map[string]any{"enabled": false, "plutusBuiltins": true}, false,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			cfg, err := loadConfigWithShelleyOverrides(
+				t, map[string]any{"pqCrypto": tc.gate},
+			)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, cfg.PQConfig().PlutusBuiltinsActive())
+		})
+	}
+}
+
+func TestPQConfigPlutusBuiltinsRejectsNonBoolean(t *testing.T) {
+	t.Parallel()
+	_, err := loadConfigWithShelleyOverrides(t, map[string]any{
+		"pqCrypto": map[string]any{
+			"enabled":        true,
+			"vrfParamsSeed":  hex.EncodeToString(make([]byte, 32)),
+			"plutusBuiltins": "yes",
+		},
+	})
+	require.ErrorContains(t, err, "pqCrypto")
+}

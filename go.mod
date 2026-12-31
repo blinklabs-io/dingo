@@ -1,6 +1,6 @@
 module github.com/blinklabs-io/dingo
 
-go 1.27.4
+go 1.27.5
 
 require (
 	cloud.google.com/go/storage v1.72.0
@@ -21,9 +21,9 @@ require (
 	github.com/blinklabs-io/bursa v0.33.2-0.20261229150247-a0e21e328078
 	github.com/blinklabs-io/dingo/sdk v0.1.0
 	github.com/blinklabs-io/go-scls v0.2.0
-	github.com/blinklabs-io/gouroboros v0.234.3-0.20261230172844-767abc549b04
+	github.com/blinklabs-io/gouroboros v0.234.3-0.20261231162756-bf8e77665412
 	github.com/blinklabs-io/ouroboros-mock v0.23.0
-	github.com/blinklabs-io/plutigo v0.13.6
+	github.com/blinklabs-io/plutigo v0.13.7-0.20261231160621-5a9a468dbe59
 	github.com/blockfrost/blockfrost-go v0.5.0
 	github.com/btcsuite/btcd/btcutil v1.2.0
 	github.com/consensys/gnark-crypto v0.22.0
