@@ -811,6 +811,10 @@ func DefaultKoiosParityConfig() KoiosParityConfig {
 // OffchainMetadataConfig holds API-mode off-chain metadata fetcher settings.
 // Zero values fall back to the fetcher's internal defaults.
 type OffchainMetadataConfig struct {
+	// Enabled runs the fetcher when storageMode is "api". Nil means true, so
+	// a Config built without LoadConfig keeps the fetcher on. When false,
+	// APIs serve only the documents already stored.
+	Enabled *bool `yaml:"enabled"               envconfig:"DINGO_OFFCHAIN_METADATA_ENABLED"`
 	// Interval controls how often the fetcher discovers and fetches due rows.
 	Interval time.Duration `yaml:"interval"              envconfig:"DINGO_OFFCHAIN_METADATA_INTERVAL"`
 	// RequestTimeout limits each HTTP(S) metadata request.
@@ -826,6 +830,12 @@ type OffchainMetadataConfig struct {
 	// AllowPrivateAddresses permits fetching private, loopback, and link-local
 	// addresses. Leave false for the default SSRF guard.
 	AllowPrivateAddresses bool `yaml:"allowPrivateAddresses" envconfig:"DINGO_OFFCHAIN_METADATA_ALLOW_PRIVATE_ADDRESSES"`
+}
+
+// FetcherEnabled reports whether the fetcher runs in API storage mode: true
+// unless Enabled is explicitly false.
+func (c OffchainMetadataConfig) FetcherEnabled() bool {
+	return c.Enabled == nil || *c.Enabled
 }
 
 // TokenRegistryConfig holds API-mode CIP-26 token registry sync settings.
@@ -2967,6 +2977,10 @@ func cloneConfig(cfg *Config) *Config {
 	if cfg.PeerSharing != nil {
 		peerSharing := *cfg.PeerSharing
 		clone.PeerSharing = &peerSharing
+	}
+	if cfg.OffchainMetadata.Enabled != nil {
+		enabled := *cfg.OffchainMetadata.Enabled
+		clone.OffchainMetadata.Enabled = &enabled
 	}
 	if cfg.ForgeEBMaxTxRefs != nil {
 		maxTxRefs := *cfg.ForgeEBMaxTxRefs

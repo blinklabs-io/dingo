@@ -7343,7 +7343,9 @@ on-chain bytes.
 
 The API-mode off-chain metadata fetcher discovers pointers from
 `pool_registration.metadata_url`, DRep anchor rows, governance proposal/vote
-anchors, constitutions, and committee resignations. Each discovery pass reads
+anchors, constitutions, and committee resignations. With
+`offchainMetadata.enabled: false` it does not run: no pointers are discovered
+and only rows already cached are served. Each discovery pass reads
 each source table by its increasing `id` through two `sync_state` cursors, in
 pages of at most 64 rows, so memory stays bounded and restarts resume without
 loading the complete pointer history. `offchain-metadata-discovery-high-water:<source

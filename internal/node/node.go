@@ -1050,6 +1050,7 @@ func buildDingoConfig(
 		dingo.WithCORSAllowedOrigins(cfg.CORSAllowedOrigins),
 		dingo.WithOffchainMetadataConfig(
 			dingo.OffchainMetadataConfig{
+				Enabled:  cfg.OffchainMetadata.Enabled,
 				Interval: cfg.OffchainMetadata.Interval,
 				RequestTimeout: cfg.OffchainMetadata.
 					RequestTimeout,

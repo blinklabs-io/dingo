@@ -756,6 +756,16 @@
   # CLI: --indexer-max-ready-lag-blocks
   # maxReadyLagBlocks: 100
 
+# Off-chain metadata fetcher (API storage mode only). It downloads the
+# documents that pool, DRep and governance anchors point at, which contacts
+# hosts chosen by whoever registered the anchor.
+# offchainMetadata:
+  # Set false to run no fetcher. APIs still serve the documents already
+  # stored, and anchors never fetched have no content.
+  # Can be overridden with DINGO_OFFCHAIN_METADATA_ENABLED
+  # CLI: --offchain-metadata-enabled
+  # enabled: true
+
 # Optional CIP-26 off-chain token registry sync (API storage mode only).
 # When enabled, Dingo periodically pulls the community token registry and
 # populates the `metadata` field of GET /api/v0/assets/{asset} with each
