@@ -1196,6 +1196,10 @@ func (o *Ouroboros) txsubmissionServerInit(
 							return
 						}
 					}
+					if validatedTx.rejection != nil {
+						// No admission call ran to record the verdict.
+						submission.Finish("invalid")
+					}
 					finishTxAdmission(submission, err)
 					if permanentlyRejected {
 						o.recordTxsubmissionAdmission(
