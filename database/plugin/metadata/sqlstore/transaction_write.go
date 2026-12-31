@@ -2538,146 +2538,155 @@ func (s *Store) applyTransactionWithdrawals(
 	txn types.Txn,
 	batchedAccumulator *transactionBatchAccumulator,
 ) error {
-	for address, amount := range transaction.Withdrawals() {
+	withdrawals := transaction.Withdrawals()
+	refs := make([]models.StakeCredentialRef, 0, len(withdrawals))
+	for address, amount := range withdrawals {
 		if address == nil || amount == nil {
 			continue
 		}
-		if amount.Sign() < 0 || !amount.IsUint64() {
-			return fmt.Errorf(
-				"invalid reward withdrawal amount %s",
-				amount.String(),
-			)
+		if tag, ok := models.StakeCredentialTagFromAddress(*address); ok {
+			refs = append(refs, models.NewStakeCredentialRef(
+				tag, address.StakeKeyHash().Bytes(),
+			))
 		}
-		stakeKey := address.StakeKeyHash()
-		if stakeKey == (lcommon.Blake2b224{}) {
-			return errors.New("reward withdrawal missing stake credential")
-		}
-		tag, ok := models.StakeCredentialTagFromAddress(*address)
-		if !ok {
-			return errors.New("derive reward withdrawal credential tag")
-		}
-		if !skipWithdrawalWitness {
-			// CIP-0163: only the delegator-inactivity gate's rollback/renewal
-			// paths read this table (see BatchedTxIngestOpts.
-			// SkipWithdrawalWitnessWrite), so gate-off callers elide the
-			// insert rather than growing an unbounded, never-pruned table
-			// nothing reads.
-			if _, err := s.execCached(ctx, db, insertAccountWithdrawalWitnessSQL,
-				stakeKey.Bytes(),
-				tag,
-				txHash,
-				slot,
-			); err != nil {
-				return err
+	}
+	// One DRep power bracket over every withdrawing credential reads them
+	// together, once before the writes and once after.
+	return s.trackDRepPower(ctx, db, refs, func(ctx context.Context) error {
+		for address, amount := range withdrawals {
+			if address == nil || amount == nil {
+				continue
 			}
-		}
-		var accountID uint
-		var reward sql.NullString
-		err := s.queryRowCached(ctx, db, getActiveAccountRewardSQL,
-			tag,
-			stakeKey.Bytes(),
-		).Scan(&accountID, &reward)
-		if errors.Is(err, sql.ErrNoRows) {
-			if !historicalBackfill {
-				return models.ErrAccountNotFound
+			if amount.Sign() < 0 || !amount.IsUint64() {
+				return fmt.Errorf(
+					"invalid reward withdrawal amount %s",
+					amount.String(),
+				)
 			}
-			// A historical withdrawal may be applied after deregistration,
-			// so an inactive account is still a valid historical account. It
-			// must be present; silently journaling a withdrawal with no account
-			// would hide a broken certificate replay or skipped block.
-			var fallbackActive sql.NullBool
-			err = s.queryRowCached(ctx, db, getAccountRewardStateSQL,
-				tag,
-				stakeKey.Bytes(),
-			).Scan(&accountID, &reward, &fallbackActive)
-			if errors.Is(err, sql.ErrNoRows) {
-				return models.ErrAccountNotFound
-			} else if err != nil {
-				return err
+			stakeKey := address.StakeKeyHash()
+			if stakeKey == (lcommon.Blake2b224{}) {
+				return errors.New("reward withdrawal missing stake credential")
 			}
-		} else if err != nil {
-			return err
-		}
-		debit := !historicalBackfill ||
-			(batchedAccumulator != nil && batchedAccumulator.debitWithdrawals)
-		if !historicalBackfill && batchedAccumulator != nil &&
-			batchedAccumulator.leiosAPIRowsOnly &&
-			batchedAccumulator.debitWithdrawalsSet {
-			// A closure is not a historical replay, but the replay that
-			// reaches it chose whether withdrawals debit, for the blocks
-			// around it and for it alike.
-			debit = batchedAccumulator.debitWithdrawals
-		}
-		var exists bool
-		if err := s.queryRowCached(ctx, db, withdrawalRewardDeltaExistsSQL,
-			txHash,
-			tag,
-			stakeKey.Bytes(),
-		).Scan(&exists); err != nil {
-			return err
-		}
-		if exists {
-			continue
-		}
-		previous, err := parseNullUint64("account reward", reward)
-		if err != nil {
-			return err
-		}
-		if debit && amount.Uint64() > previous {
-			return fmt.Errorf(
-				"reward withdrawal amount %s exceeds account balance %d: %w",
-				amount.String(),
-				previous,
-				models.ErrRewardWithdrawalExceedsBalance,
-			)
-		}
-		if amount.Sign() == 0 {
-			// A zero withdrawal changes no balance but is still a
-			// withdrawal of the transaction, so its history row is kept.
-			debit = false
-		}
-		// Historical replay applies withdrawals before the imported
-		// snapshot balance's intervening credits are available. Record the
-		// withdrawal history, but leave that trusted boundary balance untouched,
-		// unless the caller replays the credits too. A debited replay may reach
-		// an account deregistered since, which keeps its balance row; the
-		// lookup above returns early for a missing account otherwise.
-		withdrawalRef := models.NewStakeCredentialRef(tag, stakeKey.Bytes())
-		if err := s.trackDRepPower(ctx, db, []models.StakeCredentialRef{withdrawalRef},
-			func(ctx context.Context) error {
-				if debit {
-					rewardAfter := previous - amount.Uint64()
-					if _, err := s.execCached(ctx, db, updateAccountRewardSQL,
-						strconv.FormatUint(rewardAfter, 10),
-						accountID,
-					); err != nil {
-						return err
-					}
-				}
-				if _, err := s.execCached(ctx, db, insertWithdrawalRewardDeltaSQL,
+			tag, ok := models.StakeCredentialTagFromAddress(*address)
+			if !ok {
+				return errors.New("derive reward withdrawal credential tag")
+			}
+			if !skipWithdrawalWitness {
+				// CIP-0163: only the delegator-inactivity gate's rollback/renewal
+				// paths read this table (see BatchedTxIngestOpts.
+				// SkipWithdrawalWitnessWrite), so gate-off callers elide the
+				// insert rather than growing an unbounded, never-pruned table
+				// nothing reads.
+				if _, err := s.execCached(ctx, db, insertAccountWithdrawalWitnessSQL,
 					stakeKey.Bytes(),
 					tag,
 					txHash,
-					strconv.FormatUint(amount.Uint64(), 10),
-					strconv.FormatUint(previous, 10),
 					slot,
 				); err != nil {
 					return err
 				}
-				if debit {
-					ref := withdrawalRef
-					if err := s.refreshRewardLiveStakeAfterRewardChange(
-						ctx, db, txn, ref, slot, batchedAccumulator,
-					); err != nil {
-						return err
-					}
+			}
+			var accountID uint
+			var reward sql.NullString
+			err := s.queryRowCached(ctx, db, getActiveAccountRewardSQL,
+				tag,
+				stakeKey.Bytes(),
+			).Scan(&accountID, &reward)
+			if errors.Is(err, sql.ErrNoRows) {
+				if !historicalBackfill {
+					return models.ErrAccountNotFound
 				}
-				return nil
-			}); err != nil {
-			return err
+				// A historical withdrawal may be applied after deregistration,
+				// so an inactive account is still a valid historical account. It
+				// must be present; silently journaling a withdrawal with no account
+				// would hide a broken certificate replay or skipped block.
+				var fallbackActive sql.NullBool
+				err = s.queryRowCached(ctx, db, getAccountRewardStateSQL,
+					tag,
+					stakeKey.Bytes(),
+				).Scan(&accountID, &reward, &fallbackActive)
+				if errors.Is(err, sql.ErrNoRows) {
+					return models.ErrAccountNotFound
+				} else if err != nil {
+					return err
+				}
+			} else if err != nil {
+				return err
+			}
+			debit := !historicalBackfill ||
+				(batchedAccumulator != nil && batchedAccumulator.debitWithdrawals)
+			if !historicalBackfill && batchedAccumulator != nil &&
+				batchedAccumulator.leiosAPIRowsOnly &&
+				batchedAccumulator.debitWithdrawalsSet {
+				// A closure is not a historical replay, but the replay that
+				// reaches it chose whether withdrawals debit, for the blocks
+				// around it and for it alike.
+				debit = batchedAccumulator.debitWithdrawals
+			}
+			var exists bool
+			if err := s.queryRowCached(ctx, db, withdrawalRewardDeltaExistsSQL,
+				txHash,
+				tag,
+				stakeKey.Bytes(),
+			).Scan(&exists); err != nil {
+				return err
+			}
+			if exists {
+				continue
+			}
+			previous, err := parseNullUint64("account reward", reward)
+			if err != nil {
+				return err
+			}
+			if debit && amount.Uint64() > previous {
+				return fmt.Errorf(
+					"reward withdrawal amount %s exceeds account balance %d: %w",
+					amount.String(),
+					previous,
+					models.ErrRewardWithdrawalExceedsBalance,
+				)
+			}
+			if amount.Sign() == 0 {
+				// A zero withdrawal changes no balance but is still a
+				// withdrawal of the transaction, so its history row is kept.
+				debit = false
+			}
+			// Historical replay applies withdrawals before the imported
+			// snapshot balance's intervening credits are available. Record the
+			// withdrawal history, but leave that trusted boundary balance untouched,
+			// unless the caller replays the credits too. A debited replay may reach
+			// an account deregistered since, which keeps its balance row; the
+			// lookup above returns early for a missing account otherwise.
+			if debit {
+				rewardAfter := previous - amount.Uint64()
+				if _, err := s.execCached(ctx, db, updateAccountRewardSQL,
+					strconv.FormatUint(rewardAfter, 10),
+					accountID,
+				); err != nil {
+					return err
+				}
+			}
+			if _, err := s.execCached(ctx, db, insertWithdrawalRewardDeltaSQL,
+				stakeKey.Bytes(),
+				tag,
+				txHash,
+				strconv.FormatUint(amount.Uint64(), 10),
+				strconv.FormatUint(previous, 10),
+				slot,
+			); err != nil {
+				return err
+			}
+			if debit {
+				ref := models.NewStakeCredentialRef(tag, stakeKey.Bytes())
+				if err := s.refreshRewardLiveStakeAfterRewardChange(
+					ctx, db, txn, ref, slot, batchedAccumulator,
+				); err != nil {
+					return err
+				}
+			}
 		}
-	}
-	return nil
+		return nil
+	})
 }
 
 func recordTransactionLedgerContext(
