@@ -42,15 +42,17 @@ func BenchmarkMemberRewardChecked(b *testing.B) {
 func BenchmarkLeaderRewardCheckedAcrossPools(b *testing.B) {
 	const pools = 1000
 	margin := big.NewRat(1, 20)
+	var leaderWork leaderRewardWorkspace
 	b.ReportAllocs()
 	for b.Loop() {
 		for i := range pools {
-			amount, err := leaderRewardChecked(
+			amount, err := leaderRewardCheckedWithWorkspace(
 				10_000_000_000+uint64(i)*13_371,
 				340_000_000,
 				margin,
 				1_500_000+uint64(i)*17,
 				10_000_000_000+uint64(i)*131,
+				&leaderWork,
 			)
 			if err != nil {
 				b.Fatal(err)

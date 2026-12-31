@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"slices"
 	"sort"
 	"sync/atomic"
 
@@ -4909,7 +4910,7 @@ func rewardCredentialRefs(
 			validCount++
 		}
 	}
-	refsByKey := make(map[[1 + rewards.CredentialHashSize]byte]int)
+	refsByKey := make(map[[1 + rewards.CredentialHashSize]byte]int, validCount)
 	refs := make(
 		[]models.StakeCredentialRef,
 		0,
@@ -4962,11 +4963,11 @@ func rewardCredentialRefKey(ref models.StakeCredentialRef) [1 + rewards.Credenti
 }
 
 func sortRewardCredentialRefs(refs []models.StakeCredentialRef) {
-	sort.Slice(refs, func(i, j int) bool {
-		if refs[i].Tag != refs[j].Tag {
-			return refs[i].Tag < refs[j].Tag
+	slices.SortFunc(refs, func(a, b models.StakeCredentialRef) int {
+		if a.Tag != b.Tag {
+			return int(a.Tag) - int(b.Tag)
 		}
-		return bytes.Compare(refs[i].Key, refs[j].Key) < 0
+		return bytes.Compare(a.Key, b.Key)
 	})
 }
 
