@@ -22,6 +22,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -723,6 +724,28 @@ func (p *PeerGovernor) createOutboundConnection(
 				)
 				continue
 			}
+			// The check above uses the address resolved at load. A topology
+			// name may have moved since, so also check the one just dialed.
+			handled, attached := p.attributeInboundAtDialTarget(
+				reconnectPeer, dialTarget,
+			)
+			if attached {
+				released = true
+				return
+			}
+			if handled {
+				p.config.Logger.Info(
+					"outbound: dial failed while exact inbound peer address is still negotiating, waiting",
+					"address",
+					peer.Address,
+				)
+				select {
+				case <-stopCh:
+					return
+				case <-time.After(inboundCheckDelay):
+				}
+				continue
+			}
 		}
 		p.mu.Lock()
 		// Re-lookup peer to avoid stale pointer if slice was rebuilt
@@ -858,6 +881,125 @@ func (p *PeerGovernor) createOutboundConnection(
 		case <-time.After(reconnectDelay):
 		}
 	}
+}
+
+// attributeInboundAtDialTarget handles a topology peer's dial that collided
+// with an inbound connection from exactly the dialed IP and port. A topology
+// name can resolve to a new address after that connection arrived, or before
+// its arrival was handled, so the connection is the peer's even though it did
+// not match then. A connection held by an inbound-only record moves to peer and
+// the record is removed.
+//
+// handled reports that the failed dial must not be charged to peer. attached
+// reports that peer holds a client-capable connection; the caller's
+// reservation is then already released and its worker must exit.
+func (p *PeerGovernor) attributeInboundAtDialTarget(
+	peer *Peer,
+	dialTarget string,
+) (handled, attached bool) {
+	target := connmanager.NormalizePeerAddr(dialTarget)
+	p.mu.Lock()
+	if p.config.ConnManager == nil ||
+		!slices.Contains(p.peers, peer) ||
+		!p.isTopologyPeer(peer.Source) ||
+		!p.config.ConnManager.HasInboundPeerAddress(target) {
+		p.mu.Unlock()
+		return false, false
+	}
+	// The arrival was matched to peer while the dial was in progress.
+	if peer.hasClientConnection() {
+		peer.Reconnecting = false
+		p.mu.Unlock()
+		return true, true
+	}
+	holderIdx := slices.IndexFunc(p.peers, func(other *Peer) bool {
+		return other != nil && other.Connection != nil &&
+			other.Connection.Inbound &&
+			other.Connection.Id.RemoteAddr != nil &&
+			connmanager.NormalizePeerAddr(
+				other.Connection.Id.RemoteAddr.String(),
+			) == target &&
+			p.config.ConnManager.GetConnectionById(other.Connection.Id) != nil
+	})
+	if holderIdx == -1 {
+		// The arrival has not been handled yet.
+		p.mu.Unlock()
+		return true, false
+	}
+	holder := p.peers[holderIdx]
+	if holder.Source != PeerSourceInboundConn {
+		p.mu.Unlock()
+		return false, false
+	}
+	conn := p.config.ConnManager.GetConnectionById(holder.Connection.Id)
+	if conn == nil {
+		p.mu.Unlock()
+		return true, false
+	}
+	oldConn := clonePeerConnection(peer.Connection)
+	p.attachInboundConnLocked(peer, conn)
+	peer.InboundDuplex = peer.hasClientConnection()
+	peer.InboundConnectedAt = holder.InboundConnectedAt
+	if peer.InboundTopologyMatch == "" {
+		peer.InboundTopologyMatch = peer.GroupID
+	}
+	if peer.hasClientConnection() {
+		peer.EverConnected = true
+		peer.Reconnecting = false
+		attached = true
+	}
+	resetOutboundBackoff(peer, time.Now())
+	p.peers = slices.Delete(p.peers, holderIdx, holderIdx+1)
+	events := p.appendAttachSelectionEventsLocked(
+		[]pendingEvent{{
+			PeerRemovedEventType,
+			PeerStateChangeEvent{
+				Address: holder.Address,
+				Reason:  "inbound connection attributed to topology peer",
+			},
+		}},
+		p.bootstrapExited,
+		peer.Source,
+		oldConn,
+		peer,
+	)
+	p.updatePeerMetrics()
+	p.mu.Unlock()
+	p.config.Logger.Info(
+		"outbound: inbound connection from the dialed address belongs to topology peer",
+		"address",
+		peer.Address,
+		"remote_address",
+		target,
+	)
+	p.publishPendingEvents(events)
+	return true, attached
+}
+
+// attachInboundConnLocked records an inbound connection on peer. Must be
+// called with p.mu held.
+func (p *PeerGovernor) attachInboundConnLocked(
+	peer *Peer,
+	conn *ouroboros.Connection,
+) {
+	peer.setConnection(conn, false)
+	p.withholdDeniedUpstreamLocked(peer)
+	if peer.Connection != nil {
+		p.recordPeerStateChange(peer.State, PeerStateWarm)
+		peer.State = PeerStateWarm
+	}
+}
+
+// resetOutboundBackoff clears peer's dial backoff after an inbound connection
+// from it, which proves it reachable. A chainsync demotion is not about
+// reachability, so it keeps its delay.
+func resetOutboundBackoff(peer *Peer, now time.Time) {
+	if chainsyncDemoted(peer, now) {
+		return
+	}
+	peer.ReconnectDelay = 0
+	peer.ReconnectCount = 0
+	peer.OutboundShortLivedCount = 0
 }
 
 // shouldDropNeverConnectedPeerAfterDialFailureLocked reports whether a failed
@@ -1101,11 +1243,8 @@ func (p *PeerGovernor) handleInboundConnectionEvent(evt event.Event) {
 						address,
 					)
 				}
-				tmpPeer.setConnection(conn, false)
-				p.withholdDeniedUpstreamLocked(tmpPeer)
+				p.attachInboundConnLocked(tmpPeer, conn)
 				if tmpPeer.Connection != nil {
-					p.recordPeerStateChange(tmpPeer.State, PeerStateWarm)
-					tmpPeer.State = PeerStateWarm
 					p.recordInboundLifecycle("warmed")
 				}
 			}
@@ -1117,16 +1256,11 @@ func (p *PeerGovernor) handleInboundConnectionEvent(evt event.Event) {
 	if tmpPeer.hasClientConnection() || tmpPeer.InboundDuplex {
 		tmpPeer.EverConnected = true
 	}
-	// Reset outbound backoff when an inbound connection from a
-	// topology peer succeeds. The inbound proves the peer is
-	// reachable, so if it drops later, the outbound should retry
-	// immediately rather than waiting on accumulated backoff. A chainsync
-	// demotion is not about reachability, so it keeps its delay.
-	if tmpPeer.Source != PeerSourceInboundConn &&
-		!chainsyncDemoted(tmpPeer, now) {
-		tmpPeer.ReconnectDelay = 0
-		tmpPeer.ReconnectCount = 0
-		tmpPeer.OutboundShortLivedCount = 0
+	// Reset outbound backoff when an inbound connection from a topology
+	// peer succeeds, so if it drops later, the outbound retries at once
+	// rather than waiting on accumulated backoff.
+	if tmpPeer.Source != PeerSourceInboundConn {
+		resetOutboundBackoff(tmpPeer, now)
 	}
 	selectionEvents = p.appendAttachSelectionEventsLocked(
 		selectionEvents,
