@@ -57,6 +57,13 @@ func TestOffchainMetadataEnabledSources(t *testing.T) {
 			resetGlobalConfig()
 			t.Cleanup(resetGlobalConfig)
 			t.Setenv("HOME", t.TempDir())
+			// Both spellings envconfig reads, so an exported value cannot
+			// override the case.
+			unsetEnv(t, "DINGO_OFFCHAIN_METADATA_ENABLED")
+			unsetEnv(
+				t,
+				"CARDANO_OFFCHAINMETADATA_DINGO_OFFCHAIN_METADATA_ENABLED",
+			)
 			if tc.env != "" {
 				t.Setenv("DINGO_OFFCHAIN_METADATA_ENABLED", tc.env)
 			}
