@@ -108,11 +108,22 @@ func newFeeDensityMetadata(tx gledger.Transaction) *feeDensityMetadata {
 	if fee := tx.Fee(); fee != nil && fee.Sign() > 0 {
 		ret.fee.Set(fee)
 	}
-	for _, produced := range tx.Produced() {
+	produced := tx.Produced()
+	if len(produced) > 0 {
+		ret.produced = make([]utxoref.Key, 0, len(produced))
+	}
+	for _, produced := range produced {
 		ret.produced = append(ret.produced, utxoref.ForInput(produced.Id))
 	}
-	for _, inputs := range [][]lcommon.TransactionInput{
-		tx.Inputs(), tx.ReferenceInputs(), tx.Collateral(),
+	inputs := tx.Inputs()
+	references := tx.ReferenceInputs()
+	collateral := tx.Collateral()
+	dependsCount := len(inputs) + len(references) + len(collateral)
+	if dependsCount > 0 {
+		ret.depends = make([]utxoref.Key, 0, dependsCount)
+	}
+	for _, inputs := range [3][]lcommon.TransactionInput{
+		inputs, references, collateral,
 	} {
 		for _, input := range inputs {
 			ret.depends = append(ret.depends, utxoref.ForInput(input))
