@@ -18,6 +18,10 @@
 // network's own scheme (Ed25519, or post-quantum when genesis enables
 // pqCrypto) and writes pump.csv, a once-per-second tally, and pump-txs.csv,
 // one row per submission, into the run directory.
+//
+// With -plutus-check it pumps nothing: it locks funds at a PlutusV3 validator
+// that calls the CIP-0206 verifyMlDsaSignature builtin and checks which
+// spends the network accepts.
 package main
 
 import (
@@ -60,6 +64,15 @@ func main() {
 		"how long to wait for the initial split to reach every node's ledger",
 	)
 	flag.DurationVar(&cfg.duration, "duration", 0, "stop after this long (0 runs until signalled)")
+	var plutusCheck, expectDisabled bool
+	flag.BoolVar(
+		&plutusCheck, "plutus-check", false,
+		"instead of pumping, lock and spend a verifyMlDsaSignature validator and exit non-zero on an unexpected outcome",
+	)
+	flag.BoolVar(
+		&expectDisabled, "expect-disabled", false,
+		"with -plutus-check: the network has the builtins closed, so the validly signed spend must be rejected",
+	)
 	flag.Parse()
 	if cfg.dir == "" || cfg.rate <= 0 || cfg.lanes < 1 || cfg.workers < 1 || cfg.payload < 0 {
 		flag.Usage()
@@ -69,7 +82,13 @@ func main() {
 		context.Background(), syscall.SIGINT, syscall.SIGTERM,
 	)
 	defer stop()
-	if err := run(ctx, cfg); err != nil {
+	mode := run
+	if plutusCheck {
+		mode = func(ctx context.Context, cfg pumpConfig) error {
+			return runPlutusCheck(ctx, cfg, expectDisabled)
+		}
+	}
+	if err := mode(ctx, cfg); err != nil {
 		fmt.Fprintln(os.Stderr, "pqpump:", err)
 		os.Exit(1)
 	}

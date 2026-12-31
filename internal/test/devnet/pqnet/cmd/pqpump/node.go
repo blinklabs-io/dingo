@@ -163,6 +163,21 @@ func (n *nodeConn) hasOutput(
 	return false, nil
 }
 
+// tip reads the node's tip as "slot.blockhash".
+func (n *nodeConn) tip(ctx context.Context) (string, error) {
+	if n.conn == nil {
+		if err := n.connect(ctx); err != nil {
+			return "", err
+		}
+	}
+	point, err := n.conn.LocalStateQuery().Client.GetChainPoint()
+	if err != nil {
+		n.close(ctx)
+		return "", err
+	}
+	return fmt.Sprintf("%d.%x", point.Slot, point.Hash), nil
+}
+
 // protocolParams reads the node's current protocol parameters.
 func (n *nodeConn) protocolParams(ctx context.Context) (lcommon.ProtocolParameters, error) {
 	if n.conn == nil {
