@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/database/types"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	mockledger "github.com/blinklabs-io/ouroboros-mock/ledger"
@@ -156,6 +157,24 @@ func seedWithdrawalScenario(t *testing.T, store *Store) []testWithdrawal {
 	txn := store.Transaction(context.Background())
 	require.NoError(t, store.AddAccountRewardsByCredential(credits, txn))
 	require.NoError(t, txn.Commit())
+	// Unfolded reward outputs of an applied round give the DRep rows,
+	// expiring ones included, a pending credit part.
+	outputs := make([]*models.RewardAccountOutput, 0, len(accounts))
+	for i, account := range accounts {
+		if account.drep == nil {
+			continue
+		}
+		outputs = append(outputs, &models.RewardAccountOutput{
+			StakingKey: keys[i], CredentialTag: account.tag,
+			PoolKeyHash: bracketPool, RewardType: "member", Epoch: 5,
+			Amount: types.Uint64(700 + i), Spendable: true,
+			CapturedSlot: 250, BoundarySlot: 250,
+		})
+	}
+	require.NoError(t, store.SaveRewardAccountOutputs(outputs, nil))
+	require.NoError(t, store.AddAppliedRewardCreditRound(
+		models.RewardCreditRound{SnapshotEpoch: 5, BoundarySlot: 250}, nil,
+	))
 	for i, account := range accounts {
 		if !account.active {
 			_, err := store.writeDB.Exec(
@@ -275,6 +294,8 @@ func TestWithdrawalsMatchOnePerTransaction(t *testing.T) {
 			require.NotEmpty(t, before["drep_voting_power"])
 			require.NotEmpty(t, before["drep_expiring_power"])
 			require.NotEmpty(t, before["pool_expiring_stake"])
+			require.NotEmpty(t, before["drep_pending_credit"])
+			require.NotEmpty(t, before["drep_expiring_pending_credit"])
 
 			whole := []lcommon.Transaction{
 				withdrawalsTransaction(t, 0xF0, withdrawals...),
