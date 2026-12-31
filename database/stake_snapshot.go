@@ -61,6 +61,11 @@ func (d *Database) GetPoolStakeSnapshotsByEpoch(
 //
 // Resolution proceeds in two batched lookups:
 //  1. Pool rows yield each pool's reward-account stake credential.
+//     rewardAccounts, keyed by the pool key hash bytes, replaces the
+//     credential of the pools it holds: the pool row carries the latest
+//     registration, which a boundary that freezes the votes before adopting
+//     waiting re-registrations must not read. A pool it does not hold, and
+//     every pool when it is nil, keeps its row's credential.
 //  2. Account rows (active and inactive) yield the DRep delegation type
 //     for each credential.
 //
@@ -86,6 +91,7 @@ func (d *Database) GetPoolStakeSnapshotsByEpoch(
 func (d *Database) ResolvePoolRewardAccountAutoVotes(
 	ctx context.Context,
 	snapshots []*models.PoolStakeSnapshot,
+	rewardAccounts map[string]models.StakeCredentialRef,
 	txn *Txn,
 ) error {
 	if len(snapshots) == 0 {
@@ -98,6 +104,7 @@ func (d *Database) ResolvePoolRewardAccountAutoVotes(
 	return ResolveRewardAccountAutoVotes(
 		ctx,
 		snapshots,
+		rewardAccounts,
 		func(pkhs []lcommon.PoolKeyHash) ([]models.Pool, error) {
 			return d.GetPools(ctx, pkhs, txn)
 		},
@@ -116,6 +123,7 @@ func (d *Database) ResolvePoolRewardAccountAutoVotes(
 func ResolveRewardAccountAutoVotes(
 	ctx context.Context,
 	snapshots []*models.PoolStakeSnapshot,
+	rewardAccounts map[string]models.StakeCredentialRef,
 	getPools func([]lcommon.PoolKeyHash) ([]models.Pool, error),
 	getAccounts func(
 		[]models.StakeCredentialRef,
@@ -166,18 +174,20 @@ func ResolveRewardAccountAutoVotes(
 		if _, dup := rewardAcctByPool[poolKey]; dup {
 			continue
 		}
-		ra := pools[i].RewardAccount
-		if len(ra) == 0 {
+		ref := models.StakeCredentialRef{
+			Tag: pools[i].RewardAccountCredentialTag,
+			Key: pools[i].RewardAccount,
+		}
+		if override, ok := rewardAccounts[poolKey]; ok {
+			ref = override
+		}
+		if len(ref.Key) == 0 {
 			// Pool row exists but carries no reward account: this is a
 			// confirmed None outcome — mark resolved immediately.
 			for _, s := range snapshotsByPool[poolKey] {
 				s.RewardAccountAutoVoteResolved = true
 			}
 			continue
-		}
-		ref := models.StakeCredentialRef{
-			Tag: pools[i].RewardAccountCredentialTag,
-			Key: ra,
 		}
 		rewardAcctByPool[poolKey] = ref
 		mk := ref.MapKey()

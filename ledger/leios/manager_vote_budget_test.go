@@ -20,6 +20,7 @@ import (
 	"math"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
@@ -169,6 +170,7 @@ func TestVoteManagerAdmitsFullCommitteeVotesForSeveralEndorserBlocksPerWindow(
 			t,
 			withLargeCommittee(budgetTestCommitteeSize),
 			currentVoteSlot(500),
+			voteWindowsOpenThrough(520),
 			withVoteRejectionMetrics,
 		)
 		require.Len(t, fixture.members, budgetTestCommitteeSize)
@@ -208,6 +210,7 @@ func TestVoteManagerPeerBudgetStillBoundsFailedVerifications(t *testing.T) {
 			t,
 			withLargeCommittee(budgetTestCommitteeSize),
 			currentVoteSlot(500),
+			voteWindowsOpenThrough(520),
 			withVoteRejectionMetrics,
 		)
 		elections := announceBudgetTestElections(fixture, 500, 5)
@@ -341,7 +344,9 @@ func TestVoteManagerKeepsPeerUnitWhenVerifiedVoteIsNotStored(t *testing.T) {
 		id := lcommon.LeiosVoteId{SlotNo: record.slot, VoterId: voterID}
 		for idx := range voteVerificationMaxPerPeer {
 			require.NoError(t, fixture.mgr.handleResolvedPrototypeVote(
-				"relay", vote, record,
+				pendingPrototypeVote{
+					connKey: "relay", vote: vote, seenAt: time.Now(),
+				}, record,
 			))
 			require.Zero(t, fixture.rejectedAdmissions(),
 				"attempt %d is within the per-peer budget", idx+1)
@@ -352,7 +357,9 @@ func TestVoteManagerKeepsPeerUnitWhenVerifiedVoteIsNotStored(t *testing.T) {
 			"every attempt verified")
 
 		require.NoError(t, fixture.mgr.handleResolvedPrototypeVote(
-			"relay", vote, record,
+			pendingPrototypeVote{
+				connKey: "relay", vote: vote, seenAt: time.Now(),
+			}, record,
 		))
 		assert.Equal(t, float64(1), fixture.rejectedAdmissions(),
 			"a verified vote that was not stored must not return its unit")

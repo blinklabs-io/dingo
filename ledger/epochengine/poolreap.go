@@ -20,8 +20,12 @@ import (
 	"fmt"
 
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
+	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/dingo/ledger/governance"
+	"github.com/blinklabs-io/dingo/ledger/snapshot"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 )
 
 // ApplyPoolRetirements applies the Shelley-era POOLREAP transition at an epoch
@@ -41,8 +45,13 @@ import (
 // removes the retiring pools' votes from the proposals open in the ended epoch
 // (Dijkstra/Rules/PoolReap.hs); earlier eras leave proposals untouched.
 //
-// The reward account comes from the pool's latest registration; the amount is
-// that registration's persisted held deposit
+// Through Conway the reward account comes from the pool's latest registration,
+// because the reap first adopts the re-registrations waiting for the boundary
+// (Shelley/Rules/PoolReap.hs). The Dijkstra reap leaves those to POOLUPDATE,
+// which runs after SNAP, so it comes from the registration in effect in the
+// ended epoch (Dijkstra/Rules/PoolReap.hs).
+//
+// The amount is the latest registration's persisted held deposit
 // (`pool_registration.deposit_held`), not what the current protocol parameters
 // would charge. cardano-ledger charges a pool deposit only for a registration
 // of a pool that is not already registered, so a re-registration carries the
@@ -81,8 +90,9 @@ func (e *Engine) ApplyPoolRetirements(ctx context.Context,
 
 // ApplyPoolReapRefunds refunds the deposits of the pools retiring at
 // newEpoch and clears their delegations. From the Dijkstra era (eraID, the era
-// whose rules run at the boundary) it also soft-deletes their stake pool votes
-// on the proposals open in the ended epoch, at boundarySlot.
+// whose rules run at the boundary) the refund goes to the reward account in
+// effect in the ended epoch, and the pools' stake pool votes on the proposals
+// open in that epoch are soft-deleted at boundarySlot.
 func (e *Engine) ApplyPoolReapRefunds(ctx context.Context,
 	txn ledgerdb.Txn,
 	newEpoch uint64,
@@ -100,6 +110,13 @@ func (e *Engine) ApplyPoolReapRefunds(ctx context.Context,
 	}
 	if len(refunds) == 0 {
 		return nil
+	}
+	if eraID >= eras.DijkstraEraDesc.Id {
+		if err := e.refundActiveRewardAccounts(
+			txn, refunds, newEpoch, boundarySlot,
+		); err != nil {
+			return fmt.Errorf("resolve retiring pool reward accounts: %w", err)
+		}
 	}
 	for _, refund := range refunds {
 		deposit := uint64(refund.DepositHeld)
@@ -182,6 +199,79 @@ func (e *Engine) ApplyPoolReapRefunds(ctx context.Context,
 		); err != nil {
 			return fmt.Errorf("delete votes of retired pools: %w", err)
 		}
+	}
+	return nil
+}
+
+// refundActiveRewardAccounts points each refund at the reward account of the
+// pool's registration in effect in the epoch that ends at boundarySlot, which
+// a re-registration submitted during that epoch does not change.
+//
+// A retiring pool always has one. Its latest registration precedes the
+// boundary, so it is in the window or before it; an earlier retirement that
+// already took effect hides the ones before it, but then the pool could only
+// retire again after registering in the window. A missing registration is
+// therefore corrupt state, and the deposit is not sent to a guessed account.
+func (e *Engine) refundActiveRewardAccounts(
+	txn ledgerdb.Txn,
+	refunds []models.PoolRetirementRefund,
+	newEpoch uint64,
+	boundarySlot uint64,
+) error {
+	if newEpoch == 0 || boundarySlot == 0 {
+		return fmt.Errorf(
+			"no epoch ends at the boundary into epoch %d at slot %d",
+			newEpoch, boundarySlot,
+		)
+	}
+	endedEpoch, err := e.ledgerDB().GetEpoch(newEpoch-1, txn)
+	if err != nil {
+		return fmt.Errorf("get ended epoch %d: %w", newEpoch-1, err)
+	}
+	if endedEpoch == nil {
+		return fmt.Errorf("ended epoch %d not found", newEpoch-1)
+	}
+	poolKeys := make([]lcommon.PoolKeyHash, 0, len(refunds))
+	for _, refund := range refunds {
+		poolKey, err := lcommon.NewBlake2b224Checked(refund.PoolKeyHash)
+		if err != nil {
+			return fmt.Errorf("retiring pool key hash: %w", err)
+		}
+		poolKeys = append(poolKeys, lcommon.PoolKeyHash(poolKey))
+	}
+	registrationStartSlot, registrationEpoch := snapshot.PoolRegistrationSnapshotWindow(
+		event.EpochTransitionEvent{
+			PreviousEpoch: newEpoch - 1,
+			NewEpoch:      newEpoch,
+			BoundarySlot:  boundarySlot,
+			SnapshotSlot:  boundarySlot - 1,
+		},
+		endedEpoch.StartSlot,
+	)
+	registrations, err := e.ledgerDB().GetPoolRegistrationsEffectiveForEpoch(
+		poolKeys,
+		registrationStartSlot,
+		registrationEpoch,
+		boundarySlot-1,
+		txn,
+	)
+	if err != nil {
+		return fmt.Errorf("get pool registrations: %w", err)
+	}
+	active := make(map[string]*models.PoolRegistration, len(registrations))
+	for i := range registrations {
+		active[string(registrations[i].PoolKeyHash)] = &registrations[i]
+	}
+	for i := range refunds {
+		registration := active[string(refunds[i].PoolKeyHash)]
+		if registration == nil {
+			return fmt.Errorf(
+				"retiring pool %x has no registration in effect in epoch %d",
+				refunds[i].PoolKeyHash, newEpoch-1,
+			)
+		}
+		refunds[i].RewardAccount = registration.RewardAccount
+		refunds[i].RewardAccountCredentialTag = registration.RewardAccountCredentialTag
 	}
 	return nil
 }

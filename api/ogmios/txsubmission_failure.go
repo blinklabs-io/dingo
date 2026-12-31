@@ -30,6 +30,7 @@ import (
 	"github.com/blinklabs-io/gouroboros/ledger/babbage"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
+	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	"github.com/blinklabs-io/gouroboros/ledger/mary"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 )
@@ -40,6 +41,12 @@ import (
 // reports those as a mempool failure message.
 const unexpectedMempoolErrorCode = 3997
 
+// allInputsAreSpentCode answers the Dijkstra MEMPOOL rule's rejection of a
+// transaction none of whose spending inputs is in the UTxO. Before Dijkstra
+// the ledger reports that rejection as a mempool failure string, which Ogmios
+// answers with unexpectedMempoolErrorCode.
+const allInputsAreSpentCode = 3173
+
 // unableToCreateScriptContextCode is shared with evaluation: Ogmios reports a
 // script context it cannot build with the same code on both paths.
 const unableToCreateScriptContextCode = 3004
@@ -49,6 +56,10 @@ const unableToCreateScriptContextCode = 3004
 // transaction or a spent output.
 type submitContext struct {
 	tx lcommon.Transaction
+	// era is the ledger's era when it judged the transaction, or zero when
+	// unknown. A transaction decoding as an earlier era is still judged by
+	// the ledger's rules, and Ogmios encodes the failure for that era.
+	era uint
 	// resolve returns the output an input refers to, or false when neither
 	// the ledger nor the mempool holds it.
 	resolve func(lcommon.TransactionInput) (lcommon.TransactionOutput, bool)
@@ -302,6 +313,7 @@ func encodeSubmitFailure(
 	sc submitContext,
 ) (submitFailure, bool) {
 	for _, encode := range []func(error, submitContext) (submitFailure, bool){
+		encodeMempoolFailure,
 		encodeWitnessFailure,
 		encodeUtxoFailure,
 		encodeCollateralFailure,
@@ -313,6 +325,18 @@ func encodeSubmitFailure(
 		}
 	}
 	return submitFailure{}, false
+}
+
+// encodeMempoolFailure encodes the MEMPOOL rule failures Ogmios reports with
+// their own code.
+func encodeMempoolFailure(
+	err error,
+	sc submitContext,
+) (submitFailure, bool) {
+	if !is[eras.AllInputsSpentError](err) || sc.era < dijkstra.EraIdDijkstra {
+		return submitFailure{}, false
+	}
+	return failure(allInputsAreSpentCode, 1, nil), true
 }
 
 //nolint:gocyclo // One flat case per ledger rule reads best as a table.

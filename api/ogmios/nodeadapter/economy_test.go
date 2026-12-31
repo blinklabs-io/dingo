@@ -293,6 +293,77 @@ func TestOgmiosDijkstraParametersCarryTheirOwnReferenceScriptRules(
 	)
 }
 
+// The values are Preview's, and the expected fields are what the node 12
+// Ogmios build answers for them.
+func TestOgmiosDijkstraParametersAddLeiosAndPeras(t *testing.T) {
+	t.Parallel()
+	params := &dijkstra.DijkstraProtocolParameters{
+		ConwayProtocolParameters: *conwayFixture(),
+		MaxRefScriptSizePerBlock: 1048576, MaxRefScriptSizePerTx: 204800,
+		RefScriptCostStride: 25600, RefScriptCostMultiplier: rat(6, 5),
+		MinPoolMargin:                    rat(0, 1),
+		LeiosAnnouncementPeriodLength:    1000,
+		LeiosVotePeriodLength:            4000,
+		LeiosDiffusionPeriodLength:       7000,
+		LeiosCommitteeSize:               600,
+		LeiosQuorumStakeThreshold:        rat(3, 4),
+		MaxEndorserBlockReferencesSize:   40000,
+		MaxEndorserBlockTxsSize:          260000,
+		MaxEndorserBlockExUnits:          lcommon.ExUnits{Memory: 720000000, Steps: 200000000000},
+		MaxRefScriptSizePerEndorserBlock: 4000000,
+		PerasMinCandidateBlockAge:        90,
+		PerasHealingFactor:               rat(1, 2),
+		PerasCertBoost:                   15,
+		PerasTargetCommitteeSize:         800,
+		PerasQuorumThresholdSafetyMargin: rat(1, 20),
+	}
+	got, err := ogmiosProtocolParameters(params)
+	require.NoError(t, err)
+	encoded, err := json.Marshal(got)
+	require.NoError(t, err)
+	var fields map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(encoded, &fields))
+	for name, want := range map[string]string{
+		"maxStakePoolPledgeLeverage":              `null`,
+		"minStakePoolMargin":                      `"0/1"`,
+		"leiosAnnouncementPeriodLength":           `{"milliseconds":1000}`,
+		"leiosVotePeriodLength":                   `{"milliseconds":4000}`,
+		"leiosDiffusionPeriodLength":              `{"milliseconds":7000}`,
+		"leiosCommitteeSize":                      `600`,
+		"leiosQuorumStakeThreshold":               `"3/4"`,
+		"maxEndorserBlockReferencesSize":          `{"bytes":40000}`,
+		"maxEndorserBlockTransactionsSize":        `{"bytes":260000}`,
+		"maxExecutionUnitsPerEndorserBlock":       `{"memory":720000000,"cpu":200000000000}`,
+		"maxReferenceScriptsSizePerEndorserBlock": `{"bytes":4000000}`,
+		"perasMinCandidateBlockAge":               `90`,
+		"perasHealingFactor":                      `"1/2"`,
+		"perasCertificateBoost":                   `15`,
+		"perasTargetCommitteeSize":                `800`,
+		"perasBootstrapRound":                     `null`,
+		"perasQuorumThresholdSafetyMargin":        `"1/20"`,
+		"referenceInputsCostPerMultiAssetByte":    `0`,
+		"referenceInputsCostPerDatumByte":         `0`,
+	} {
+		require.Contains(t, fields, name)
+		require.JSONEq(t, want, string(fields[name]), name)
+	}
+
+	round := uint32(7)
+	params.PerasBootstrapRound = &round
+	params.MaxPledgeLeverage = rat(10, 1)
+	got, err = ogmiosProtocolParameters(params)
+	require.NoError(t, err)
+	encoded, err = json.Marshal(got)
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(encoded, &fields))
+	require.JSONEq(t, `7`, string(fields["perasBootstrapRound"]))
+	require.JSONEq(t, `"10/1"`, string(fields["maxStakePoolPledgeLeverage"]))
+
+	params.PerasHealingFactor = nil
+	_, err = ogmiosProtocolParameters(params)
+	require.ErrorIs(t, err, errPParamsInvalid)
+}
+
 func TestOgmiosParametersRefuseWhatTheyCannotWriteExactly(t *testing.T) {
 	t.Parallel()
 	t.Run("missing ratio", func(t *testing.T) {

@@ -437,6 +437,7 @@ func Calculate(
 	// the CIP-0163 full-pot apportionment below.
 	poolRewards := make([]PoolReward, len(pools))
 	baseTotals := make([]uint64, len(pools))
+	var optimalWork optimalPoolRewardWorkspace
 	for i, pool := range pools {
 		poolReward, err := calculatePoolRewardsWithFactors(
 			pool,
@@ -446,6 +447,7 @@ func Calculate(
 			totalBlocks,
 			params,
 			factors,
+			&optimalWork,
 		)
 		if err != nil {
 			return nil, fmt.Errorf(
@@ -468,17 +470,19 @@ func Calculate(
 	// so the two paths cannot drift.
 	if params.FullPotRewardsEnabled {
 		scaled := ApportionFullPot(baseTotals, availableRewards)
+		var leaderWork leaderRewardWorkspace
 		for i := range poolRewards {
 			if scaled[i] == poolRewards[i].PoolReward {
 				continue
 			}
 			poolRewards[i].PoolReward = scaled[i]
-			leader, err := leaderRewardChecked(
+			leader, err := leaderRewardCheckedWithWorkspace(
 				scaled[i],
 				params.effectiveCost(pools[i].Cost),
 				params.effectiveMargin(pools[i].Margin),
 				pools[i].OwnerStake,
 				pools[i].DelegatedStake,
+				&leaderWork,
 			)
 			if err != nil {
 				return nil, fmt.Errorf(
@@ -1019,8 +1023,7 @@ func validatePoolRewardParameters(params Parameters) error {
 
 func validateSnapshot(snapshot Snapshot) error {
 	seenPools := make(map[PoolID]struct{}, len(snapshot.Pools))
-	seenDelegators := make(map[Credential]PoolID)
-	credentialEligibility := make(map[Credential]bool)
+	seenCredentials := make(map[Credential]snapshotCredentialState)
 	var totalDelegated uint64
 	for _, pool := range snapshot.Pools {
 		if _, ok := seenPools[pool.ID]; ok {
@@ -1037,13 +1040,15 @@ func validateSnapshot(snapshot Snapshot) error {
 		); err != nil {
 			return err
 		}
-		if err := validateCredentialEligibility(
-			credentialEligibility,
+		rewardAccountState, err := checkSnapshotCredentialEligibility(
+			seenCredentials,
 			pool.RewardAccount,
 			pool.RewardAccountEligible,
-		); err != nil {
+		)
+		if err != nil {
 			return err
 		}
+		seenCredentials[pool.RewardAccount] = rewardAccountState
 		if pool.Margin != nil {
 			if pool.Margin.Sign() < 0 || pool.Margin.Cmp(oneRat()) > 0 {
 				return fmt.Errorf(
@@ -1108,24 +1113,27 @@ func validateSnapshot(snapshot Snapshot) error {
 			)
 		}
 		for _, delegator := range pool.Delegators {
-			if err := validateCredentialEligibility(
-				credentialEligibility,
+			key := delegator.Credential
+			state, err := checkSnapshotCredentialEligibility(
+				seenCredentials,
 				delegator.Credential,
 				delegator.Eligible,
-			); err != nil {
+			)
+			if err != nil {
 				return err
 			}
-			key := delegator.Credential
-			if existingPool, ok := seenDelegators[key]; ok {
+			if state.delegatorPresent {
 				return fmt.Errorf(
 					"%w: duplicate delegator %x in pools %s and %s",
 					ErrInvalidParameters,
 					delegator.Credential.Hash,
-					existingPool.String(),
+					state.delegatorPool.String(),
 					pool.ID.String(),
 				)
 			}
-			seenDelegators[key] = pool.ID
+			state.delegatorPresent = true
+			state.delegatorPool = pool.ID
+			seenCredentials[key] = state
 		}
 		var overflow bool
 		totalDelegated, overflow = addUint64(
@@ -1179,21 +1187,27 @@ func validateSnapshot(snapshot Snapshot) error {
 	return nil
 }
 
-func validateCredentialEligibility(
-	eligibility map[Credential]bool,
+type snapshotCredentialState struct {
+	eligible         bool
+	delegatorPresent bool
+	delegatorPool    PoolID
+}
+
+func checkSnapshotCredentialEligibility(
+	seen map[Credential]snapshotCredentialState,
 	credential Credential,
 	eligible bool,
-) error {
-	key := credential
-	if existing, ok := eligibility[key]; ok && existing != eligible {
-		return fmt.Errorf(
+) (snapshotCredentialState, error) {
+	state, ok := seen[credential]
+	if ok && state.eligible != eligible {
+		return snapshotCredentialState{}, fmt.Errorf(
 			"%w: credential %x has conflicting reward eligibility",
 			ErrInvalidParameters,
 			credential.Hash,
 		)
 	}
-	eligibility[key] = eligible
-	return nil
+	state.eligible = eligible
+	return state, nil
 }
 
 func poolDelegatorStake(
@@ -1280,7 +1294,7 @@ func calculatePoolRewards(
 ) (PoolReward, error) {
 	return calculatePoolRewardsWithFactors(
 		pool, availableRewards, totalActiveStake, totalCirculation,
-		totalBlocks, params, nil,
+		totalBlocks, params, nil, nil,
 	)
 }
 
@@ -1292,6 +1306,7 @@ func calculatePoolRewardsWithFactors(
 	totalBlocks uint64,
 	params Parameters,
 	factors *optimalPoolRewardFactors,
+	optimalWork *optimalPoolRewardWorkspace,
 ) (PoolReward, error) {
 	ret := PoolReward{
 		PoolID:     pool.ID,
@@ -1329,6 +1344,7 @@ func calculatePoolRewardsWithFactors(
 		optimalReward = optimalPoolRewardCheckedWithFactors(
 			factors, params.PledgeInfluence, pool.DelegatedStake,
 			pool.Pledge, totalCirculation, params.pledgeLeverageCap(),
+			optimalWork,
 		)
 	}
 	if optimalReward.Sign() < 0 {
@@ -1610,13 +1626,20 @@ func optimalPoolRewardChecked(
 		prepareOptimalPoolRewardFactors(
 			availableRewards, optimalPoolCount, a0, totalStake,
 		),
-		a0, poolStake, pledge, totalStake, pledgeLeverage,
+		a0, poolStake, pledge, totalStake, pledgeLeverage, nil,
 	)
 }
 
 type optimalPoolRewardFactors struct {
 	z0   big.Rat
 	left big.Rat
+}
+
+// An optimalPoolRewardWorkspace belongs to one sequential reward calculation.
+type optimalPoolRewardWorkspace struct {
+	stakeInt, pledgeInt, totalInt          big.Int
+	sigma, pledgeRatio, leverageCap        big.Rat
+	inner, scratch, numerator, denominator big.Int
 }
 
 func prepareOptimalPoolRewardFactors(
@@ -1646,19 +1669,22 @@ func optimalPoolRewardCheckedWithFactors(
 	pledge uint64,
 	totalStake uint64,
 	pledgeLeverage *big.Rat,
+	work *optimalPoolRewardWorkspace,
 ) *big.Int {
 	if factors == nil {
 		return new(big.Int)
 	}
 	z0 := &factors.z0
-	var stakeInt, pledgeInt, totalInt big.Int
-	stakeInt.SetUint64(poolStake)
-	pledgeInt.SetUint64(pledge)
-	totalInt.SetUint64(totalStake)
-	var sigma, pledgeRatio big.Rat
-	sigma.SetFrac(&stakeInt, &totalInt)
-	pledgeRatio.SetFrac(&pledgeInt, &totalInt)
-	s := &sigma
+	var localWork optimalPoolRewardWorkspace
+	if work == nil {
+		work = &localWork
+	}
+	work.stakeInt.SetUint64(poolStake)
+	work.pledgeInt.SetUint64(pledge)
+	work.totalInt.SetUint64(totalStake)
+	work.sigma.SetFrac(&work.stakeInt, &work.totalInt)
+	work.pledgeRatio.SetFrac(&work.pledgeInt, &work.totalInt)
+	s := &work.sigma
 	if s.Cmp(z0) > 0 {
 		s = z0
 	}
@@ -1669,13 +1695,12 @@ func optimalPoolRewardCheckedWithFactors(
 	// the pledge-influence term negative; with a0 > 0 and L = 0 (or any L below
 	// about a0*p'/z0) the whole product is negative, and so is the result.
 	if pledgeLeverage != nil {
-		var leverageCap big.Rat
-		leverageCap.Mul(pledgeLeverage, &pledgeRatio)
-		if leverageCap.Cmp(s) < 0 {
-			s = &leverageCap
+		work.leverageCap.Mul(pledgeLeverage, &work.pledgeRatio)
+		if work.leverageCap.Cmp(s) < 0 {
+			s = &work.leverageCap
 		}
 	}
-	p := &pledgeRatio
+	p := &work.pledgeRatio
 	if p.Cmp(z0) > 0 {
 		p = z0
 	}
@@ -1687,28 +1712,27 @@ func optimalPoolRewardCheckedWithFactors(
 	pn, pd := p.Num(), p.Denom()
 	k := z0.Denom()
 	a, b := a0.Num(), a0.Denom()
-	var inner, scratch, numerator, denominator big.Int
-	inner.Mul(sn, pd)
-	scratch.Mul(pn, sd)
-	inner.Sub(&inner, &scratch)
-	scratch.Mul(k, pn)
-	scratch.Mul(&scratch, sn)
-	inner.Add(&inner, &scratch)
+	work.inner.Mul(sn, pd)
+	work.scratch.Mul(pn, sd)
+	work.inner.Sub(&work.inner, &work.scratch)
+	work.scratch.Mul(k, pn)
+	work.scratch.Mul(&work.scratch, sn)
+	work.inner.Add(&work.inner, &work.scratch)
 
-	numerator.Mul(sn, b)
-	numerator.Mul(&numerator, pd)
-	numerator.Mul(&numerator, pd)
-	scratch.Mul(pn, a)
-	scratch.Mul(&scratch, k)
-	scratch.Mul(&scratch, &inner)
-	numerator.Add(&numerator, &scratch)
+	work.numerator.Mul(sn, b)
+	work.numerator.Mul(&work.numerator, pd)
+	work.numerator.Mul(&work.numerator, pd)
+	work.scratch.Mul(pn, a)
+	work.scratch.Mul(&work.scratch, k)
+	work.scratch.Mul(&work.scratch, &work.inner)
+	work.numerator.Add(&work.numerator, &work.scratch)
 
-	denominator.Mul(b, sd)
-	denominator.Mul(&denominator, pd)
-	denominator.Mul(&denominator, pd)
-	numerator.Mul(&numerator, factors.left.Num())
-	denominator.Mul(&denominator, factors.left.Denom())
-	return new(big.Int).Div(&numerator, &denominator)
+	work.denominator.Mul(b, sd)
+	work.denominator.Mul(&work.denominator, pd)
+	work.denominator.Mul(&work.denominator, pd)
+	work.numerator.Mul(&work.numerator, factors.left.Num())
+	work.denominator.Mul(&work.denominator, factors.left.Denom())
+	return new(big.Int).Div(&work.numerator, &work.denominator)
 }
 
 func leaderRewardChecked(
@@ -1718,6 +1742,25 @@ func leaderRewardChecked(
 	ownerStake uint64,
 	poolStake uint64,
 ) (uint64, error) {
+	var work leaderRewardWorkspace
+	return leaderRewardCheckedWithWorkspace(
+		poolReward, cost, margin, ownerStake, poolStake, &work,
+	)
+}
+
+// A leaderRewardWorkspace belongs to one sequential pool-reward pass.
+type leaderRewardWorkspace struct {
+	owner, pool, numerator, denominator, temp big.Int
+}
+
+func leaderRewardCheckedWithWorkspace(
+	poolReward uint64,
+	cost uint64,
+	margin *big.Rat,
+	ownerStake uint64,
+	poolStake uint64,
+	work *leaderRewardWorkspace,
+) (uint64, error) {
 	if poolReward <= cost {
 		return poolReward, nil
 	}
@@ -1726,27 +1769,26 @@ func leaderRewardChecked(
 	}
 	// Combine margin + (1-margin)*owner/pool before flooring the variable
 	// reward; flooring either term separately changes the payout.
-	var owner, pool, numerator, denominator, scratch big.Int
-	owner.SetUint64(ownerStake)
-	pool.SetUint64(poolStake)
-	numerator.Mul(margin.Num(), &pool)
-	scratch.Sub(margin.Denom(), margin.Num())
-	scratch.Mul(&scratch, &owner)
-	numerator.Add(&numerator, &scratch)
+	work.owner.SetUint64(ownerStake)
+	work.pool.SetUint64(poolStake)
+	work.numerator.Mul(margin.Num(), &work.pool)
+	work.temp.Sub(margin.Denom(), margin.Num())
+	work.temp.Mul(&work.temp, &work.owner)
+	work.numerator.Add(&work.numerator, &work.temp)
 	var marginReward uint64
-	if numerator.Sign() > 0 {
-		scratch.SetUint64(poolReward - cost)
-		numerator.Mul(&numerator, &scratch)
-		denominator.Mul(margin.Denom(), &pool)
-		scratch.Quo(&numerator, &denominator)
-		if !scratch.IsUint64() {
+	if work.numerator.Sign() > 0 {
+		work.temp.SetUint64(poolReward - cost)
+		work.numerator.Mul(&work.numerator, &work.temp)
+		work.denominator.Mul(margin.Denom(), &work.pool)
+		work.temp.Quo(&work.numerator, &work.denominator)
+		if !work.temp.IsUint64() {
 			return 0, fmt.Errorf(
 				"%w: floor %s",
 				ErrRewardAmountOverflow,
-				scratch.String(),
+				work.temp.String(),
 			)
 		}
-		marginReward = scratch.Uint64()
+		marginReward = work.temp.Uint64()
 	}
 	ret, overflow := addUint64(cost, marginReward)
 	if overflow {

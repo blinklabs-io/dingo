@@ -1183,9 +1183,6 @@ func encodePoolCertificate(
 func encodePoolParams(
 	c *lcommon.PoolRegistrationCertificate,
 ) (map[string]any, error) {
-	if c.LeiosKey != nil {
-		return nil, errors.New("pool registration carries a Leios key")
-	}
 	margin, err := ratString(c.Margin.Rat)
 	if err != nil {
 		return nil, fmt.Errorf("pool margin: %w", err)
@@ -1220,6 +1217,12 @@ func encodePoolParams(
 		ret["metadata"] = map[string]any{
 			"url":  c.PoolMetadata.Url,
 			"hash": hex.EncodeToString(c.PoolMetadata.Hash),
+		}
+	}
+	if c.LeiosKey != nil {
+		ret["blsKey"] = map[string]any{
+			"verificationKey":   hex.EncodeToString(c.LeiosKey.PublicKey),
+			"proofOfPossession": hex.EncodeToString(c.LeiosKey.PossessionProof),
 		}
 	}
 	return ret, nil

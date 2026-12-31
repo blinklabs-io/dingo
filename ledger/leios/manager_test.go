@@ -2501,6 +2501,19 @@ func currentVoteSlot(slot uint64) func(*managerFixture, *VoteManagerConfig) {
 	}
 }
 
+// voteWindowsOpenThrough dates the fixture's slot onsets so the vote window of
+// every slot up to last is already open, for tests that announce slots past
+// the current one and are not about vote timing. It follows currentVoteSlot.
+func voteWindowsOpenThrough(
+	last uint64,
+) func(*managerFixture, *VoteManagerConfig) {
+	return func(_ *managerFixture, cfg *VoteManagerConfig) {
+		slots := cfg.SlotProvider.(*fakeSlotProvider)
+		slots.originSlot = last
+		slots.originTime = time.Now().Add(-time.Second)
+	}
+}
+
 type fakeParamsProvider struct {
 	mu            sync.Mutex
 	committeeSize uint16
@@ -3257,7 +3270,12 @@ func TestVoteManagerBoundsPrototypeSignatureVerificationPerPeer(t *testing.T) {
 
 	synctest.Test(t, func(t *testing.T) {
 		const voterID = 3
-		fixture := newManagerFixture(t, currentVoteSlot(500), withVoteRejectionMetrics)
+		fixture := newManagerFixture(
+			t,
+			currentVoteSlot(500),
+			voteWindowsOpenThrough(500+voteInvalidPeerLimit),
+			withVoteRejectionMetrics,
+		)
 		ebHash := lcommon.NewBlake2b256([]byte("prototype-budget-eb"))
 		// Consume conn-a's admission units directly: reserve and release
 		// verification without verifying or storing a vote. A stored
@@ -7220,7 +7238,7 @@ func TestVoteManagerAcceptsBareHashPrototypeVotes(t *testing.T) {
 	)
 	for i := range uint64(voteInvalidPeerLimit + 1) {
 		slot := uint64(501) + i
-		slots.setSlot(slot)
+		slots.setOnset(slot, time.Now().Add(-time.Second))
 		rbHash := lcommon.NewBlake2b256([]byte(fmt.Sprintf("bare-rb-%d", i)))
 		ebHash := lcommon.NewBlake2b256([]byte(fmt.Sprintf("bare-eb-%d", i)))
 		fixture.mgr.ObserveAnnouncement(slot, rbHash, ebHash)

@@ -20,6 +20,43 @@ import (
 	"testing"
 )
 
+var baseRewardBenchmarkSink map[PoolID]PoolReward
+
+func BenchmarkCalculateBaseRewards3000(b *testing.B) {
+	rng := rand.New(rand.NewSource(1))
+	snapshot, pools := genChunkedSnapshot(rng, 3000, 1)
+	rng.Shuffle(len(pools), func(i, j int) {
+		pools[i], pools[j] = pools[j], pools[i]
+	})
+	for i := range pools {
+		pools[i] = poolSummaryOf(pools[i])
+	}
+	params := Parameters{
+		MonetaryExpansion:    big.NewRat(3, 1000),
+		TreasuryExpansion:    big.NewRat(1, 5),
+		Decentralization:     big.NewRat(1, 2),
+		PledgeInfluence:      big.NewRat(3, 10),
+		ActiveSlotsCoeff:     big.NewRat(1, 20),
+		OptimalPoolCount:     1500,
+		EpochLength:          432_000,
+		MaxLovelaceSupply:    45_000_000_000_000_000,
+		ProtocolMajorVersion: 9,
+	}
+	pots := Pots{Reserves: 13_000_000_000_000_000, Treasury: 500_000_000_000, Fees: 2_000_000_000}
+	if _, _, err := CalculateBaseRewards(pots, pools, snapshot.TotalActiveStake, nil, params); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		_, rewards, err := CalculateBaseRewards(pots, pools, snapshot.TotalActiveStake, nil, params)
+		if err != nil {
+			b.Fatal(err)
+		}
+		baseRewardBenchmarkSink = rewards
+	}
+}
+
 func BenchmarkApplyPoolMemberRewards(b *testing.B) {
 	pool := genChunkedPool(rand.New(rand.NewSource(1)), 1, 1000)
 	poolReward := PoolReward{PoolReward: 1_000_000_000, LeaderReward: 10_000}

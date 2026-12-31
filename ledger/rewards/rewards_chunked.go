@@ -15,31 +15,44 @@
 package rewards
 
 import (
+	"bytes"
 	"fmt"
 	"math/big"
 	"slices"
 )
 
-// sortedPoolDelegators validates in input order. The original index keeps the
-// first error from malformed input the same after sorting.
+// sortedPoolDelegators validates in input order. A nil order means the input
+// is already sorted, so the caller can visit it without an index allocation.
+// The original index keeps the first error from malformed input the same
+// after sorting.
 func sortedPoolDelegators(pool Pool) ([]int, error) {
 	if len(pool.Delegators) == 0 {
 		return nil, nil
 	}
-	order := make([]int, len(pool.Delegators))
-	for i := range order {
-		order[i] = i
-	}
-	slices.SortFunc(order, func(a, b int) int {
-		return compareCredentials(
-			pool.Delegators[a].Credential,
-			pool.Delegators[b].Credential,
-		)
-	})
-
 	duplicateIndex := len(pool.Delegators)
 	var duplicate Credential
-	for start := 0; start < len(order); {
+	ordered := true
+	for i := 1; i < len(pool.Delegators); i++ {
+		cmp := compareCredentials(pool.Delegators[i-1].Credential, pool.Delegators[i].Credential)
+		if cmp > 0 {
+			ordered = false
+		}
+		if cmp == 0 && duplicateIndex == len(pool.Delegators) {
+			duplicateIndex = i
+			duplicate = pool.Delegators[i].Credential
+		}
+	}
+	var order []int
+	if !ordered {
+		order = make([]int, len(pool.Delegators))
+		for i := range order {
+			order[i] = i
+		}
+		slices.SortFunc(order, func(a, b int) int {
+			return compareCredentials(pool.Delegators[a].Credential, pool.Delegators[b].Credential)
+		})
+	}
+	for start := 0; !ordered && start < len(order); {
 		end := start + 1
 		for end < len(order) && pool.Delegators[order[end]].Credential ==
 			pool.Delegators[order[start]].Credential {
@@ -246,15 +259,22 @@ func CalculateBaseRewards(
 		return totals, nil, nil
 	}
 
-	pools := append([]Pool(nil), poolSummaries...)
-	sortPoolsByID(pools)
+	poolOrder := make([]int, len(poolSummaries))
+	for i := range poolOrder {
+		poolOrder[i] = i
+	}
+	slices.SortFunc(poolOrder, func(a, b int) int {
+		return bytes.Compare(poolSummaries[a].ID[:], poolSummaries[b].ID[:])
+	})
 	factors := prepareOptimalPoolRewardFactors(
 		availableRewards, params.OptimalPoolCount, params.PledgeInfluence,
 		totalCirculation,
 	)
-	poolRewards := make([]PoolReward, len(pools))
-	baseTotals := make([]uint64, len(pools))
-	for i, pool := range pools {
+	poolRewards := make([]PoolReward, len(poolOrder))
+	baseTotals := make([]uint64, len(poolOrder))
+	var optimalWork optimalPoolRewardWorkspace
+	for i, index := range poolOrder {
+		pool := poolSummaries[index]
 		poolReward, err := calculatePoolRewardsWithFactors(
 			pool,
 			availableRewards,
@@ -263,6 +283,7 @@ func CalculateBaseRewards(
 			totalBlocksProduced,
 			params,
 			factors,
+			&optimalWork,
 		)
 		if err != nil {
 			return RoundTotals{}, nil, fmt.Errorf(
@@ -276,22 +297,25 @@ func CalculateBaseRewards(
 	}
 	if params.FullPotRewardsEnabled {
 		scaled := ApportionFullPot(baseTotals, availableRewards)
+		var leaderWork leaderRewardWorkspace
 		for i := range poolRewards {
 			if scaled[i] == poolRewards[i].PoolReward {
 				continue
 			}
 			poolRewards[i].PoolReward = scaled[i]
-			leader, err := leaderRewardChecked(
+			pool := poolSummaries[poolOrder[i]]
+			leader, err := leaderRewardCheckedWithWorkspace(
 				scaled[i],
-				params.effectiveCost(pools[i].Cost),
-				params.effectiveMargin(pools[i].Margin),
-				pools[i].OwnerStake,
-				pools[i].DelegatedStake,
+				params.effectiveCost(pool.Cost),
+				params.effectiveMargin(pool.Margin),
+				pool.OwnerStake,
+				pool.DelegatedStake,
+				&leaderWork,
 			)
 			if err != nil {
 				return RoundTotals{}, nil, fmt.Errorf(
 					"calculate leader reward for pool %s: %w",
-					pools[i].ID.String(),
+					pool.ID.String(),
 					err,
 				)
 			}
@@ -410,7 +434,7 @@ func ApplyPoolMemberRewards(
 			len(out.Rewards) >= processedDelegators-processedDelegators/4 {
 			// Grow faster only when the observed reward density is high;
 			// sparse pools should not retain capacity for every delegator.
-			next := len(delegatorIndexes)
+			next := len(pool.Delegators)
 			if cap(out.Rewards) <= next/4 {
 				next = cap(out.Rewards) * 4
 			}
@@ -480,7 +504,11 @@ func ApplyPoolMemberRewards(
 	effectiveCost := params.effectiveCost(pool.Cost)
 	var effectiveMargin *big.Rat
 	var calculator memberRewardCalculator
-	for i, index := range delegatorIndexes {
+	for i := range pool.Delegators {
+		index := i
+		if delegatorIndexes != nil {
+			index = delegatorIndexes[i]
+		}
 		delegator := pool.Delegators[index]
 		if _, owner := pool.Owners[delegator.Credential]; owner {
 			continue

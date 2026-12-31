@@ -404,3 +404,63 @@ func TestGenesisConfigurationOfDijkstra(t *testing.T) {
 		"maxReferenceScriptsSizePerBlock":{"bytes":1048576},
 		"minFeeReferenceScripts":{"range":25600,"multiplier":1.2}}`)
 }
+
+func TestGenesisConfigurationOfDijkstraHasUpdatableParameters(t *testing.T) {
+	t.Parallel()
+	round := uint32(3)
+	g := &dijkstra.DijkstraGenesis{
+		MaxRefScriptSizePerBlock:         1048576,
+		MaxRefScriptSizePerTx:            204800,
+		RefScriptCostStride:              25600,
+		RefScriptCostMultiplier:          rat(6, 5),
+		MinPoolMargin:                    rat(0, 1),
+		PlutusV4CostModel:                []int64{100788, 420, -900},
+		LeiosAnnouncementPeriodLength:    1000,
+		LeiosVotePeriodLength:            4000,
+		LeiosDiffusionPeriodLength:       7000,
+		LeiosCommitteeSize:               600,
+		LeiosQuorumStakeThreshold:        rat(3, 4),
+		MaxEndorserBlockReferencesSize:   40000,
+		MaxEndorserBlockTxsSize:          260000,
+		MaxEndorserBlockExUnits:          lcommon.ExUnits{Memory: 720000000, Steps: 200000000000},
+		MaxRefScriptSizePerEndorserBlock: 4000000,
+		PerasMinCandidateBlockAge:        90,
+		PerasHealingFactor:               rat(1, 2),
+		PerasCertBoost:                   15,
+		PerasTargetCommitteeSize:         800,
+		PerasBootstrapRound:              &round,
+		PerasQuorumThresholdSafetyMargin: rat(1, 20),
+		RefInputsCostPerMultiAssetByte:   2,
+		RefInputsCostPerDatumByte:        3,
+	}
+	s := newGenesisSession(t, &fakeGenesis{dijkstra: g})
+	s.requireResult("queryNetwork/genesisConfiguration", `{"era":"dijkstra"}`, `{
+		"era":"dijkstra",
+		"maxReferenceScriptsSizePerTransaction":{"bytes":204800},
+		"maxReferenceScriptsSizePerBlock":{"bytes":1048576},
+		"minFeeReferenceScripts":{"range":25600,"multiplier":1.2},
+		"updatableParameters":{
+			"minFeeReferenceScripts":{"range":25600,"multiplier":1.2},
+			"maxReferenceScriptsSizePerBlock":{"bytes":1048576},
+			"maxReferenceScriptsSizePerTransaction":{"bytes":204800},
+			"maxStakePoolPledgeLeverage":null,
+			"minStakePoolMargin":"0/1",
+			"plutusCostModels":{"plutus:v4":[100788,420,-900]},
+			"leiosAnnouncementPeriodLength":{"milliseconds":1000},
+			"leiosVotePeriodLength":{"milliseconds":4000},
+			"leiosDiffusionPeriodLength":{"milliseconds":7000},
+			"leiosCommitteeSize":600,
+			"leiosQuorumStakeThreshold":"3/4",
+			"maxEndorserBlockReferencesSize":{"bytes":40000},
+			"maxEndorserBlockTransactionsSize":{"bytes":260000},
+			"maxExecutionUnitsPerEndorserBlock":{"memory":720000000,"cpu":200000000000},
+			"maxReferenceScriptsSizePerEndorserBlock":{"bytes":4000000},
+			"perasMinCandidateBlockAge":90,
+			"perasHealingFactor":"1/2",
+			"perasCertificateBoost":15,
+			"perasTargetCommitteeSize":800,
+			"perasBootstrapRound":3,
+			"perasQuorumThresholdSafetyMargin":"1/20",
+			"referenceInputsCostPerMultiAssetByte":2,
+			"referenceInputsCostPerDatumByte":3}}`)
+}

@@ -65,12 +65,14 @@ func BenchmarkOptimalPoolRewardAcrossPools(b *testing.B) {
 	factors := prepareOptimalPoolRewardFactors(
 		1_000_000_000_000, 500, a0, 10_000_000_000_000,
 	)
+	var optimalWork optimalPoolRewardWorkspace
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
 		for i := range stakes {
 			poolFactorBenchmarkSink = optimalPoolRewardCheckedWithFactors(
 				factors, a0, stakes[i], pledges[i], 10_000_000_000_000, nil,
+				&optimalWork,
 			)
 		}
 	}

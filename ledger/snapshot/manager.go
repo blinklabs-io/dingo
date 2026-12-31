@@ -1362,13 +1362,14 @@ func (m *Manager) currentBoundarySPOStakeRows(
 			CalculationVersion: models.RewardStakeCalculationVersion,
 		})
 	}
-	// Reads only the live Pool/Account tables, so this needs no persisted
-	// snapshot rows to exist -- see ResolvePoolRewardAccountAutoVotes's doc
-	// comment. Resolved against the same live state
-	// calculateStakeDistributionInTxn just read, matching CaptureEpochBoundary
-	// Snapshot's own resolveAutoVote=true call for the authoritative capture.
-	if err := m.db.ResolvePoolRewardAccountAutoVotes(ctx, rows, txn); err != nil {
-		return nil, fmt.Errorf("resolve reward-account auto-votes: %w", err)
+	// Reads only pool and account state, so this needs no persisted snapshot
+	// rows to exist. It is the resolution CaptureEpochBoundarySnapshot makes for
+	// the authoritative capture; the new epoch's row may not exist yet here, so
+	// the era is the caller's.
+	if err := m.resolveRewardAccountAutoVotes(
+		ctx, rows, distribution, evt, &incomingEraID, txn,
+	); err != nil {
+		return nil, err
 	}
 	return rows, nil
 }

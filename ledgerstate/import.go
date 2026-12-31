@@ -38,6 +38,7 @@ import (
 	"github.com/blinklabs-io/gouroboros/cbor"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	olocalstatequery "github.com/blinklabs-io/gouroboros/protocol/localstatequery"
@@ -510,6 +511,15 @@ type ImportLedgerDB interface {
 		future bool,
 		txn ledgerdb.Txn,
 	) error
+	// ImportPoolsInForce adds to the pool history that registrations, the
+	// parameters the snapshot in epoch holds in force, were in force when
+	// epoch began at epochStart, for each pool whose kept history says
+	// otherwise. It follows ImportPool.
+	ImportPoolsInForce(
+		registrations []*models.PoolRegistration,
+		epoch, epochStart uint64,
+		txn ledgerdb.Txn,
+	) error
 	// RetirePools schedules pools to retire at epoch, as of slot.
 	RetirePools(pools [][]byte, epoch, slot uint64, txn ledgerdb.Txn) error
 	// ImportDrep writes a DRep as the snapshot holds it, with its deposit
@@ -884,6 +894,7 @@ func ImportLedgerState(
 			cfg.LedgerDB,
 			cfg.reconcileKeys,
 			slot,
+			importedSnapshotCaptureSlot(cfg, cfg.State.Epoch, slot),
 			cfg.State.Epoch,
 			cfg.Logger,
 		); err != nil {
@@ -1751,6 +1762,7 @@ func importPools(
 	}()
 
 	inBatch := 0
+	inForce := make([]*models.PoolRegistration, 0, len(pools))
 	pendingRetirements := make(map[uint64][][]byte)
 	for epoch, keyHashes := range retirements {
 		pendingRetirements[epoch] = append(
@@ -1812,6 +1824,9 @@ func importPools(
 		for i, p := range imports {
 			_, reg := poolImportModels(p, slot)
 			reg.RegistrationIndex = uint(i)
+			if i == 0 {
+				inForce = append(inForce, reg)
+			}
 			if err := store.ImportPool(reg, i > 0, txn); err != nil {
 				return fmt.Errorf(
 					"importing pool %x: %w",
@@ -1846,9 +1861,46 @@ func importPools(
 		txn = nil
 	}
 
+	if err := importPoolsInForce(ctx, cfg, inForce); err != nil {
+		return err
+	}
+
 	return importPendingPoolRetirements(
 		ctx, cfg, pendingRetirements, slot,
 	)
+}
+
+// importPoolsInForce dates the parameters the snapshot holds in force to the
+// start of its epoch, for the pools whose history a catch-up kept from before
+// a change it skipped. The first boundary after the import reads the
+// registration in effect in the snapshot's epoch, and the rows importPools
+// writes at the snapshot's slot come after that epoch began. An era history
+// that cannot place the epoch leaves the rows as they are.
+func importPoolsInForce(
+	ctx context.Context,
+	cfg ImportConfig,
+	inForce []*models.PoolRegistration,
+) error {
+	if cfg.State == nil {
+		return nil
+	}
+	epochStart, ok := importedEpochStartSlot(cfg, cfg.State.Epoch)
+	if !ok {
+		return nil
+	}
+	txn := cfg.LedgerDB.Begin(ctx, true)
+	defer txn.Release()
+	if err := cfg.LedgerDB.ImportPoolsInForce(
+		inForce, cfg.State.Epoch, epochStart, txn,
+	); err != nil {
+		return fmt.Errorf(
+			"recording pools in force in epoch %d: %w", cfg.State.Epoch, err,
+		)
+	}
+	if err := txn.Commit(); err != nil {
+		return fmt.Errorf("committing pools in force: %w", err)
+	}
+	return nil
 }
 
 // importPendingPoolRetirements records the retirements the snapshot has
@@ -2562,6 +2614,31 @@ func seedImportedNonMyopicState(
 	return nil
 }
 
+// importedMarkRewardAccounts returns the reward accounts a Dijkstra mark
+// snapshot froze, keyed by pool key hash. It is nil for earlier eras, whose
+// default votes read the parameters adopted at the boundary, and leaves out a
+// pool whose snapshot entry carries no reward account, as the compact shapes
+// do; those pools resolve from their imported registration.
+func importedMarkRewardAccounts(
+	eraIndex int,
+	mark *ParsedSnapShot,
+) map[string]models.StakeCredentialRef {
+	if eraIndex < int(dijkstra.EraIdDijkstra) || mark == nil {
+		return nil
+	}
+	ret := make(map[string]models.StakeCredentialRef, len(mark.PoolParams))
+	for _, pool := range mark.PoolParams {
+		if pool == nil || len(pool.RewardAccount) == 0 {
+			continue
+		}
+		ret[string(pool.PoolKeyHash)] = models.StakeCredentialRef{
+			Tag: pool.RewardAccountCredentialTag,
+			Key: pool.RewardAccount,
+		}
+	}
+	return ret
+}
+
 func persistImportedSnapshot(
 	ctx context.Context,
 	cfg ImportConfig,
@@ -2593,7 +2670,10 @@ func persistImportedSnapshot(
 		// Current-epoch (N): live Pool/Account rows in the DB match the
 		// N-epoch boundary (imported from the snapshot's own cert-state,
 		// or from the snapshot-pool fallback which runs before this loop),
-		// so we resolve directly against them.
+		// so we resolve directly against them. A Dijkstra boundary froze the
+		// votes with its mark, before adopting the re-registrations waiting
+		// for it, so there each pool's reward account is the mark's own where
+		// the snapshot carries it.
 		//
 		// Historical N-1/N-2 (stored as "mark" rows for older target
 		// epochs): faithful resolution needs the reward account's DRep
@@ -2610,7 +2690,9 @@ func persistImportedSnapshot(
 		if st.targetEpoch == cfg.State.Epoch {
 			if err := store.ResolvePoolRewardAccountAutoVotes(
 				ctx,
-				poolSnapshots, txn,
+				poolSnapshots,
+				importedMarkRewardAccounts(cfg.State.EraIndex, st.snap),
+				txn,
 			); err != nil {
 				return fmt.Errorf(
 					"resolving reward-account auto-votes for "+
@@ -2732,10 +2814,13 @@ func persistImportedActivePoolDistribution(
 // registered key. Pledge, cost, margin, reward account and stake are left at
 // their zero values: a paired retirement tombstone keeps the pool out of the
 // active-pool, stake-snapshot and reward paths, so no fabricated economic value
-// can leak into leader-eligibility or reward math. The registration's added
-// slot is the snapshot's ledger-state slot, matching the other imported
-// registrations, and the retirement is recorded at the snapshot epoch so
-// live-pool queries continue to exclude it.
+// can leak into leader-eligibility or reward math. The retirement is recorded
+// at the snapshot epoch so live-pool queries continue to exclude it. Both rows
+// are dated to the last slot before that epoch, because the pool was reaped at
+// the boundary into it: dated inside the epoch, the placeholder would be the
+// pool's first registration there and hide the real one of a pool that
+// registers again before the next boundary. They keep the snapshot's
+// ledger-state slot when the era history cannot place the epoch.
 func synthesizeRetiredScheduledPools(
 	ctx context.Context,
 	cfg ImportConfig,
@@ -2792,6 +2877,7 @@ func synthesizeRetiredScheduledPools(
 		present[string(existing[i].PoolKeyHash)] = struct{}{}
 	}
 
+	reapedSlot := importedSnapshotCaptureSlot(cfg, epoch, slot)
 	retiredKeyHashes := make([][]byte, 0, len(activePoolDistr))
 	for i := range activePoolDistr {
 		select {
@@ -2813,7 +2899,7 @@ func synthesizeRetiredScheduledPools(
 		reg := &models.PoolRegistration{
 			PoolKeyHash: slices.Clone(pool.PoolKeyHash),
 			VrfKeyHash:  slices.Clone(pool.VrfKeyHash),
-			AddedSlot:   slot,
+			AddedSlot:   reapedSlot,
 		}
 		if err := store.ImportPool(reg, false, metaTxn); err != nil {
 			return fmt.Errorf(
@@ -2837,7 +2923,7 @@ func synthesizeRetiredScheduledPools(
 	// stake and reward query. RetirePools matches against the pool rows just
 	// inserted in this same transaction.
 	if err := store.RetirePools(
-		retiredKeyHashes, epoch, slot, metaTxn,
+		retiredKeyHashes, epoch, reapedSlot, metaTxn,
 	); err != nil {
 		return fmt.Errorf("retiring scheduled pools: %w", err)
 	}
@@ -2851,7 +2937,7 @@ func synthesizeRetiredScheduledPools(
 		"component", "ledgerstate",
 		"count", len(retiredKeyHashes),
 		"epoch", epoch,
-		"slot", slot,
+		"slot", reapedSlot,
 	)
 	return nil
 }
@@ -3294,6 +3380,9 @@ func importedEpochStartSlot(
 	cfg ImportConfig,
 	epoch uint64,
 ) (uint64, bool) {
+	if cfg.State == nil {
+		return 0, false
+	}
 	bounds := cfg.State.EraBounds
 	// The last bound at or before the target epoch is its era. Taking the
 	// last rather than the first also skips eras with no epochs, which is

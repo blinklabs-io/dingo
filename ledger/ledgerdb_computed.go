@@ -172,7 +172,7 @@ func (s stagingLedgerDB) SaveEpochSummary(
 		return ledgerStateUnserved(nodesettings.FamilySummaries)
 	}
 	s.ls.utxoSetApplyMu.RLock()
-	prior, setErr := s.ls.summaryViewLocked(er, sr, txn, summary.Epoch)
+	prior, setErr := s.ls.summaryView(er, sr, txn, summary.Epoch)
 	s.ls.utxoSetApplyMu.RUnlock()
 	if setErr != nil {
 		return fmt.Errorf("read epoch summary %d from the set: %w",

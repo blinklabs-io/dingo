@@ -318,9 +318,13 @@ func parseSemver(tag string) ([3]int, bool) {
 func compareSemver(a, b string) int {
 	va, _ := parseSemver(a)
 	vb, _ := parseSemver(b)
-	for i := range va {
-		if va[i] != vb[i] {
-			if va[i] < vb[i] {
+	return compareVersions(va, vb)
+}
+
+func compareVersions(a, b [3]int) int {
+	for i := range a {
+		if a[i] != b[i] {
+			if a[i] < b[i] {
 				return -1
 			}
 			return 1

@@ -57,6 +57,7 @@ func TestResolvePoolRewardAccountAutoVotesRejectsMalformedPoolKey(
 				),
 			}},
 			nil,
+			nil,
 		)
 	})
 	require.ErrorContains(

@@ -55,6 +55,7 @@ type GenesisDensityDisconnect struct {
 // densityCandidate is one live candidate's retained Genesis frontier.
 type densityCandidate struct {
 	connId    ouroboros.ConnectionId
+	connKey   string
 	points    []ocommon.Point
 	baseBlock uint64
 	idling    bool
@@ -222,9 +223,14 @@ func (cs *ChainSelector) densityCandidatesLocked() []densityCandidate {
 			held:      peerTip.eagernessPaused > 0,
 		})
 	}
-	slices.SortFunc(candidates, func(a, b densityCandidate) int {
-		return cmp.Compare(a.connId.String(), b.connId.String())
-	})
+	if len(candidates) > 1 {
+		for i := range candidates {
+			candidates[i].connKey = candidates[i].connId.String()
+		}
+		slices.SortFunc(candidates, func(a, b densityCandidate) int {
+			return cmp.Compare(a.connKey, b.connKey)
+		})
+	}
 	return candidates
 }
 

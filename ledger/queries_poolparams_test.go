@@ -615,15 +615,17 @@ func TestStakePoolParamsBlsKeyEncoding(t *testing.T) {
 	require.Equal(t, []byte(keyCbor), []byte(fields[2]))
 }
 
-// TestQueryStakePoolParams_BlsKeyFromProtocolVersion12 reports the registered
-// BLS key only once the live protocol version is 12.
-func TestQueryStakePoolParams_BlsKeyFromProtocolVersion12(t *testing.T) {
+// TestQueryStakePoolParams_NeverReportsBlsKey: the ledger answers
+// GetStakePoolParams by converting the stored pool state back to parameters,
+// and the state keeps no proof of possession, so the record has nine fields
+// at every protocol version, a registered BLS key included.
+func TestQueryStakePoolParams_NeverReportsBlsKey(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
 		major  uint
 		fields byte
-	}{{11, 0x89}, {12, 0x8a}} {
+	}{{11, 0x89}, {12, 0x89}} {
 		db := newTestDB(t)
 		ls := newPoolDistr2Ledger(t, db)
 		ls.config.CardanoNodeConfig = newTestEraHistoryCfg(t)
@@ -655,13 +657,13 @@ func TestQueryStakePoolParams_BlsKeyFromProtocolVersion12(t *testing.T) {
 		require.NoError(t, err)
 		// 81 a1 581c<pool> then the record header.
 		require.Equal(t, tc.fields, gotCbor[2+2+28+0], "pv %d", tc.major)
-		if tc.fields == 0x8a {
-			require.Contains(
-				t,
-				hex.EncodeToString(gotCbor),
-				"5860"+strings.Repeat("66", 96)+"5830"+strings.Repeat("77", 48),
-			)
-		}
+		require.NotContains(
+			t,
+			hex.EncodeToString(gotCbor),
+			strings.Repeat("66", 96),
+			"pv %d",
+			tc.major,
+		)
 	}
 }
 
@@ -710,7 +712,7 @@ func TestQueryStakePoolParams_OmitsAKeyImportedWithoutProof(t *testing.T) {
 	)
 }
 
-func TestQueryStakePoolParams_GenesisRelayWireOrderAndBlsKey(t *testing.T) {
+func TestQueryStakePoolParams_GenesisRelayWireOrder(t *testing.T) {
 	t.Parallel()
 
 	db := fxOpenDB(t)
@@ -783,11 +785,7 @@ func TestQueryStakePoolParams_GenesisRelayWireOrderAndBlsKey(t *testing.T) {
 	encoded := hex.EncodeToString(gotCbor)
 	require.Contains(t, encoded, "44c0a80101")
 	require.Contains(t, encoded, "50b80d0120000000000000000001000000")
-	require.Contains(
-		t,
-		encoded,
-		"5860"+strings.Repeat("66", 96)+"5830"+strings.Repeat("77", 48),
-	)
+	require.NotContains(t, encoded, strings.Repeat("66", 96))
 }
 
 func TestQueryStakePoolParams_SnapshotRelayWireOrder(t *testing.T) {
