@@ -27,14 +27,17 @@ var rewardInputFingerprintBenchSink string
 
 func TestRewardPrecomputeInputFingerprintBytesAndAllocations(t *testing.T) {
 	// Not t.Parallel: AllocsPerRun measures process-wide allocations.
-	round := benchmarkRewardInputFingerprintRound(3)
+	round := benchmarkRewardInputFingerprintRound(5)
 	round.PoolInputs[0].Margin = nil
 	largeNum := new(big.Int).Lsh(big.NewInt(1), 80)
 	largeDenom := new(big.Int).Add(largeNum, big.NewInt(1))
 	round.PoolInputs[1].Margin = &types.Rat{Rat: new(big.Rat).SetFrac(largeNum, largeDenom)}
 	round.PoolInputs[2].Margin = &types.Rat{Rat: big.NewRat(-3, 2)}
+	// Integral margins take the IsInt path: no denominator is written.
+	round.PoolInputs[3].Margin = &types.Rat{Rat: big.NewRat(0, 1)}
+	round.PoolInputs[4].Margin = &types.Rat{Rat: big.NewRat(1, 1)}
 	engine := &Engine{}
-	const want = "bd40a64e9711a16e1870ad0913e320929f659a409f3ff01f3ec43abd24d88599"
+	const want = "2c83d17b6d0c6e214a42045f2b914e51993368574105acf1fb0aa864cf4d7d12"
 	if got := engine.rewardPrecomputeInputFingerprint(round); got != want {
 		t.Fatalf("fingerprint changed: got %s, want %s", got, want)
 	}
