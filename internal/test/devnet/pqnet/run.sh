@@ -22,6 +22,7 @@
 #            [-r RATE] [-f COEFF] [-k K] [-e SLOTS] [-b BYTES] [-m BYTES]
 #            [-B BINDIR] [-K SLOTS] [-R PERIOD] [-C 0|1] [-o 0|1] [-T 0|1|2]
 #            [-X BYTES] [-W WORKERS] [-N LANES] [-Z 0|1] [-A LEAF]
+#            [-u 0|1]
 #
 #   -q 1|0  post-quantum (default 1) or classical VRF, KES and OpCert
 #   -l 0|1  Leios off (default 0) or on
@@ -111,6 +112,11 @@
 #           genesis pqCrypto.opcertReuse flag, so the header issuer is the pool
 #           key hash and a header carries the cold key and signature only when
 #           it introduces its operational certificate on the chain. Needs -q 1.
+#   -u 0|1  CIP-0206 prototype Plutus builtins verifyMlDsaSignature and
+#           verifySlhDsaSignature: closed (default 0) or open to PlutusV3 and
+#           PlutusV4 scripts. On sets the genesis pqCrypto.plutusBuiltins flag.
+#           Needs -q 1. Check them against a running devnet with
+#           DIR/bin/pqpump -dir DIR -plutus-check.
 #
 # The script exits non-zero, stopping the rest, as soon as a node exits.
 #
@@ -152,6 +158,7 @@ ROTATE_KES_PERIOD=0
 COMPACT_KES=0
 KES_LEAF=fn-dsa-512
 OPCERT_REUSE=0
+PLUTUS_BUILTINS=0
 TACHYS=0
 MAX_BLOCK_BODY_SIZE=0
 PUMP_WORKERS=1
@@ -168,7 +175,7 @@ COMPRESS_LOGS=0
 SCRAPE_INTERVAL=10
 SAMPLE_INTERVAL=5
 
-while getopts "d:p:t:q:l:V:r:f:k:e:b:m:B:K:R:C:A:o:T:X:W:N:Z:M:L:E:H:O:PS:G:" opt; do
+while getopts "d:p:t:q:l:V:r:f:k:e:b:m:B:K:R:C:A:o:u:T:X:W:N:Z:M:L:E:H:O:PS:G:" opt; do
 	case "${opt}" in
 	d) RUN_DIR="${OPTARG}" ;;
 	p) BASE_PORT="${OPTARG}" ;;
@@ -188,6 +195,7 @@ while getopts "d:p:t:q:l:V:r:f:k:e:b:m:B:K:R:C:A:o:T:X:W:N:Z:M:L:E:H:O:PS:G:" op
 	C) COMPACT_KES="${OPTARG}" ;;
 	A) KES_LEAF="${OPTARG}" ;;
 	o) OPCERT_REUSE="${OPTARG}" ;;
+	u) PLUTUS_BUILTINS="${OPTARG}" ;;
 	T) TACHYS="${OPTARG}" ;;
 	X) MAX_BLOCK_BODY_SIZE="${OPTARG}" ;;
 	W) PUMP_WORKERS="${OPTARG}" ;;
@@ -266,6 +274,14 @@ if [[ "${OPCERT_REUSE}" != 0 && "${OPCERT_REUSE}" != 1 ]]; then
 fi
 if [[ "${OPCERT_REUSE}" == 1 && "${PQ}" != 1 ]]; then
 	echo "run.sh: -o 1 needs -q 1" >&2
+	exit 2
+fi
+if [[ "${PLUTUS_BUILTINS}" != 0 && "${PLUTUS_BUILTINS}" != 1 ]]; then
+	echo "run.sh: -u takes 0 or 1" >&2
+	exit 2
+fi
+if [[ "${PLUTUS_BUILTINS}" == 1 && "${PQ}" != 1 ]]; then
+	echo "run.sh: -u 1 needs -q 1" >&2
 	exit 2
 fi
 LEIOS_VOTES_NAME=bls
@@ -425,6 +441,7 @@ else
 			-pq="$(as_bool "${PQ}")" -leios="$(as_bool "${LEIOS}")" \
 			-leios-votes="${LEIOS_VOTES_FLAG}" -kes="${KES_SCHEME_FLAG}" \
 			-opcert-reuse="$(as_bool "${OPCERT_REUSE}")" \
+			-plutus-builtins="$(as_bool "${PLUTUS_BUILTINS}")" \
 			-tachys="${TACHYS_FLAG}" \
 			-active-slots-coeff "${COEFF}" -security-param "${SECURITY_PARAM}" \
 			-epoch-length "${EPOCH_LENGTH}" \
@@ -530,6 +547,7 @@ write_run_json() {
   "kes_scheme": "${KES_SCHEME_NAME}",
   "kes_leaf": "${KES_LEAF}",
   "opcert_reuse": $(as_bool "${OPCERT_REUSE}"),
+  "plutus_builtins": $(as_bool "${PLUTUS_BUILTINS}"),
   "tachys": "${TACHYS_NAME}",
   "tx_rate": ${RATE},
   "active_slots_coeff": ${COEFF},

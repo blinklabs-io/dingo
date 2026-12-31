@@ -560,6 +560,38 @@ func TestGenerateRejectsOpCertReuseWithoutPQ(t *testing.T) {
 	require.ErrorContains(t, generate(cfg), "-opcert-reuse")
 }
 
+func TestGeneratePlutusBuiltinsIsAnOptInGenesisFlag(t *testing.T) {
+	t.Parallel()
+	off := t.TempDir()
+	require.NoError(t, generate(testConfig(off, true, false)))
+	shelley, _ := shelleyParams(t, off)
+	require.NotContains(t, shelley["pqCrypto"], "plutusBuiltins")
+	offCfg, err := cardano.NewCardanoNodeConfigFromFile(
+		filepath.Join(off, "config", "config.json"),
+	)
+	require.NoError(t, err)
+	require.False(t, offCfg.PQConfig().PlutusBuiltinsActive())
+
+	on := t.TempDir()
+	cfg := testConfig(on, true, false)
+	cfg.plutusBuiltins = true
+	require.NoError(t, generate(cfg))
+	shelley, _ = shelleyParams(t, on)
+	require.Equal(t, true, shelley["pqCrypto"].(map[string]any)["plutusBuiltins"])
+	onCfg, err := cardano.NewCardanoNodeConfigFromFile(
+		filepath.Join(on, "config", "config.json"),
+	)
+	require.NoError(t, err)
+	require.True(t, onCfg.PQConfig().PlutusBuiltinsActive())
+}
+
+func TestGenerateRejectsPlutusBuiltinsWithoutPQ(t *testing.T) {
+	t.Parallel()
+	cfg := testConfig(t.TempDir(), false, false)
+	cfg.plutusBuiltins = true
+	require.ErrorContains(t, generate(cfg), "-plutus-builtins")
+}
+
 func tachysTestConfig(out string, pq bool, mode string) config {
 	cfg := testConfig(out, pq, false)
 	cfg.activeSlotsCoeff = 1

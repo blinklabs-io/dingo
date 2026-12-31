@@ -85,6 +85,9 @@ type config struct {
 	// opcertReuse sets the genesis pqCrypto.opcertReuse gate and makes
 	// the nodes forge reuse-form headers.
 	opcertReuse bool
+	// plutusBuiltins sets the genesis pqCrypto.plutusBuiltins gate, which
+	// opens the CIP-0206 prototype Plutus builtins.
+	plutusBuiltins bool
 	// leiosCredentials and leiosDijkstraGenesis are the test-only BLS keys
 	// and the Dijkstra genesis carrying the Leios parameters.
 	leiosCredentials     string
@@ -193,6 +196,9 @@ func generate(cfg config) error {
 	}
 	copy(paramsSeed[:], raw)
 
+	if cfg.plutusBuiltins && !cfg.pq {
+		return errors.New("-plutus-builtins needs -pq: the switch is part of the pqCrypto genesis gate")
+	}
 	if cfg.opcertReuse && !cfg.pq {
 		return errors.New("-opcert-reuse needs -pq: the form is part of the pqCrypto genesis gate")
 	}

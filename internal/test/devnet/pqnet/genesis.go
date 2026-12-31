@@ -141,6 +141,9 @@ func writeGenesis(
 		if cfg.opcertReuse {
 			gate["opcertReuse"] = true
 		}
+		if cfg.plutusBuiltins {
+			gate["plutusBuiltins"] = true
+		}
 		shelley["pqCrypto"] = gate
 	} else {
 		delete(shelley, "pqCrypto")

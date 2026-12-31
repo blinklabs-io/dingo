@@ -77,6 +77,10 @@ func main() {
 		&cfg.opcertReuse, "opcert-reuse", false,
 		"operational certificate reuse under -pq: headers carry the cold key and signature only when they introduce a certificate",
 	)
+	flag.BoolVar(
+		&cfg.plutusBuiltins, "plutus-builtins", false,
+		"open the CIP-0206 prototype Plutus builtins to PlutusV3 and PlutusV4 scripts under -pq",
+	)
 	flag.StringVar(
 		&cfg.leiosCredentials, "leios-credentials",
 		"internal/test/devnet/testdata/leios-credentials.json",
