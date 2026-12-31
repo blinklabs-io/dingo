@@ -31,6 +31,7 @@ import (
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	gconway "github.com/blinklabs-io/gouroboros/ledger/conway"
 	gdijkstra "github.com/blinklabs-io/gouroboros/ledger/dijkstra"
+	oprotocol "github.com/blinklabs-io/gouroboros/protocol"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	oleiosfetch "github.com/blinklabs-io/gouroboros/protocol/leiosfetch"
@@ -56,6 +57,33 @@ func newNegotiatedLeiosConn(
 	pparams lcommon.ProtocolParameters,
 ) (*Ouroboros, *gouroboros.Connection) {
 	t.Helper()
+	return newNegotiatedLeiosConnAt(t, pparams, 0)
+}
+
+// newNegotiatedLeiosConnAt is newNegotiatedLeiosConn with both sides offering
+// only the given node-to-node version. Zero offers every version.
+func newNegotiatedLeiosConnAt(
+	t *testing.T,
+	pparams lcommon.ProtocolParameters,
+	version uint16,
+) (*Ouroboros, *gouroboros.Connection) {
+	t.Helper()
+	var versionOpts []gouroboros.ConnectionOptionFunc
+	if version != 0 {
+		versions := oprotocol.GetProtocolVersionMap(
+			oprotocol.ProtocolModeNodeToNode,
+			42,
+			oprotocol.DiffusionModeInitiatorOnly,
+			false,
+			false,
+		)
+		require.Contains(t, versions, version)
+		versionOpts = append(versionOpts,
+			gouroboros.WithProtocolVersionMap(oprotocol.ProtocolVersionMap{
+				version: versions[version],
+			}),
+		)
+	}
 	cm := connmanager.NewConnectionManager(
 		connmanager.ConnectionManagerConfig{},
 	)
@@ -76,24 +104,24 @@ func newNegotiatedLeiosConn(
 	serverCh := make(chan *gouroboros.Connection, 1)
 	serverErr := make(chan error, 1)
 	go func() {
-		server, err := gouroboros.NewConnection(
+		server, err := gouroboros.NewConnection(append([]gouroboros.ConnectionOptionFunc{
 			gouroboros.WithConnection(right),
 			gouroboros.WithServer(true),
 			gouroboros.WithNetworkMagic(42),
 			gouroboros.WithNodeToNode(true),
 			gouroboros.WithLeiosNotifyConfig(oleiosnotify.NewConfig()),
-		)
+		}, versionOpts...)...)
 		serverErr <- err
 		serverCh <- server
 	}()
-	client, err := gouroboros.NewConnection(
+	client, err := gouroboros.NewConnection(append([]gouroboros.ConnectionOptionFunc{
 		gouroboros.WithConnection(left),
 		gouroboros.WithNetworkMagic(42),
 		gouroboros.WithNodeToNode(true),
 		gouroboros.WithLeiosNotifyConfig(oleiosnotify.NewConfig(
 			o.leiosnotifyClientConnOpts()...,
 		)),
-	)
+	}, versionOpts...)...)
 	require.NoError(t, err)
 	require.NoError(t, testutil.RequireReceive(
 		t, serverErr, testutil.AsyncWait, "server handshake",
@@ -146,6 +174,20 @@ func TestLeiosNotifyFollowsLedgerEra(t *testing.T) {
 			require.Equal(t, tt.want, leiosNotifyStarted(o, conn))
 		})
 	}
+}
+
+// The lowest node-to-node version that carries the Leios mini-protocols is
+// admitted: Preview relays negotiate exactly it.
+func TestLeiosNotifyStartsOnLowestLeiosVersion(t *testing.T) {
+	t.Parallel()
+
+	o, conn := newNegotiatedLeiosConnAt(
+		t, &gdijkstra.DijkstraProtocolParameters{}, 16,
+	)
+	version, _ := conn.ProtocolVersion()
+	require.EqualValues(t, 16, version)
+	require.NoError(t, o.leiosnotifyClientStart(conn.Id()))
+	require.True(t, leiosNotifyStarted(o, conn))
 }
 
 // A connection opened before the fork starts leios-notify when its peer
