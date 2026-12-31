@@ -629,8 +629,9 @@ func TestEncodeBlockDijkstraWithoutTransactions(t *testing.T) {
 	}`)
 }
 
-// A Leios header's second protocol version number is the producer's software
-// tag, and its Leios fields follow under "leios".
+// TestEncodeBlockDijkstraLeiosHeader checks that a Leios header's second
+// protocol version number is written as the producer's software tag, and that
+// its Leios fields follow under "leios".
 func TestEncodeBlockDijkstraLeiosHeader(t *testing.T) {
 	t.Parallel()
 	announced := lcommon.Blake2b256Hash([]byte("endorser block"))
@@ -656,6 +657,22 @@ func TestEncodeBlockDijkstraLeiosHeader(t *testing.T) {
 	    "size": {"bytes": 40000}
 	  }
 	}`, encoded["leios"])
+}
+
+// TestEncodeBlockDijkstraHeaderWithoutLeiosFields checks that a Dijkstra
+// header without the Leios fields keeps the Babbage form: a minor version and
+// no software tag or "leios".
+func TestEncodeBlockDijkstraHeaderWithoutLeiosFields(t *testing.T) {
+	t.Parallel()
+	block, err := fixtures.NewDijkstraBlockBuilder().
+		WithProtocolVersion(babbage.BabbageProtoVersion{Major: 12, Minor: 3}).
+		Build()
+	require.NoError(t, err)
+	block.BlockHeader.LeiosHeaderExtension = nil
+	encoded, err := encodeBlock(block, byron.ByronSlotsPerEpoch)
+	require.NoError(t, err)
+	assertJSON(t, `{"version": {"major": 12, "minor": 3}}`, encoded["protocol"])
+	require.NotContains(t, encoded, "leios")
 }
 
 func TestEncodeBlockEncodesDijkstraTransactions(t *testing.T) {
