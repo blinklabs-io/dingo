@@ -189,6 +189,8 @@ type Store struct {
 	// liveUtxo, when set, holds the live UTxO set: the store writes no utxo
 	// rows and resolves inputs through it. Set before the first write.
 	liveUtxo types.LiveUtxoSource
+	// unfoldedEpochs is explained at unfoldedEpochCache.
+	unfoldedEpochs unfoldedEpochCache
 	// live resolves replayed rows while the hash indexes are dropped.
 	live liveOutputs
 	// payloads resolves the CBOR offsets the payload columns hold. Set
@@ -695,6 +697,8 @@ func (s *Store) transaction(
 	}
 	if readOnly {
 		s.markReadTx(tx)
+	} else if err == nil {
+		s.keepUnfoldedEpochs(tx)
 	}
 	return &sqlTxn{
 		owner:    s,
@@ -1184,6 +1188,7 @@ func (s *Store) runWriteTransaction(
 		tx:    sqlTransaction,
 		ctx:   ctx,
 	}
+	s.keepUnfoldedEpochs(sqlTransaction)
 	db := s.instrumentedQueryer(sqlTransaction)
 	fnErr := s.settleHashIndexState(ctx, db)
 	if fnErr == nil {
@@ -1442,6 +1447,9 @@ func (t *sqlTxn) releaseConnection() {
 		// A transaction that did not commit leaves no resolved id behind.
 		t.owner.discardPendingIDs(t.tx)
 		t.owner.evictTxStmts(t.tx)
+		// The unfolded credit epoch listing ends with the transaction,
+		// committed or not.
+		t.owner.unfoldedEpochs.close(t.tx)
 	}
 	if t.release != nil {
 		t.release()
@@ -1494,6 +1502,9 @@ func (t *sqlTxn) execSavepoint(operation, name string) error {
 		t.savepointOrder = append(t.savepointOrder, name)
 	case "ROLLBACK TO SAVEPOINT":
 		t.owner.live.invalidate()
+		// The rollback restores credits folded or deleted since the
+		// savepoint.
+		t.owner.unfoldedEpochs.forget(t.tx)
 		// The rollback may have undone identity inserts this transaction
 		// resolved; they are looked up again.
 		t.owner.discardPendingIDs(t.tx)

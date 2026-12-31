@@ -822,7 +822,13 @@ func (s *Store) deleteRewardCreditRoundsAfterSlot(
 	if err != nil {
 		return err
 	}
-	if _, err := db.ExecContext(ctx, s.dialect.Rebind(s.rollbackUnfoldRewardAccountOutputsSQL()), sqlSlot); err != nil {
+	_, err = db.ExecContext(
+		ctx,
+		s.dialect.Rebind(s.rollbackUnfoldRewardAccountOutputsSQL()),
+		sqlSlot,
+	)
+	s.forgetUnfoldedEpochs(db)
+	if err != nil {
 		return fmt.Errorf("unfold reward account outputs: %w", err)
 	}
 	if err := s.drepPower().rebuildDRepPendingEpochs(ctx, db, unfolded); err != nil {

@@ -1228,7 +1228,9 @@ ON CONFLICT (epoch, credential_tag, staking_key, pool_key_hash, reward_type)
 DO UPDATE SET amount = excluded.amount, spendable = excluded.spendable,
 guarded = excluded.guarded, captured_slot = excluded.captured_slot,
 boundary_slot = excluded.boundary_slot`
-	if _, err := db.ExecContext(ctx, s.dialect.Rebind(query), args...); err != nil {
+	_, err := db.ExecContext(ctx, s.dialect.Rebind(query), args...)
+	s.forgetUnfoldedEpochs(db)
+	if err != nil {
 		return fmt.Errorf("insert reward account output batch: %w", err)
 	}
 	return s.recordRewardOutputSlots(ctx, db, params)

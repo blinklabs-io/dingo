@@ -221,6 +221,10 @@ func (s drepPowerOps) withDRepPowerBatch(
 				ctx,
 				"ROLLBACK TO SAVEPOINT "+savepoint,
 			)
+			if s.store != nil {
+				// The rollback restores what fn folded or deleted.
+				s.store.forgetUnfoldedEpochs(db)
+			}
 			err = errors.Join(err, rollbackErr)
 			if rollbackErr == nil && accumulator != nil {
 				accumulator.restore(before)

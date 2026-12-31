@@ -105,8 +105,28 @@ func (s drepPowerOps) readUnfoldedCreditEpochs(
 }
 
 // scanUnfoldedCreditEpochs requires the output table to exist. Only the
-// compatibility reader above tolerates its absence, not a credit claim.
+// compatibility reader above tolerates its absence, not a credit claim. A
+// SQLite write transaction keeps the listing (unfoldedEpochCache), so the
+// result can name an epoch whose credits have since been folded.
 func (s drepPowerOps) scanUnfoldedCreditEpochs(
+	ctx context.Context,
+	db queryer,
+) (unfoldedCreditEpochs, error) {
+	tx, inTx := unwrapQueryer(db).(*sql.Tx)
+	if inTx && s.store != nil {
+		if listed, ok := s.store.unfoldedEpochs.get(tx); ok {
+			return listed, nil
+		}
+	}
+	listed, err := s.probeUnfoldedCreditEpochs(ctx, db)
+	if err == nil && inTx && s.store != nil {
+		s.store.unfoldedEpochs.put(tx, listed)
+	}
+	return listed, err
+}
+
+// probeUnfoldedCreditEpochs lists the epochs from the table.
+func (s drepPowerOps) probeUnfoldedCreditEpochs(
 	ctx context.Context,
 	db queryer,
 ) (unfoldedCreditEpochs, error) {
