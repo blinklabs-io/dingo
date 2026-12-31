@@ -196,9 +196,9 @@ func TestLeiosRelayBackfillSurvivesTransientNotificationBurst(t *testing.T) {
 	require.NotNil(t, newest, "a slow peer must not suppress new announcements")
 	require.Equal(t, []byte{0xff}, newest.announcement)
 	log.mu.Lock()
-	transientEntries := log.transientEntriesLocked()
+	announcements := log.announcementCount
 	log.mu.Unlock()
-	require.Equal(t, leiosEBLogMaxTransientEntries, transientEntries)
+	require.Equal(t, leiosEBLogMaxTransientEntries, announcements)
 
 	manifest, _ := log.next("slow-downstream")
 	require.NotNil(t, manifest)

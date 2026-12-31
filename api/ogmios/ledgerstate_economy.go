@@ -184,6 +184,7 @@ type ProtocolParameters struct {
 	DelegateRepresentativeDeposit          *Lovelace               `json:"delegateRepresentativeDeposit,omitempty"`
 	DelegateRepresentativeMaxIdleTime      *uint64                 `json:"delegateRepresentativeMaxIdleTime,omitempty"`
 	Version                                ProtocolVersion         `json:"version"`
+	*DijkstraParameters
 }
 
 // TreasuryAndReserves are the balances of the two pots, in lovelace. Both are

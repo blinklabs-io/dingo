@@ -167,8 +167,8 @@ func TestSortedPoolDelegatorsStorage(t *testing.T) {
 			}
 		}
 	})
-	if bytes := result.AllocedBytesPerOp(); bytes > 16*1024 {
-		t.Fatalf("sorted delegators used %d temporary bytes, want at most 16 KiB", bytes)
+	if bytes := result.AllocedBytesPerOp(); bytes != 0 {
+		t.Fatalf("sorted delegators used %d temporary bytes, want none", bytes)
 	}
 }
 

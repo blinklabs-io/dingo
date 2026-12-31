@@ -16,6 +16,7 @@ package ouroboros
 
 import (
 	"testing"
+	"time"
 
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
@@ -41,7 +42,7 @@ func TestEnqueueLeiosPrototypeVote(t *testing.T) {
 		markLeiosRbAnnounced(o.leiosEBLog, connKey, vote.AnnouncingRbHash)
 	}
 
-	o.EnqueueLeiosPrototypeVote(vote)
+	o.EnqueueLeiosPrototypeVote(vote, time.Time{})
 	for _, connKey := range []string{connA, connB} {
 		entry, _ := o.leiosEBLog.next(connKey)
 		require.NotNil(t, entry)
@@ -67,7 +68,7 @@ func TestEnqueueLeiosPrototypeVoteFromPeerExcludesOrigin(t *testing.T) {
 
 	markLeiosRbAnnounced(o.leiosEBLog, otherConn, vote.AnnouncingRbHash)
 
-	o.EnqueueLeiosPrototypeVoteFromPeer(vote, originConn)
+	o.EnqueueLeiosPrototypeVoteFromPeer(vote, originConn, time.Time{})
 
 	// The caught-up origin advances during append. It neither pins the entry
 	// while idle nor creates a delivery reservation or retry claim.
@@ -106,15 +107,15 @@ func TestLeiosForgedEBLogSkipsOriginAfterPriorDelivery(t *testing.T) {
 		markLeiosRbAnnounced(o.leiosEBLog, connKey, localBefore.AnnouncingRbHash)
 	}
 
-	o.EnqueueLeiosPrototypeVote(localBefore)
+	o.EnqueueLeiosPrototypeVote(localBefore, time.Time{})
 	originEntry, _ := o.leiosEBLog.next(originConn)
 	require.NotNil(t, originEntry)
 	require.Equal(t, localBefore, *originEntry.vote)
 
 	// The origin is still reserved on the preceding local vote, so append
 	// cannot advance it across the excluded entries yet.
-	o.EnqueueLeiosPrototypeVoteFromPeer(fromOriginA, originConn)
-	o.EnqueueLeiosPrototypeVoteFromPeer(fromOriginB, originConn)
+	o.EnqueueLeiosPrototypeVoteFromPeer(fromOriginA, originConn, time.Time{})
+	o.EnqueueLeiosPrototypeVoteFromPeer(fromOriginB, originConn, time.Time{})
 	require.Equal(t, 0, o.leiosEBLog.cursors[originConn])
 	o.leiosEBLog.complete(originConn, nil, true)
 
@@ -124,7 +125,7 @@ func TestLeiosForgedEBLogSkipsOriginAfterPriorDelivery(t *testing.T) {
 	require.NotContains(t, o.leiosEBLog.reservations, originConn)
 	require.NotContains(t, o.leiosEBLog.retryCursors, originConn)
 	require.Empty(t, o.leiosEBLog.retries)
-	o.EnqueueLeiosPrototypeVote(localAfter)
+	o.EnqueueLeiosPrototypeVote(localAfter, time.Time{})
 	originEntry, _ = o.leiosEBLog.next(originConn)
 	require.NotNil(t, originEntry)
 	require.Equal(t, localAfter, *originEntry.vote)
