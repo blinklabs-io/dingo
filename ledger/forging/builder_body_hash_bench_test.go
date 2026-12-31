@@ -96,6 +96,30 @@ func TestStoredMetadataBlockBodyHashMatchesEncodedComponents(t *testing.T) {
 	require.Equal(t, uint64(3+len(encoded)), size)
 }
 
+func TestAlonzoEmptyInvalidBlockBodyHashMatchesEncoder(t *testing.T) {
+	t.Parallel()
+	invalid, err := cbor.Encode(cbor.IndefLengthList{})
+	require.NoError(t, err)
+	metadata, err := cbor.Encode(lcommon.TransactionMetadataSet{})
+	require.NoError(t, err)
+	hash, size, err := computeBlockBodyHash(
+		eraAlonzo, nil, nil, nil,
+		lcommon.TransactionMetadataSet{}, nil, nil,
+	)
+	require.NoError(t, err)
+	emptyHash := blake2b.Sum256([]byte{0x80})
+	metadataHash := blake2b.Sum256(metadata)
+	invalidHash := blake2b.Sum256(invalid)
+	components := make([]byte, 0, 4*32)
+	components = append(components, emptyHash[:]...)
+	components = append(components, emptyHash[:]...)
+	components = append(components, metadataHash[:]...)
+	components = append(components, invalidHash[:]...)
+	expected := blake2b.Sum256(components)
+	require.Equal(t, lcommon.NewBlake2b256(expected[:]), hash)
+	require.Equal(t, uint64(2+len(metadata)+len(invalid)), size)
+}
+
 func BenchmarkComputeBlockBodyHash(b *testing.B) {
 	const count = 100
 	bodies := make([]cbor.RawMessage, count)
@@ -140,7 +164,7 @@ func TestComputeBlockBodyHashAllocationBound(t *testing.T) {
 		result = hash
 	})
 	require.NotEqual(t, lcommon.Blake2b256{}, result)
-	require.LessOrEqual(t, allocs, 11.0)
+	require.LessOrEqual(t, allocs, 9.0)
 }
 
 func BenchmarkComputeDijkstraBlockBodyHash(b *testing.B) {

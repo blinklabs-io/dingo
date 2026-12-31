@@ -2019,7 +2019,16 @@ func computeBlockBodyHash(
 		// this list; Babbage and Conway use definite-length.
 		var invalidCbor []byte
 		var err error
-		if era.usesIndefInvalidList() {
+		var emptyInvalid [2]byte
+		if len(invalidTxs) == 0 {
+			if era.usesIndefInvalidList() {
+				emptyInvalid = [2]byte{0x9f, 0xff}
+				invalidCbor = emptyInvalid[:2]
+			} else {
+				emptyInvalid[0] = 0x80
+				invalidCbor = emptyInvalid[:1]
+			}
+		} else if era.usesIndefInvalidList() {
 			indef := make(cbor.IndefLengthList, 0, len(invalidTxs))
 			for _, v := range invalidTxs {
 				indef = append(indef, v)
