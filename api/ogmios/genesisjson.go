@@ -497,19 +497,60 @@ func encodeDijkstraGenesis(g *dijkstra.DijkstraGenesis) (map[string]any, error) 
 	if g.RefScriptCostMultiplier == nil || g.RefScriptCostMultiplier.Rat == nil {
 		return nil, errors.New("missing reference script cost multiplier")
 	}
-	return map[string]any{
-		"era": "dijkstra",
-		"maxReferenceScriptsSizePerTransaction": map[string]any{
-			"bytes": g.MaxRefScriptSizePerTx,
-		},
-		"maxReferenceScriptsSizePerBlock": map[string]any{
-			"bytes": g.MaxRefScriptSizePerBlock,
-		},
-		"minFeeReferenceScripts": map[string]any{
-			"range":      g.RefScriptCostStride,
-			"multiplier": haskellDouble{g.RefScriptCostMultiplier.Rat},
-		},
-	}, nil
+	minFee := map[string]any{
+		"range":      g.RefScriptCostStride,
+		"multiplier": haskellDouble{g.RefScriptCostMultiplier.Rat},
+	}
+	ret := map[string]any{
+		"era":                                   "dijkstra",
+		"maxReferenceScriptsSizePerTransaction": Bytes(g.MaxRefScriptSizePerTx),
+		"maxReferenceScriptsSizePerBlock":       Bytes(g.MaxRefScriptSizePerBlock),
+		"minFeeReferenceScripts":                minFee,
+	}
+	added, err := NewDijkstraParameters(&dijkstra.DijkstraProtocolParameters{
+		MaxPledgeLeverage:                g.MaxPledgeLeverage,
+		MinPoolMargin:                    g.MinPoolMargin,
+		LeiosAnnouncementPeriodLength:    g.LeiosAnnouncementPeriodLength,
+		LeiosVotePeriodLength:            g.LeiosVotePeriodLength,
+		LeiosDiffusionPeriodLength:       g.LeiosDiffusionPeriodLength,
+		LeiosCommitteeSize:               g.LeiosCommitteeSize,
+		LeiosQuorumStakeThreshold:        g.LeiosQuorumStakeThreshold,
+		MaxEndorserBlockReferencesSize:   g.MaxEndorserBlockReferencesSize,
+		MaxEndorserBlockTxsSize:          g.MaxEndorserBlockTxsSize,
+		MaxEndorserBlockExUnits:          g.MaxEndorserBlockExUnits,
+		MaxRefScriptSizePerEndorserBlock: g.MaxRefScriptSizePerEndorserBlock,
+		PerasMinCandidateBlockAge:        g.PerasMinCandidateBlockAge,
+		PerasHealingFactor:               g.PerasHealingFactor,
+		PerasCertBoost:                   g.PerasCertBoost,
+		PerasTargetCommitteeSize:         g.PerasTargetCommitteeSize,
+		PerasBootstrapRound:              g.PerasBootstrapRound,
+		PerasQuorumThresholdSafetyMargin: g.PerasQuorumThresholdSafetyMargin,
+		RefInputsCostPerMultiAssetByte:   g.RefInputsCostPerMultiAssetByte,
+		RefInputsCostPerDatumByte:        g.RefInputsCostPerDatumByte,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if added != nil {
+		// The upgrade parameters repeat the reference script rules above
+		// and add the Plutus V4 cost model and the Dijkstra parameters.
+		ret["updatableParameters"] = struct {
+			MinFeeReferenceScripts                map[string]any     `json:"minFeeReferenceScripts"`
+			MaxReferenceScriptsSizePerBlock       Bytes              `json:"maxReferenceScriptsSizePerBlock"`
+			MaxReferenceScriptsSizePerTransaction Bytes              `json:"maxReferenceScriptsSizePerTransaction"`
+			PlutusCostModels                      map[string][]int64 `json:"plutusCostModels"`
+			*DijkstraParameters
+		}{
+			MinFeeReferenceScripts:                minFee,
+			MaxReferenceScriptsSizePerBlock:       Bytes(g.MaxRefScriptSizePerBlock),
+			MaxReferenceScriptsSizePerTransaction: Bytes(g.MaxRefScriptSizePerTx),
+			PlutusCostModels: map[string][]int64{
+				"plutus:v4": g.PlutusV4CostModel,
+			},
+			DijkstraParameters: added,
+		}
+	}
+	return ret, nil
 }
 
 func base64Hex(encoding *base64.Encoding, value string) (string, error) {

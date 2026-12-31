@@ -74,6 +74,10 @@ func TestApplyPoolRetirements_RetiredPoolVotesByEra(t *testing.T) {
 			fxRetiringPool(
 				t, db, retiring, reapCred28(0x11), 500, 100, newEpoch, 200,
 			)
+			require.NoError(t, seedDB(t, db).SetEpoch(
+				0, newEpoch-1, nil, nil, nil, nil,
+				tc.eraID, 1, uint(boundarySlot), nil,
+			))
 			active := models.GovernanceProposal{
 				ID:            1,
 				TxHash:        bytes.Repeat([]byte{0x71}, 32),
@@ -165,6 +169,10 @@ func TestApplyPoolRetirements_RetiredPoolVotesExpiryBoundary(t *testing.T) {
 	fxRetiringPool(
 		t, db, retiring, reapCred28(0x11), 500, 100, newEpoch, 200,
 	)
+	require.NoError(t, seedDB(t, db).SetEpoch(
+		0, endedEpoch, nil, nil, nil, nil,
+		eras.DijkstraEraDesc.Id, 1, uint(boundarySlot), nil,
+	))
 	proposal := func(id uint, hashByte byte, expires uint64) models.GovernanceProposal {
 		return models.GovernanceProposal{
 			ID:            id,

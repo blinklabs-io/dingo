@@ -31,8 +31,10 @@ import (
 // which are absent from the on-chain CBOR representation, and an absent
 // Plutus V4 cost model from the configured Dijkstra genesis. Cost-model
 // updates merge individual languages, so an explicitly stored model,
-// including an empty one, always takes precedence. Parameters of any other
-// era are returned unchanged. The stored row is never rewritten.
+// including an empty one, always takes precedence. A row written by a node that
+// entered Dijkstra without a Dijkstra genesis also gets the other parameters
+// that genesis introduces; see restoreDijkstraGenesisParams. Parameters of any
+// other era are returned unchanged. The stored row is never rewritten.
 func RehydratePersistedPParams(
 	cfg *cardano.CardanoNodeConfig,
 	pparams lcommon.ProtocolParameters,
@@ -43,6 +45,13 @@ func RehydratePersistedPParams(
 	}
 	if cfg != nil {
 		if genesis := cfg.DijkstraGenesis(); genesis != nil {
+			if err := restoreDijkstraGenesisParams(
+				dijkstraPParams, genesis,
+			); err != nil {
+				return nil, fmt.Errorf(
+					"restore Dijkstra genesis parameters: %w", err,
+				)
+			}
 			if _, present := dijkstraPParams.CostModels[3]; !present &&
 				len(genesis.PlutusV4CostModel) > 0 {
 				dijkstraPParams.CostModels = maps.Clone(
@@ -71,6 +80,169 @@ func RehydratePersistedPParams(
 		return nil, fmt.Errorf("validate persisted Dijkstra pparams: %w", err)
 	}
 	return dijkstraPParams, nil
+}
+
+// restoreDijkstraGenesisParams supplies the parameters Dijkstra introduces to a
+// row that never took them from a genesis. HardForkDijkstra leaves them at
+// their zero values when the node has no Dijkstra genesis at the hard fork, and
+// every later row is derived from that one.
+//
+// A zero is a value governance can enact, so it does not show that a parameter
+// is missing. An unset leiosQuorumStakeThreshold does: the parameter is not
+// nullable and an update can only set it. In a row marked that way, a parameter
+// that no longer holds its genesis-less value was enacted and is kept.
+//
+// The marker records only that the quorum threshold was never set, so a row
+// cannot show which other parameters an update enacted before a genesis was
+// configured. An update that sets only the quorum threshold marks the row as
+// complete and leaves the other parameters as stored, and an update that sets
+// another parameter to its genesis-less value is restored to the genesis value.
+func restoreDijkstraGenesisParams(
+	p *gdijkstra.DijkstraProtocolParameters,
+	genesis *gdijkstra.DijkstraGenesis,
+) error {
+	if !ratUnset(p.LeiosQuorumStakeThreshold) ||
+		genesis.LeiosQuorumStakeThreshold == nil {
+		return nil
+	}
+	// unset holds what a row written without a genesis decodes to, and from
+	// what it would have held.
+	var unset, from gdijkstra.DijkstraProtocolParameters
+	if err := unset.UpdateFromGenesis(&gdijkstra.DijkstraGenesis{}); err != nil {
+		return err
+	}
+	if err := from.UpdateFromGenesis(genesis); err != nil {
+		return err
+	}
+	applyDijkstraRefScriptDefaults(&unset)
+	applyDijkstraRefScriptDefaults(&from)
+
+	restore(
+		&p.MaxRefScriptSizePerBlock,
+		unset.MaxRefScriptSizePerBlock,
+		from.MaxRefScriptSizePerBlock,
+	)
+	restore(
+		&p.MaxRefScriptSizePerTx,
+		unset.MaxRefScriptSizePerTx,
+		from.MaxRefScriptSizePerTx,
+	)
+	restore(
+		&p.RefScriptCostStride,
+		unset.RefScriptCostStride,
+		from.RefScriptCostStride,
+	)
+	restoreRat(
+		&p.RefScriptCostMultiplier,
+		unset.RefScriptCostMultiplier,
+		from.RefScriptCostMultiplier,
+	)
+	restoreRat(
+		&p.MaxPledgeLeverage,
+		unset.MaxPledgeLeverage,
+		from.MaxPledgeLeverage,
+	)
+	restoreRat(&p.MinPoolMargin, unset.MinPoolMargin, from.MinPoolMargin)
+	restore(
+		&p.LeiosAnnouncementPeriodLength,
+		unset.LeiosAnnouncementPeriodLength,
+		from.LeiosAnnouncementPeriodLength,
+	)
+	restore(
+		&p.LeiosVotePeriodLength,
+		unset.LeiosVotePeriodLength,
+		from.LeiosVotePeriodLength,
+	)
+	restore(
+		&p.LeiosDiffusionPeriodLength,
+		unset.LeiosDiffusionPeriodLength,
+		from.LeiosDiffusionPeriodLength,
+	)
+	restore(
+		&p.LeiosCommitteeSize,
+		unset.LeiosCommitteeSize,
+		from.LeiosCommitteeSize,
+	)
+	restoreRat(
+		&p.LeiosQuorumStakeThreshold,
+		unset.LeiosQuorumStakeThreshold,
+		from.LeiosQuorumStakeThreshold,
+	)
+	restore(
+		&p.MaxEndorserBlockReferencesSize,
+		unset.MaxEndorserBlockReferencesSize,
+		from.MaxEndorserBlockReferencesSize,
+	)
+	restore(
+		&p.MaxEndorserBlockTxsSize,
+		unset.MaxEndorserBlockTxsSize,
+		from.MaxEndorserBlockTxsSize,
+	)
+	restore(
+		&p.MaxEndorserBlockExUnits,
+		unset.MaxEndorserBlockExUnits,
+		from.MaxEndorserBlockExUnits,
+	)
+	restore(
+		&p.MaxRefScriptSizePerEndorserBlock,
+		unset.MaxRefScriptSizePerEndorserBlock,
+		from.MaxRefScriptSizePerEndorserBlock,
+	)
+	restore(
+		&p.PerasMinCandidateBlockAge,
+		unset.PerasMinCandidateBlockAge,
+		from.PerasMinCandidateBlockAge,
+	)
+	restoreRat(
+		&p.PerasHealingFactor,
+		unset.PerasHealingFactor,
+		from.PerasHealingFactor,
+	)
+	restore(&p.PerasCertBoost, unset.PerasCertBoost, from.PerasCertBoost)
+	restore(
+		&p.PerasTargetCommitteeSize,
+		unset.PerasTargetCommitteeSize,
+		from.PerasTargetCommitteeSize,
+	)
+	if p.PerasBootstrapRound == nil {
+		p.PerasBootstrapRound = from.PerasBootstrapRound
+	}
+	restoreRat(
+		&p.PerasQuorumThresholdSafetyMargin,
+		unset.PerasQuorumThresholdSafetyMargin,
+		from.PerasQuorumThresholdSafetyMargin,
+	)
+	restore(
+		&p.RefInputsCostPerMultiAssetByte,
+		unset.RefInputsCostPerMultiAssetByte,
+		from.RefInputsCostPerMultiAssetByte,
+	)
+	restore(
+		&p.RefInputsCostPerDatumByte,
+		unset.RefInputsCostPerDatumByte,
+		from.RefInputsCostPerDatumByte,
+	)
+	return nil
+}
+
+// restore sets *value to from when it still holds unset.
+func restore[T comparable](value *T, unset, from T) {
+	if *value == unset {
+		*value = from
+	}
+}
+
+// restoreRat is restore for a rational, where nil and an empty rational are
+// both unset.
+func restoreRat(value **cbor.Rat, unset, from *cbor.Rat) {
+	if ratUnset(*value) ||
+		(!ratUnset(unset) && (*value).Cmp(unset.Rat) == 0) {
+		*value = from
+	}
+}
+
+func ratUnset(value *cbor.Rat) bool {
+	return value == nil || value.Rat == nil
 }
 
 func cloneGenesisRat(value *lcommon.GenesisRat) *cbor.Rat {

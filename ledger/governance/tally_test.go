@@ -1226,6 +1226,7 @@ func resolveSnapshotAutoVotes(
 			context.Background(),
 			snapshots,
 			nil,
+			nil,
 		),
 	)
 	raw, err := dbtest.RawSQLiteMetadata(t, db)

@@ -242,6 +242,7 @@ func (t *txSubmission) submitTransaction(
 	if err != nil {
 		return nil, submitError(err, submitContext{
 			tx:      tx,
+			era:     t.ledgerEra(),
 			resolve: t.resolver(ctx),
 		})
 	}
@@ -277,6 +278,18 @@ func submitError(err error, sc submitContext) *rpcError {
 		}
 	}
 	return submitTransactionFailure(err, sc)
+}
+
+// ledgerEra is the ledger tip's era, or zero when the ledger cannot say.
+func (t *txSubmission) ledgerEra() uint {
+	if t.ledger == nil {
+		return 0
+	}
+	era, err := t.ledger.CurrentEra()
+	if err != nil {
+		return 0
+	}
+	return era
 }
 
 // resolver looks an input up in the ledger and then among the outputs of
