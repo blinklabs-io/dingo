@@ -214,17 +214,20 @@ func TestPreparedLeiosBoundedResultCapacity(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
+			var bodies [][]byte
 			ranking, endorser, _, _, err := selectPreparedLeiosTransactions(
 				t.Context(),
 				txs,
 				tc.provider,
 				leiosSelectionLimits{caps: leiosEBCaps{maxRefs: 1}},
-				leiosSelectionBasis{},
+				leiosSelectionBasis{preparedBodies: &bodies},
 			)
 			require.NoError(t, err)
 			require.Empty(t, ranking)
 			require.Len(t, endorser, 1)
 			require.Equal(t, 1, cap(endorser))
+			require.Len(t, bodies, 1)
+			require.Equal(t, 1, cap(bodies))
 		})
 	}
 }
