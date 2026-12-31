@@ -1158,19 +1158,44 @@ func RewardPoolOutputFingerprint(outputs []*models.RewardPoolOutput) string {
 		return bytes.Compare(a.PoolKeyHash, b.PoolKeyHash)
 	})
 	h := sha256.New()
+	buf := make([]byte, 0, 512)
 	for _, output := range sorted {
 		if output == nil {
 			continue
 		}
-		fmt.Fprintf(
-			h, "%x;%d;%d;%d;%d;%d;%d;%d;%d;%d;%d;",
-			output.PoolKeyHash, output.Epoch, uint64(output.OptimalReward),
+		buf = hex.AppendEncode(buf[:0], output.PoolKeyHash)
+		buf = append(buf, ';')
+		for _, value := range [...]uint64{
+			output.Epoch, uint64(output.OptimalReward),
 			uint64(output.TotalReward), uint64(output.LeaderReward),
 			uint64(output.MemberRewardTotal), uint64(output.OwnerStake),
 			uint64(output.Undistributed), uint64(output.Unspendable),
 			output.CapturedSlot, output.BoundarySlot,
-		)
-		writeTypesRatFingerprint(h, output.ApparentPerformance)
+		} {
+			buf = strconv.AppendUint(buf, value, 10)
+			buf = append(buf, ';')
+		}
+		if r := output.ApparentPerformance; r == nil || r.Rat == nil {
+			buf = append(buf, "nil;"...)
+		} else {
+			num := r.Num()
+			if num.IsInt64() {
+				buf = strconv.AppendInt(buf, num.Int64(), 10)
+			} else {
+				buf = num.Append(buf, 10)
+			}
+			if !r.IsInt() {
+				buf = append(buf, '/')
+				denom := r.Denom()
+				if denom.IsInt64() {
+					buf = strconv.AppendInt(buf, denom.Int64(), 10)
+				} else {
+					buf = denom.Append(buf, 10)
+				}
+			}
+			buf = append(buf, ';')
+		}
+		_, _ = h.Write(buf)
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }
