@@ -133,3 +133,101 @@ func TestReplaceCborRefusedWhileARollbackIsPending(t *testing.T) {
 	require.Equal(t, beforeOK, afterOK)
 	require.Equal(t, before, after)
 }
+
+func TestHasOutputsOfBatchMatchesSingle(t *testing.T) {
+	t.Parallel()
+	s, err := badgerutxo.Open(
+		t.TempDir(),
+		badgerutxo.WithMemTableSize(familyMemtable),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+
+	// Bootstrap tx 0x01 (2 outputs), tx 0x02 (1 output), tx 0x03 (1 output).
+	// Spend tx 0x02#0 and tx 0x01#0, leaving tx 0x01#1 and tx 0x03#0 live.
+	bootstrap(t, s, point(1, 0x01),
+		out(0x01, 0), out(0x01, 1), out(0x02, 0), out(0x03, 0),
+	)
+	_, err = s.Apply(point(2, 0x02), nil, []badgerutxo.Ref{
+		ref(0x01, 0), ref(0x02, 0),
+	})
+	require.NoError(t, err)
+
+	empty, err := s.HasOutputsOfBatch(nil)
+	require.NoError(t, err)
+	require.Empty(t, empty)
+
+	id := func(b byte) [32]byte {
+		return [32]byte(bytes.Repeat([]byte{b}, 32))
+	}
+	query := [][32]byte{id(0x04), id(0x02), id(0x01), id(0x03), id(0x01)}
+	batch, err := s.HasOutputsOfBatch(query)
+	require.NoError(t, err)
+
+	for _, txID := range query {
+		single, err := s.HasOutputsOf(txID[:])
+		require.NoError(t, err)
+		require.Equal(t, single, batch[txID], "mismatch for tx %x", txID[:4])
+	}
+	require.True(t, batch[id(0x01)])
+	require.False(t, batch[id(0x02)])
+	require.True(t, batch[id(0x03)])
+	require.False(t, batch[id(0x04)])
+}
+
+func BenchmarkHasOutputsOf(b *testing.B) {
+	s, err := badgerutxo.Open(
+		b.TempDir(),
+		badgerutxo.WithMemTableSize(familyMemtable),
+	)
+	require.NoError(b, err)
+	b.Cleanup(func() { _ = s.Close() })
+
+	const total = 1000
+	outs := make([]badgerutxo.Output, 0, total)
+	ids := make([][32]byte, 0, total)
+	for i := range total {
+		var txID [32]byte
+		binary.BigEndian.PutUint32(txID[:], uint32(i)) //nolint:gosec // benchmark index
+		ids = append(ids, txID)
+		if i%10 == 0 {
+			outs = append(outs, badgerutxo.Output{
+				Ref:  badgerutxo.NewRef(txID[:], 0),
+				Cbor: []byte{0x01, 0x02},
+			})
+		}
+	}
+	require.NoError(b, s.Bootstrap(point(1, 0x01), func(put func(badgerutxo.Output) error) error {
+		for _, o := range outs {
+			if err := put(o); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+
+	b.Run("Single", func(b *testing.B) {
+		for b.Loop() {
+			for i := range ids {
+				ok, err := s.HasOutputsOf(ids[i][:])
+				if err != nil {
+					b.Fatal(err)
+				}
+				_ = ok
+			}
+		}
+	})
+
+	b.Run("Batch256", func(b *testing.B) {
+		for b.Loop() {
+			for start := 0; start < len(ids); start += 256 {
+				end := min(start+256, len(ids))
+				res, err := s.HasOutputsOfBatch(ids[start:end])
+				if err != nil {
+					b.Fatal(err)
+				}
+				_ = res
+			}
+		}
+	})
+}

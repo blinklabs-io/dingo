@@ -605,8 +605,7 @@ func runMithrilSyncWithRepair(
 				})
 			}
 		case mithril.PhasePostLedger:
-			// Phase-active gauge is updated above; no additional
-			// per-phase Prometheus counter for this phase in the CLI.
+			metrics.recordPostLedgerProgress(p)
 		}
 	}
 

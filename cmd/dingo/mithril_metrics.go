@@ -130,6 +130,12 @@ type mithrilSyncMetrics struct {
 	immutablePercent      prometheus.Gauge
 	immutableBlocksPerSec prometheus.Gauge
 
+	postLedgerBlocks          prometheus.Gauge
+	postLedgerOutputsRestored prometheus.Gauge
+	postLedgerCurrentSlot     prometheus.Gauge
+	postLedgerTipSlot         prometheus.Gauge
+	postLedgerBlocksPerSec    prometheus.Gauge
+
 	// pipeline records the immutable chunk downloads, under the same names
 	// node-managed Mithril uses.
 	pipeline *mithril.PipelineMetrics
@@ -237,6 +243,26 @@ func newMithrilSyncMetrics(reg prometheus.Registerer) *mithrilSyncMetrics {
 			Name: "dingo_mithril_sync_immutable_blocks_per_second",
 			Help: "ImmutableDB block copy rate during Mithril sync.",
 		}),
+		postLedgerBlocks: factory.NewGauge(prometheus.GaugeOpts{
+			Name: "dingo_mithril_sync_post_ledger_blocks",
+			Help: "Blocks processed during post-ledger chain-bytes restoration.",
+		}),
+		postLedgerOutputsRestored: factory.NewGauge(prometheus.GaugeOpts{
+			Name: "dingo_mithril_sync_post_ledger_outputs_restored",
+			Help: "Outputs restored with producing-block CBOR during post-ledger restoration.",
+		}),
+		postLedgerCurrentSlot: factory.NewGauge(prometheus.GaugeOpts{
+			Name: "dingo_mithril_sync_post_ledger_current_slot",
+			Help: "Current slot processed during post-ledger chain-bytes restoration.",
+		}),
+		postLedgerTipSlot: factory.NewGauge(prometheus.GaugeOpts{
+			Name: "dingo_mithril_sync_post_ledger_tip_slot",
+			Help: "Target ledger-state slot for post-ledger chain-bytes restoration.",
+		}),
+		postLedgerBlocksPerSec: factory.NewGauge(prometheus.GaugeOpts{
+			Name: "dingo_mithril_sync_post_ledger_blocks_per_second",
+			Help: "Block processing rate during post-ledger chain-bytes restoration.",
+		}),
 	}
 	m.startedAt.SetToCurrentTime()
 	// The registry is this command's own and fresh, so registration cannot
@@ -341,6 +367,19 @@ func (m *mithrilSyncMetrics) recordImmutableProgress(
 	m.immutableTipSlot.Set(float64(p.TipSlot))
 	m.immutablePercent.Set(p.Percent)
 	m.immutableBlocksPerSec.Set(p.BlocksPerSecond)
+}
+
+func (m *mithrilSyncMetrics) recordPostLedgerProgress(
+	p mithril.SyncProgress,
+) {
+	if m == nil {
+		return
+	}
+	m.postLedgerBlocks.Set(float64(p.Count))
+	m.postLedgerOutputsRestored.Set(float64(p.OutputsRestored))
+	m.postLedgerCurrentSlot.Set(float64(p.CurrentSlot))
+	m.postLedgerTipSlot.Set(float64(p.TipSlot))
+	m.postLedgerBlocksPerSec.Set(p.BytesPerSecond)
 }
 
 func (m *mithrilSyncMetrics) markComplete() {

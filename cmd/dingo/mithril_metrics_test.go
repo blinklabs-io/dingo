@@ -24,6 +24,8 @@ import (
 	"time"
 
 	"github.com/blinklabs-io/dingo/internal/config"
+	"github.com/blinklabs-io/dingo/mithril"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
 
@@ -56,4 +58,47 @@ func TestMithrilMetricsUsesDedicatedLoopbackBind(t *testing.T) {
 			require.Equal(t, "127.0.0.1", actual)
 		})
 	}
+}
+
+func TestMithrilMetricsPostLedgerProgress(t *testing.T) {
+	t.Parallel()
+	reg := prometheus.NewRegistry()
+	m := newMithrilSyncMetrics(reg)
+	m.setPhaseActive(mithrilSyncPhasePostLedger, true)
+	m.recordPostLedgerProgress(mithril.SyncProgress{
+		Phase:           mithril.PhasePostLedger,
+		Active:          true,
+		Count:           123,
+		OutputsRestored: 45,
+		CurrentSlot:     6789,
+		TipSlot:         10000,
+		BytesPerSecond:  250.5,
+	})
+
+	families, err := reg.Gather()
+	require.NoError(t, err)
+	got := make(map[string]float64, len(families))
+	for _, fam := range families {
+		for _, metric := range fam.GetMetric() {
+			if fam.GetName() == "dingo_mithril_sync_phase_active" {
+				for _, lp := range metric.GetLabel() {
+					if lp.GetName() == "phase" &&
+						lp.GetValue() == mithrilSyncPhasePostLedger {
+						got[fam.GetName()] = metric.GetGauge().GetValue()
+					}
+				}
+				continue
+			}
+			if metric.GetGauge() != nil {
+				got[fam.GetName()] = metric.GetGauge().GetValue()
+			}
+		}
+	}
+
+	require.Equal(t, 1.0, got["dingo_mithril_sync_phase_active"])
+	require.Equal(t, 123.0, got["dingo_mithril_sync_post_ledger_blocks"])
+	require.Equal(t, 45.0, got["dingo_mithril_sync_post_ledger_outputs_restored"])
+	require.Equal(t, 6789.0, got["dingo_mithril_sync_post_ledger_current_slot"])
+	require.Equal(t, 10000.0, got["dingo_mithril_sync_post_ledger_tip_slot"])
+	require.Equal(t, 250.5, got["dingo_mithril_sync_post_ledger_blocks_per_second"])
 }

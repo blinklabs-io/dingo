@@ -20,8 +20,10 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"strconv"
+	"time"
 
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/immutable"
@@ -43,20 +45,42 @@ type chainBytesRestorer interface {
 	) (int, error)
 }
 
+// chainBytesBatchRestorer is an optional extension of chainBytesRestorer that
+// restores producing-block CBOR across a bounded batch of blocks, allowing
+// batched live-UTxO lookups while still reporting per-block progress.
+type chainBytesBatchRestorer interface {
+	chainBytesRestorer
+	RestoreChainBytesBatch(
+		blocks []immutable.Block,
+		onBlock func(slot uint64, restored int) error,
+	) error
+}
+
+// chainBytesBatchSize bounds how many blocks are buffered for batched UTxO
+// existence checks at once.
+const chainBytesBatchSize = 256
+
 // chainBytesFill puts the producing block's bytes in place of the import's
 // re-encoding for every imported output still live, one block at a time. It
 // must run after every import: a resumed import loads the whole UTxO set
 // again, re-encoded, so a fill never carries progress across a resume.
 type chainBytesFill struct {
-	set     chainBytesRestorer
-	emit    func(SyncProgress)
-	blocks  int
-	outputs int
+	set        chainBytesRestorer
+	batchSet   chainBytesBatchRestorer
+	emit       func(SyncProgress)
+	logger     *slog.Logger
+	ledgerSlot uint64
+	startedAt  time.Time
+	lastLogAt  time.Time
+	lastSlot   uint64
+	blocks     int
+	outputs    int
 }
 
 func newChainBytesFill(
 	set any,
 	emit func(SyncProgress),
+	logger *slog.Logger,
 ) (*chainBytesFill, error) {
 	r, ok := set.(chainBytesRestorer)
 	if !ok {
@@ -64,7 +88,56 @@ func newChainBytesFill(
 			"the live UTxO set cannot take imported outputs' chain bytes",
 		)
 	}
-	return &chainBytesFill{set: r, emit: emit}, nil
+	br, _ := set.(chainBytesBatchRestorer)
+	if emit == nil {
+		emit = func(SyncProgress) {}
+	}
+	return &chainBytesFill{
+		set:      r,
+		batchSet: br,
+		emit:     emit,
+		logger:   logger,
+	}, nil
+}
+
+func blocksPerSecond(blocks int, elapsed time.Duration) float64 {
+	if blocks <= 0 || elapsed <= 0 {
+		return 0
+	}
+	return float64(blocks) / elapsed.Seconds()
+}
+
+func (f *chainBytesFill) recordBlock(slot uint64, restored int) {
+	f.blocks++
+	f.outputs += restored
+	f.lastSlot = slot
+	now := time.Now()
+	elapsed := now.Sub(f.startedAt)
+	rate := blocksPerSecond(f.blocks, elapsed)
+	f.emit(SyncProgress{
+		Phase:           PhasePostLedger,
+		Active:          true,
+		Count:           f.blocks,
+		OutputsRestored: f.outputs,
+		CurrentSlot:     slot,
+		TipSlot:         f.ledgerSlot,
+		BytesPerSecond:  rate,
+		Elapsed:         elapsed,
+		Description:     "chain bytes",
+	})
+	if f.logger != nil && now.Sub(f.lastLogAt) >= 10*time.Second {
+		f.lastLogAt = now
+		f.logger.Info(
+			"mithril: chain bytes restoration progress",
+			"component", "mithril",
+			"blocks_processed", f.blocks,
+			"outputs_restored", f.outputs,
+			"current_slot", slot,
+			"target_slot", f.ledgerSlot,
+			"blocks_per_second", math.Round(rate*10)/10,
+			"elapsed", elapsed.Round(time.Second),
+		)
+	}
 }
 
 func (f *chainBytesFill) block(
@@ -77,20 +150,36 @@ func (f *chainBytesFill) block(
 	if err != nil {
 		return err
 	}
-	f.blocks++
-	f.outputs += n
-	f.emit(SyncProgress{
-		Phase:       PhasePostLedger,
-		Active:      true,
-		Count:       f.blocks,
-		CurrentSlot: slot,
-		Description: "chain bytes",
-	})
+	f.recordBlock(slot, n)
 	return nil
 }
 
-func (f *chainBytesFill) immutableBlocks(blocks []immutable.Block) error {
+func (f *chainBytesFill) immutableBlocks(
+	ctx context.Context,
+	blocks []immutable.Block,
+) error {
+	if f.batchSet != nil {
+		for start := 0; start < len(blocks); start += chainBytesBatchSize {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			end := min(start+chainBytesBatchSize, len(blocks))
+			if err := f.batchSet.RestoreChainBytesBatch(
+				blocks[start:end],
+				func(slot uint64, restored int) error {
+					f.recordBlock(slot, restored)
+					return ctx.Err()
+				},
+			); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	for i := range blocks {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		b := &blocks[i]
 		if err := f.block(b.Type, b.Slot, b.Hash, b.Cbor); err != nil {
 			return fmt.Errorf("block at slot %d: %w", b.Slot, err)
@@ -308,8 +397,36 @@ func (f *chainBytesFill) run(
 	ledgerSlot uint64,
 	source certifiedSource,
 ) error {
-	f.emit(SyncProgress{Phase: PhasePostLedger, Active: true})
-	defer f.emit(SyncProgress{Phase: PhasePostLedger, Active: false})
+	f.ledgerSlot = ledgerSlot
+	f.startedAt = time.Now()
+	f.lastLogAt = f.startedAt
+	if f.logger != nil {
+		f.logger.Info(
+			"mithril: restoring imported outputs' chain bytes",
+			"component", "mithril",
+			"target_slot", ledgerSlot,
+		)
+	}
+	f.emit(SyncProgress{
+		Phase:       PhasePostLedger,
+		Active:      true,
+		TipSlot:     ledgerSlot,
+		Description: "chain bytes",
+	})
+	defer func() {
+		elapsed := time.Since(f.startedAt)
+		f.emit(SyncProgress{
+			Phase:           PhasePostLedger,
+			Active:          false,
+			Count:           f.blocks,
+			OutputsRestored: f.outputs,
+			CurrentSlot:     f.lastSlot,
+			TipSlot:         f.ledgerSlot,
+			BytesPerSecond:  blocksPerSecond(f.blocks, elapsed),
+			Elapsed:         elapsed,
+			Description:     "chain bytes",
+		})
+	}()
 	floor, startIndex, held, err := storedFloor(ctx, db, source != nil)
 	if err != nil {
 		return err
@@ -337,7 +454,9 @@ func (f *chainBytesFill) run(
 		return fmt.Errorf("opening certified immutable files: %w", err)
 	}
 	defer src.close()
-	return src.blocksBelow(ctx, bound, f.immutableBlocks)
+	return src.blocksBelow(ctx, bound, func(blocks []immutable.Block) error {
+		return f.immutableBlocks(ctx, blocks)
+	})
 }
 
 // storedFloor returns the slot below which db holds no block body: the
@@ -418,6 +537,24 @@ func (f *chainBytesFill) storedBlocks(
 	}
 	defer iter.Close()
 	var expiredBelow uint64
+	var batch []immutable.Block
+	if f.batchSet != nil {
+		batch = make([]immutable.Block, 0, chainBytesBatchSize)
+	}
+	flush := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		err := f.batchSet.RestoreChainBytesBatch(
+			batch,
+			func(slot uint64, restored int) error {
+				f.recordBlock(slot, restored)
+				return ctx.Err()
+			},
+		)
+		batch = batch[:0]
+		return err
+	}
 	for {
 		next, err := iter.NextRaw()
 		if expired, ok := errors.AsType[*types.HistoryExpiredError](
@@ -434,7 +571,24 @@ func (f *chainBytesFill) storedBlocks(
 			return 0, fmt.Errorf("reading stored blocks: %w", err)
 		}
 		if next == nil || next.Slot > throughSlot {
+			if err := flush(); err != nil {
+				return 0, err
+			}
 			return expiredBelow, nil
+		}
+		if f.batchSet != nil {
+			batch = append(batch, immutable.Block{
+				Type: next.BlockType,
+				Slot: next.Slot,
+				Hash: next.Hash,
+				Cbor: next.Cbor,
+			})
+			if len(batch) >= chainBytesBatchSize {
+				if err := flush(); err != nil {
+					return 0, err
+				}
+			}
+			continue
 		}
 		if err := f.block(
 			next.BlockType, next.Slot, next.Hash, next.Cbor,
@@ -455,7 +609,7 @@ func restoreImportedChainBytes(
 	emit func(SyncProgress),
 	logger *slog.Logger,
 ) error {
-	fill, err := newChainBytesFill(set, emit)
+	fill, err := newChainBytesFill(set, emit, logger)
 	if err != nil {
 		return err
 	}
@@ -467,11 +621,19 @@ func restoreImportedChainBytes(
 }
 
 func (f *chainBytesFill) log(logger *slog.Logger) {
+	if logger == nil {
+		return
+	}
+	elapsed := time.Since(f.startedAt)
+	rate := blocksPerSecond(f.blocks, elapsed)
 	logger.Info(
 		"mithril: imported outputs hold their bytes on chain",
 		"component", "mithril",
 		"blocks_read", f.blocks,
 		"outputs_replaced", f.outputs,
+		"target_slot", f.ledgerSlot,
+		"blocks_per_second", math.Round(rate*10)/10,
+		"elapsed", elapsed.Round(time.Second),
 	)
 }
 

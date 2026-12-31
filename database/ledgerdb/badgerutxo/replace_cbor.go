@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/dgraph-io/badger/v4"
 )
@@ -39,6 +40,43 @@ func (s *Store) HasOutputsOf(txID []byte) (bool, error) {
 		return nil
 	})
 	return found, err
+}
+
+// HasOutputsOfBatch reports, for each transaction ID in txIDs, whether any
+// output of that transaction is live.
+func (s *Store) HasOutputsOfBatch(txIDs [][32]byte) (map[[32]byte]bool, error) {
+	if len(txIDs) == 0 {
+		return nil, nil
+	}
+	sorted := slices.Clone(txIDs)
+	slices.SortFunc(sorted, func(a, b [32]byte) int {
+		return bytes.Compare(a[:], b[:])
+	})
+	live := make(map[[32]byte]bool)
+	err := s.view(func(txn *badger.Txn) error {
+		it := txn.NewIterator(badger.IteratorOptions{Prefix: []byte{UTxOTag}})
+		defer it.Close()
+		var key [1 + hashLen]byte
+		key[0] = UTxOTag
+		for i, txID := range sorted {
+			if i > 0 && txID == sorted[i-1] {
+				continue
+			}
+			copy(key[1:], txID[:])
+			it.Seek(key[:])
+			if it.Valid() {
+				k := it.Item().Key()
+				if len(k) >= len(key) && bytes.Equal(k[:len(key)], key[:]) {
+					live[txID] = true
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return live, nil
 }
 
 // ReplaceCbor gives each live output among outputs the CBOR it carries, and
