@@ -1549,37 +1549,7 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 		}
 	}
 	if c.Mithril.Enabled && effectiveMode.RequiresListeners() {
-		if c.Mithril.BatchChunks < 1 {
-			errs = append(errs, fmt.Errorf(
-				"invalid mithril.batchChunks %d: must be at least 1",
-				c.Mithril.BatchChunks,
-			))
-		}
-		if c.Mithril.WindowChunks < c.Mithril.BatchChunks {
-			errs = append(errs, fmt.Errorf(
-				"invalid mithril.windowChunks %d: must be at least "+
-					"mithril.batchChunks (%d)",
-				c.Mithril.WindowChunks, c.Mithril.BatchChunks,
-			))
-		}
-		if c.Mithril.DownloadWorkers < 1 {
-			errs = append(errs, fmt.Errorf(
-				"invalid mithril.downloadWorkers %d: must be at least 1",
-				c.Mithril.DownloadWorkers,
-			))
-		}
-		if c.Mithril.CheckInterval <= 0 {
-			errs = append(errs, fmt.Errorf(
-				"invalid mithril.checkInterval %s: must be positive",
-				c.Mithril.CheckInterval,
-			))
-		}
-		if c.Mithril.RetryBackoff <= 0 {
-			errs = append(errs, fmt.Errorf(
-				"invalid mithril.retryBackoff %s: must be positive",
-				c.Mithril.RetryBackoff,
-			))
-		}
+		errs = append(errs, c.Mithril.ValidateNodeManaged()...)
 	}
 	if c.Mithril.DownloadMaxBytes < 0 {
 		errs = append(errs, fmt.Errorf(
@@ -2219,4 +2189,42 @@ func backupProviderName(provider string) string {
 		return name
 	}
 	return provider
+}
+
+// ValidateNodeManaged checks the settings node-managed Mithril sync reads
+// while the node runs.
+func (m MithrilConfig) ValidateNodeManaged() []error {
+	var errs []error
+	if m.BatchChunks < 1 {
+		errs = append(errs, fmt.Errorf(
+			"invalid mithril.batchChunks %d: must be at least 1",
+			m.BatchChunks,
+		))
+	}
+	if m.WindowChunks < m.BatchChunks {
+		errs = append(errs, fmt.Errorf(
+			"invalid mithril.windowChunks %d: must be at least "+
+				"mithril.batchChunks (%d)",
+			m.WindowChunks, m.BatchChunks,
+		))
+	}
+	if m.DownloadWorkers < 1 {
+		errs = append(errs, fmt.Errorf(
+			"invalid mithril.downloadWorkers %d: must be at least 1",
+			m.DownloadWorkers,
+		))
+	}
+	if m.CheckInterval <= 0 {
+		errs = append(errs, fmt.Errorf(
+			"invalid mithril.checkInterval %s: must be positive",
+			m.CheckInterval,
+		))
+	}
+	if m.RetryBackoff <= 0 {
+		errs = append(errs, fmt.Errorf(
+			"invalid mithril.retryBackoff %s: must be positive",
+			m.RetryBackoff,
+		))
+	}
+	return errs
 }
