@@ -122,11 +122,9 @@ func TestBoundaryAutoVoteUsesRegistrationByEra(t *testing.T) {
 			seedAutoVoteReregistration(
 				t, db, pool, 10, autoVoteEpochLength+50, tc.drepType,
 			)
-			mgr := NewManager(
-				dbadapter.New(db),
-				event.NewEventBus(nil, nil),
-				nil,
-			)
+			bus := event.NewEventBus(nil, nil)
+			t.Cleanup(bus.Close)
+			mgr := NewManager(dbadapter.New(db), bus, nil)
 			for i, want := range tc.want {
 				newEpoch := uint64(i) + 2
 				boundary := newEpoch * autoVoteEpochLength
@@ -202,7 +200,9 @@ func TestDijkstraSeedCaptureResolvesImportedPool(t *testing.T) {
 		StakingKey: account, AddedSlot: slot, Active: true,
 		DrepType: models.DrepTypeAlwaysAbstain,
 	}))
-	mgr := NewManager(dbadapter.New(db), event.NewEventBus(nil, nil), nil)
+	bus := event.NewEventBus(nil, nil)
+	t.Cleanup(bus.Close)
+	mgr := NewManager(dbadapter.New(db), bus, nil)
 	distribution, err := mgr.calculateSnapshotDistribution(ctx, slot, 0, 0)
 	require.NoError(t, err)
 	require.NoError(t, mgr.saveSnapshot(

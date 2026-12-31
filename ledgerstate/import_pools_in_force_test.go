@@ -441,10 +441,12 @@ func requireInForceVote(
 	want uint8,
 ) {
 	t.Helper()
+	bus := event.NewEventBus(nil, nil)
+	t.Cleanup(bus.Close)
 	txn := ldb.Begin(t.Context(), true)
 	defer txn.Release()
 	rows, err := snapshot.NewManager(
-		ldb, event.NewEventBus(nil, nil), nil,
+		ldb, bus, nil,
 	).ValidationBoundarySPOStakeRows(t.Context(), txn,
 		event.EpochTransitionEvent{
 			PreviousEpoch: inForceEpoch, NewEpoch: inForceEpoch + 1,
