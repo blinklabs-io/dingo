@@ -345,7 +345,7 @@ func (b *Backfill) resolveEpochPParams(
 	// wrote with governance-enacted changes derivation cannot reproduce, is
 	// kept rather than derived again; GetPParams prefers the newest row.
 	stored, hasStored, err := b.storedEpochPParams(
-		ep.EpochId, ep.EraId, txn,
+		ctx, ep.EpochId, ep.EraId, txn,
 	)
 	if err != nil {
 		return fmt.Errorf("reading stored pparams: %w", err)
@@ -419,6 +419,7 @@ func (b *Backfill) storeEpochPParams(
 // storedEpochPParams returns the protocol parameters recorded for exactly
 // epochID, if any.
 func (b *Backfill) storedEpochPParams(
+	ctx context.Context,
 	epochID uint64,
 	eraID uint,
 	txn *database.Txn,
@@ -439,7 +440,14 @@ func (b *Backfill) storedEpochPParams(
 	if err != nil {
 		return nil, false, fmt.Errorf("decoding stored pparams: %w", err)
 	}
-	pp, err = eras.RehydratePersistedPParams(b.nodeCfg, pp)
+	pp, err = governance.RehydratePersistedPParams(
+		ctx,
+		dbadapter.New(b.db),
+		dbadapter.Txn(txn),
+		b.nodeCfg,
+		epochID,
+		pp,
+	)
 	if err != nil {
 		return nil, false, fmt.Errorf("restoring stored pparams: %w", err)
 	}

@@ -181,7 +181,7 @@ func (e *Engine) applyStakeRewardUpdate(ctx context.Context,
 			ctx, txn, newEpoch, boundarySlot,
 		)
 	}
-	app, ok, err := e.byronBasisStakeRewardApplication(txn, newEpoch)
+	app, ok, err := e.byronBasisStakeRewardApplication(ctx, txn, newEpoch)
 	if err != nil {
 		return err
 	}
@@ -269,6 +269,7 @@ func (e *Engine) byronBasisRound(
 // performance epoch, and the second a Byron snapshot epoch. It reports false
 // for every other round.
 func (e *Engine) byronBasisStakeRewardApplication(
+	ctx context.Context,
 	txn ledgerdb.Txn,
 	newEpoch uint64,
 ) (*StakeRewardApplication, bool, error) {
@@ -280,10 +281,11 @@ func (e *Engine) byronBasisStakeRewardApplication(
 	}
 	switch {
 	case byronPerformance:
-		app, err := e.firstShelleyStakeRewardApplication(txn, newEpoch)
+		app, err := e.firstShelleyStakeRewardApplication(ctx, txn, newEpoch)
 		return app, err == nil, err
 	case byronSnapshot:
 		app, err := e.byronSnapshotStakeRewardApplication(
+			ctx,
 			txn, newEpoch, epochs,
 		)
 		return app, err == nil, err
@@ -299,16 +301,20 @@ func (e *Engine) byronBasisStakeRewardApplication(
 // Parameters come from the first Shelley epoch, the one whose prevPParams the
 // update was built under.
 func (e *Engine) firstShelleyStakeRewardApplication(
+	ctx context.Context,
 	txn ledgerdb.Txn,
 	newEpoch uint64,
 ) (*StakeRewardApplication, error) {
 	firstShelley := newEpoch - 1
-	return e.emptySnapshotStakeRewardApplication(txn, newEpoch, StakeRewardEpochs{
-		Snapshot:    firstShelley,
-		Performance: firstShelley,
-		Pots:        firstShelley,
-		Bootstrap:   true,
-	}, false)
+	return e.emptySnapshotStakeRewardApplication(
+		ctx, txn, newEpoch,
+		StakeRewardEpochs{
+			Snapshot:    firstShelley,
+			Performance: firstShelley,
+			Pots:        firstShelley,
+			Bootstrap:   true,
+		}, false,
+	)
 }
 
 // byronSnapshotStakeRewardApplication builds the round of the boundary into
@@ -318,12 +324,15 @@ func (e *Engine) firstShelleyStakeRewardApplication(
 // snapshot when this round is calculated, so it distributes nothing to pools.
 // Its performance and pots epochs are Shelley ones and are read as usual.
 func (e *Engine) byronSnapshotStakeRewardApplication(
+	ctx context.Context,
 	txn ledgerdb.Txn,
 	newEpoch uint64,
 	epochs StakeRewardEpochs,
 ) (*StakeRewardApplication, error) {
 	epochs.Bootstrap = true
-	return e.emptySnapshotStakeRewardApplication(txn, newEpoch, epochs, true)
+	return e.emptySnapshotStakeRewardApplication(
+		ctx, txn, newEpoch, epochs, true,
+	)
 }
 
 // emptySnapshotStakeRewardApplication calculates a round with an empty stake
@@ -334,6 +343,7 @@ func (e *Engine) byronSnapshotStakeRewardApplication(
 // much of the reserves expands. Without it the performance epoch is Byron and
 // has none.
 func (e *Engine) emptySnapshotStakeRewardApplication(
+	ctx context.Context,
 	txn ledgerdb.Txn,
 	newEpoch uint64,
 	epochs StakeRewardEpochs,
@@ -356,6 +366,7 @@ func (e *Engine) emptySnapshotStakeRewardApplication(
 		)
 	}
 	pparams, params, err := e.RewardParameters(
+		ctx,
 		txn, epochs.Performance, epochs.Pots, pots,
 	)
 	if err != nil {
@@ -525,6 +536,7 @@ func (e *Engine) chunkedStakeRewardApplication(
 		return nil, false, err
 	}
 	pparams, _, err := e.RewardParameters(
+		ctx,
 		txn, round.Epochs.Performance, round.Epochs.Pots, round.Pots,
 	)
 	if err != nil {
@@ -1097,6 +1109,7 @@ func (e *Engine) CalculateStakeRewardApplication(
 	}
 
 	pparams, params, err := e.RewardParameters(
+		ctx,
 		txn,
 		performanceEpoch,
 		potsEpoch,
@@ -1783,6 +1796,7 @@ func (e *Engine) PrecomputedStakeRewardApplication(
 		return nil, false, nil
 	}
 	pparams, params, err := e.RewardParameters(
+		ctx,
 		txn,
 		epochs.Performance,
 		epochs.Pots,
@@ -4038,6 +4052,7 @@ func ApplyPoolMinimaPParams(
 var ErrRewardParametersMissing = errors.New("reward parameters missing")
 
 func (e *Engine) RewardParameters(
+	ctx context.Context,
 	txn ledgerdb.Txn,
 	performanceEpoch uint64,
 	calculationEpoch uint64,
@@ -4067,6 +4082,7 @@ func (e *Engine) RewardParameters(
 		)
 	}
 	performancePParams, err := e.loadPersistedRewardProtocolParameters(
+		ctx,
 		performanceEpoch,
 		*performanceEraDesc,
 		txn,
@@ -4158,6 +4174,7 @@ func (e *Engine) RewardParameters(
 	if calculationEraDesc.Id == eras.DijkstraEraDesc.Id &&
 		performanceEraDesc.Id != eras.DijkstraEraDesc.Id {
 		pledgeLeveragePParams, err = e.loadPersistedRewardProtocolParameters(
+			ctx,
 			calculationEpoch, *calculationEraDesc, txn,
 		)
 		if err != nil {
@@ -5158,12 +5175,13 @@ func ApplyPledgeLeveragePParams(
 // parameters through the era decoder so persisted values follow the ledger's
 // validation rules for that era.
 func (e *Engine) loadPersistedRewardProtocolParameters(
+	ctx context.Context,
 	epoch uint64,
 	era eras.EraDesc,
 	txn ledgerdb.Txn,
 ) (lcommon.ProtocolParameters, error) {
 	return e.loadPersistedProtocolParametersWith(
-		epoch, era, era.DecodePParamsFunc, txn,
+		ctx, epoch, era, era.DecodePParamsFunc, txn,
 	)
 }
 

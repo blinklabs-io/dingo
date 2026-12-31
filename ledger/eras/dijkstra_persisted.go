@@ -35,9 +35,15 @@ import (
 // entered Dijkstra without a Dijkstra genesis also gets the other parameters
 // that genesis introduces; see restoreDijkstraGenesisParams. Parameters of any
 // other era are returned unchanged. The stored row is never rewritten.
+//
+// enacted returns, in enactment order, the updates governance enacted in the
+// Dijkstra rows up to and including this one. It is called only for a row
+// written without a genesis, and nil means there are none. Readers of a store
+// use governance.RehydratePersistedPParams, which supplies it.
 func RehydratePersistedPParams(
 	cfg *cardano.CardanoNodeConfig,
 	pparams lcommon.ProtocolParameters,
+	enacted func() ([]gdijkstra.DijkstraProtocolParameterUpdate, error),
 ) (lcommon.ProtocolParameters, error) {
 	dijkstraPParams, ok := pparams.(*gdijkstra.DijkstraProtocolParameters)
 	if !ok || dijkstraPParams == nil {
@@ -46,7 +52,7 @@ func RehydratePersistedPParams(
 	if cfg != nil {
 		if genesis := cfg.DijkstraGenesis(); genesis != nil {
 			if err := restoreDijkstraGenesisParams(
-				dijkstraPParams, genesis,
+				dijkstraPParams, genesis, enacted,
 			); err != nil {
 				return nil, fmt.Errorf(
 					"restore Dijkstra genesis parameters: %w", err,
@@ -88,19 +94,23 @@ func RehydratePersistedPParams(
 // every later row is derived from that one.
 //
 // A zero is a value governance can enact, so it does not show that a parameter
-// is missing. An unset leiosQuorumStakeThreshold does: the parameter is not
-// nullable and an update can only set it. In a row marked that way, a parameter
-// that no longer holds its genesis-less value was enacted and is kept.
+// is missing. An unset leiosQuorumStakeThreshold shows that the row took no
+// genesis: the parameter is not nullable and an update can only set it. In a
+// row marked that way, a parameter that no longer holds its genesis-less value
+// was enacted and is kept. One that does hold it was either never set or
+// enacted to that same value, which the row cannot tell apart, so it takes the
+// value the enacted updates give when applied to the genesis.
 func restoreDijkstraGenesisParams(
 	p *gdijkstra.DijkstraProtocolParameters,
 	genesis *gdijkstra.DijkstraGenesis,
+	enacted func() ([]gdijkstra.DijkstraProtocolParameterUpdate, error),
 ) error {
 	if !ratUnset(p.LeiosQuorumStakeThreshold) ||
 		genesis.LeiosQuorumStakeThreshold == nil {
 		return nil
 	}
-	// unset holds what a row written without a genesis decodes to, and from
-	// what it would have held.
+	// unset holds what a row written without a genesis and never updated
+	// decodes to, and from what this row would have held with one.
 	var unset, from gdijkstra.DijkstraProtocolParameters
 	if err := unset.UpdateFromGenesis(&gdijkstra.DijkstraGenesis{}); err != nil {
 		return err
@@ -110,6 +120,17 @@ func restoreDijkstraGenesisParams(
 	}
 	applyDijkstraRefScriptDefaults(&unset)
 	applyDijkstraRefScriptDefaults(&from)
+	if enacted != nil {
+		updates, err := enacted()
+		if err != nil {
+			return fmt.Errorf("read enacted parameter updates: %w", err)
+		}
+		for _, update := range updates {
+			if _, err := PParamsUpdateDijkstra(&from, update); err != nil {
+				return fmt.Errorf("apply enacted parameter update: %w", err)
+			}
+		}
+	}
 
 	restore(
 		&p.MaxRefScriptSizePerBlock,

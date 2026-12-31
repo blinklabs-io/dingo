@@ -24,12 +24,12 @@ import (
 
 	"github.com/blinklabs-io/dingo/chainselection"
 	"github.com/blinklabs-io/dingo/config/cardano"
-	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/database/ledgerdb/dbadapter"
 	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/ledger"
-	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/dingo/ledger/forging"
+	"github.com/blinklabs-io/dingo/ledger/governance"
 	"github.com/blinklabs-io/dingo/ledger/leios"
 	ouroborosPkg "github.com/blinklabs-io/dingo/ouroboros"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -200,7 +200,10 @@ func (a *leiosCommitteeParamsAdapter) dijkstraPParams(
 		}
 	}()
 	return leiosDijkstraPParamsForEpoch(
-		db, a.ledgerState.CardanoNodeConfig(), epoch, txn,
+		a.ledgerState.LedgerDB(),
+		a.ledgerState.CardanoNodeConfig(),
+		epoch,
+		dbadapter.Txn(txn),
 	)
 }
 
@@ -240,18 +243,19 @@ func leiosVotingPeriodsFromPParams(
 // epoch, completed from nodeCfg's Dijkstra genesis as every other reader of a
 // stored row does.
 func leiosDijkstraPParamsForEpoch(
-	db *database.Database,
+	db ledgerdb.LedgerDB,
 	nodeCfg *cardano.CardanoNodeConfig,
 	epoch uint64,
-	txn *database.Txn,
+	txn ledgerdb.Txn,
 ) (*gdijkstra.DijkstraProtocolParameters, error) {
 	decode := func(raw []byte) (lcommon.ProtocolParameters, error) {
 		var decoded gdijkstra.DijkstraProtocolParameters
 		if err := decoded.UnmarshalCBOR(raw); err != nil {
 			return nil, err
 		}
-		return eras.RehydratePersistedPParams(nodeCfg, &decoded)
+		return &decoded, nil
 	}
+	rowEpoch := epoch
 	pparams, err := db.GetPParams(
 		epoch,
 		uint(gdijkstra.EraIdDijkstra),
@@ -294,6 +298,17 @@ func leiosDijkstraPParamsForEpoch(
 			)
 		}
 		pparams = decoded
+		rowEpoch = rows[0].Epoch
+	}
+	pparams, err = governance.RehydratePersistedPParams(
+		context.Background(), db, txn, nodeCfg, rowEpoch, pparams,
+	)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"restore Dijkstra parameters for Leios epoch %d: %w",
+			epoch,
+			err,
+		)
 	}
 	dijkstraPParams, ok := pparams.(*gdijkstra.DijkstraProtocolParameters)
 	if !ok || dijkstraPParams == nil {

@@ -1140,7 +1140,9 @@ func TestStoredEpochPParamsIgnoresEraWithoutDecoder(t *testing.T) {
 	db := newIndexerTestDB(t)
 	require.NoError(t, db.SetPParams([]byte{0x80}, 0, 0, eras.ByronEraDesc.Id, nil))
 	bf := NewBackfill(db, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	pp, ok, err := bf.storedEpochPParams(0, eras.ByronEraDesc.Id, nil)
+	pp, ok, err := bf.storedEpochPParams(
+		t.Context(), 0, eras.ByronEraDesc.Id, nil,
+	)
 	require.NoError(t, err)
 	assert.False(t, ok)
 	assert.Nil(t, pp)
@@ -1411,7 +1413,9 @@ func TestStoredEpochPParamsRestoresGenesisV4CostModel(t *testing.T) {
 	db := newIndexerTestDB(t)
 	require.NoError(t, db.SetPParams(raw, 7*86400, 7, eras.DijkstraEraDesc.Id, nil))
 	bf := NewBackfill(db, cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	pp, ok, err := bf.storedEpochPParams(7, eras.DijkstraEraDesc.Id, nil)
+	pp, ok, err := bf.storedEpochPParams(
+		t.Context(), 7, eras.DijkstraEraDesc.Id, nil,
+	)
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.Equal(

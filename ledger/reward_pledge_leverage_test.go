@@ -179,6 +179,7 @@ func TestRewardParametersPledgeLeverageSource(t *testing.T) {
 			txn := db.Transaction(context.Background(), false)
 			defer func() { _ = txn.Rollback() }()
 			_, params, err := ls.engine().RewardParameters(
+				t.Context(),
 				txn, 2, 3, &models.RewardAdaPots{Reserves: 100_000_000},
 			)
 			require.NoError(t, err)

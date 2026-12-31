@@ -1020,7 +1020,9 @@ func (a *NodeAdapter) EpochProtocolParams(
 	if a.ledgerState != nil {
 		nodeCfg = a.ledgerState.CardanoNodeConfig()
 	}
-	pparams, err = eras.RehydratePersistedPParams(nodeCfg, pparams)
+	pparams, err = governance.RehydratePersistedPParams(
+		ctx, dbadapter.New(db), dbadapter.Txn(txn), nodeCfg, epoch, pparams,
+	)
 	if err != nil {
 		return ProtocolParamsInfo{}, fmt.Errorf(
 			"restore protocol parameters for epoch %d: %w",

@@ -60,7 +60,7 @@ func TestDeriverCurrentPParamsRestoresGenesisV4CostModel(t *testing.T) {
 
 	txn := db.Transaction(t.Context(), false)
 	t.Cleanup(txn.Release)
-	got, err := d.currentPParams(txn, models.Epoch{
+	got, err := d.currentPParams(t.Context(), txn, models.Epoch{
 		EpochId: 7, EraId: eras.DijkstraEraDesc.Id,
 	})
 	require.NoError(t, err)
