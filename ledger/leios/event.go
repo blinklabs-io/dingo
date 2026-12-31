@@ -15,6 +15,8 @@
 package leios
 
 import (
+	"time"
+
 	"github.com/blinklabs-io/dingo/event"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 )
@@ -38,6 +40,8 @@ const VoteReceivedEventType event.EventType = "leios.vote_received"
 
 type VoteEmittedEvent struct {
 	Vote lcommon.LeiosPrototypeVote
+	// RelayUntil is when the vote may no longer be sent to a peer.
+	RelayUntil time.Time
 }
 
 // VoteReceivedEvent carries a newly accepted peer vote and the connection
@@ -46,6 +50,9 @@ type VoteEmittedEvent struct {
 type VoteReceivedEvent struct {
 	Vote          lcommon.LeiosPrototypeVote
 	OriginConnKey string
+	// RelayUntil is when the vote may no longer be sent to a peer, or zero
+	// when the manager has no vote timing configured.
+	RelayUntil time.Time
 }
 
 // EbQuorumEvent carries the certificate built when an endorser block

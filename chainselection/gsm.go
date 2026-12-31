@@ -160,17 +160,36 @@ func (cs *ChainSelector) appliedLocalTipLocked() (ochainsync.Tip, bool) {
 // from: the node's ChainSync connections, observers included, and every
 // connection the selector tracks.
 func (cs *ChainSelector) gsmConnectionsLocked() []ouroboros.ConnectionId {
-	seen := make(map[ouroboros.ConnectionId]struct{})
+	var seen map[ouroboros.ConnectionId]struct{}
 	var conns []ouroboros.ConnectionId
 	add := func(connId ouroboros.ConnectionId) {
-		if _, ok := seen[connId]; ok {
-			return
+		if seen == nil {
+			if slices.Contains(conns, connId) {
+				return
+			}
+		} else {
+			if _, ok := seen[connId]; ok {
+				return
+			}
 		}
 		if cs.config.ConnectionLive != nil &&
 			!cs.config.ConnectionLive(connId) {
 			return
 		}
-		seen[connId] = struct{}{}
+		if seen != nil {
+			seen[connId] = struct{}{}
+		} else if len(conns) == 16 {
+			seen = make(map[ouroboros.ConnectionId]struct{}, max(
+				17,
+				len(cs.peerTips),
+				len(cs.deliveredPeerTips),
+				len(cs.awaiting),
+			))
+			for _, existing := range conns {
+				seen[existing] = struct{}{}
+			}
+			seen[connId] = struct{}{}
+		}
 		conns = append(conns, connId)
 	}
 	if cs.config.ChainSyncConnections != nil {
@@ -197,7 +216,9 @@ func (cs *ChainSelector) gsmConnectionsLocked() []ouroboros.ConnectionId {
 func (cs *ChainSelector) gsmSnapshotLocked() gsmSnapshot {
 	snap := gsmSnapshot{now: time.Now(), cutoff: cs.historicityCutoffLocked()}
 	snap.localTip, snap.localTipKnown = cs.appliedLocalTipLocked()
-	for _, connId := range cs.gsmConnectionsLocked() {
+	conns := cs.gsmConnectionsLocked()
+	snap.peers = make([]gsmPeer, 0, len(conns))
+	for _, connId := range conns {
 		peer := gsmPeer{
 			connId:       connId,
 			pendingCount: len(cs.pendingPeerTips[connId]),

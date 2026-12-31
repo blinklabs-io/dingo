@@ -197,6 +197,8 @@ A body callback joins its native record by source, `peer.session` and
 `write.attempt` distinguishes attempts that fail before receiving a request ID.
 Fork candidate `validation_error` denotes a failed validation procedure, which
 may include storage errors; it does not by itself establish block invalidity.
+`deferred` denotes a candidate left unvalidated because the ledger had not yet
+applied its ancestor.
 `request.block_index` is an ordinal, not a slot difference. Compressed-body
 records share their frame's receipt time and carry `receive.frame_id` and
 `receive.frame_index`. Frame `handling_started` isolates queue waiting;

@@ -28,6 +28,7 @@ import (
 	"github.com/blinklabs-io/dingo/database/ledgerdb/dbadapter"
 	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/ledger"
+	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/dingo/ledger/forging"
 	"github.com/blinklabs-io/dingo/ledger/leios"
 	ouroborosPkg "github.com/blinklabs-io/dingo/ouroboros"
@@ -198,7 +199,9 @@ func (a *leiosCommitteeParamsAdapter) dijkstraPParams(
 			)
 		}
 	}()
-	return leiosDijkstraPParamsForEpoch(db, epoch, txn)
+	return leiosDijkstraPParamsForEpoch(
+		db, a.ledgerState.CardanoNodeConfig(), epoch, txn,
+	)
 }
 
 // leiosVotingPeriodsFromPParams returns the CIP-164 header and vote periods,
@@ -233,8 +236,12 @@ func leiosVotingPeriodsFromPParams(
 	return headerPeriod, votePeriod, nil
 }
 
+// leiosDijkstraPParamsForEpoch returns the Dijkstra parameters in force in
+// epoch, completed from nodeCfg's Dijkstra genesis as every other reader of a
+// stored row does.
 func leiosDijkstraPParamsForEpoch(
 	db *database.Database,
+	nodeCfg *cardano.CardanoNodeConfig,
 	epoch uint64,
 	txn *database.Txn,
 ) (*gdijkstra.DijkstraProtocolParameters, error) {
@@ -243,7 +250,7 @@ func leiosDijkstraPParamsForEpoch(
 		if err := decoded.UnmarshalCBOR(raw); err != nil {
 			return nil, err
 		}
-		return &decoded, nil
+		return eras.RehydratePersistedPParams(nodeCfg, &decoded)
 	}
 	pparams, err := db.GetPParams(
 		epoch,
@@ -404,7 +411,10 @@ func (n *Node) initLeiosVoteManager(ctx context.Context) error {
 			if !ok {
 				return
 			}
-			n.ouroboros().EnqueueLeiosPrototypeVote(data.Vote)
+			n.ouroboros().EnqueueLeiosPrototypeVote(
+				data.Vote,
+				data.RelayUntil,
+			)
 		},
 	)
 	// Received votes are re-diffused the same way locally emitted ones are.
@@ -422,6 +432,7 @@ func (n *Node) initLeiosVoteManager(ctx context.Context) error {
 			n.ouroboros().EnqueueLeiosPrototypeVoteFromPeer(
 				data.Vote,
 				data.OriginConnKey,
+				data.RelayUntil,
 			)
 		},
 	)

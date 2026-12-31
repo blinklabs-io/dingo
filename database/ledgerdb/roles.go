@@ -918,7 +918,11 @@ type PoolStore interface {
 	) ([]models.Pool, error)
 	// GetPoolsRetiringAtEpoch returns the pools whose effective retirement
 	// takes effect at the given epoch as of the boundary slot, with the reward
-	// account and deposit needed to refund their POOLREAP deposit.
+	// account and deposit needed to refund their POOLREAP deposit. The reward
+	// account is the latest registration's, a re-registration still waiting for
+	// the boundary included, which is what POOLREAP refunds through Conway. A
+	// Dijkstra boundary refunds the registration in effect in the ended epoch,
+	// from GetPoolRegistrationsEffectiveForEpoch.
 	GetPoolsRetiringAtEpoch(
 		ctx context.Context,
 		epoch uint64,
@@ -1477,6 +1481,11 @@ type GovernanceStore interface {
 	//
 	// Resolution proceeds in two batched lookups:
 	//  1. Pool rows yield each pool's reward-account stake credential.
+	//     rewardAccounts, keyed by the pool key hash bytes, replaces the
+	//     credential of the pools it holds: the pool row carries the latest
+	//     registration, which a boundary that freezes the votes before
+	//     adopting waiting re-registrations must not read. A pool it does not
+	//     hold, and every pool when it is nil, keeps its row's credential.
 	//  2. Account rows (active and inactive) yield the DRep delegation type
 	//     for each credential.
 	//
@@ -1502,6 +1511,7 @@ type GovernanceStore interface {
 	ResolvePoolRewardAccountAutoVotes(
 		ctx context.Context,
 		snapshots []*models.PoolStakeSnapshot,
+		rewardAccounts map[string]models.StakeCredentialRef,
 		txn Txn,
 	) error
 	// SetCommitteeMembers upserts governance-enacted committee members. Used
