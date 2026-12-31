@@ -3406,6 +3406,37 @@ func TestEncodeTransactionDijkstraParameterUpdate(t *testing.T) {
 	}, encodedJSON(t, tx))
 }
 
+func TestEncodeTransactionDijkstraPoolRegistrationLeiosKey(t *testing.T) {
+	t.Parallel()
+	body := map[uint]any{
+		0: []any{[]any{hashBytes(32, 0x11), 0}},
+		1: []any{map[uint]any{0: append([]byte{0x60}, hashBytes(28, 0x31)...), 1: 1}},
+		2: 1,
+		4: []any{[]any{
+			3,
+			hashBytes(28, 0x61),
+			hashBytes(32, 0x62),
+			[]any{hashBytes(192, 0x63), hashBytes(96, 0x64)},
+			uint64(3000000000000),
+			170000000,
+			cbor.Tag{Number: 30, Content: []any{0, 1}},
+			accountBytes(0xe0, 0x65),
+			[]any{},
+			[]any{},
+			nil,
+		}},
+	}
+	tx, _ := dijkstraTransaction(t, body, map[uint]any{}, nil)
+	certs := encodedJSON(t, tx)["certificates"].([]any)
+	require.Len(t, certs, 1)
+	cert := certs[0].(map[string]any)
+	assert.Equal(t, "stakePoolRegistration", cert["type"])
+	assertJSON(t, `{
+	  "verificationKey": "`+hex.EncodeToString(hashBytes(192, 0x63))+`",
+	  "proofOfPossession": "`+hex.EncodeToString(hashBytes(96, 0x64))+`"
+	}`, cert["stakePool"].(map[string]any)["blsKey"])
+}
+
 func TestEncodeTransactionDijkstraRefusesWhatOgmiosCannotRender(t *testing.T) {
 	t.Parallel()
 	account := func(header, fill byte) cbor.ByteString {
