@@ -21,26 +21,38 @@ import (
 	"slices"
 )
 
-// sortedPoolDelegators validates in input order. The original index keeps the
-// first error from malformed input the same after sorting.
+// sortedPoolDelegators validates in input order. A nil order means the input
+// is already sorted, so the caller can visit it without an index allocation.
+// The original index keeps the first error from malformed input the same
+// after sorting.
 func sortedPoolDelegators(pool Pool) ([]int, error) {
 	if len(pool.Delegators) == 0 {
 		return nil, nil
 	}
-	order := make([]int, len(pool.Delegators))
-	for i := range order {
-		order[i] = i
-	}
-	slices.SortFunc(order, func(a, b int) int {
-		return compareCredentials(
-			pool.Delegators[a].Credential,
-			pool.Delegators[b].Credential,
-		)
-	})
-
 	duplicateIndex := len(pool.Delegators)
 	var duplicate Credential
-	for start := 0; start < len(order); {
+	ordered := true
+	for i := 1; i < len(pool.Delegators); i++ {
+		cmp := compareCredentials(pool.Delegators[i-1].Credential, pool.Delegators[i].Credential)
+		if cmp > 0 {
+			ordered = false
+		}
+		if cmp == 0 && duplicateIndex == len(pool.Delegators) {
+			duplicateIndex = i
+			duplicate = pool.Delegators[i].Credential
+		}
+	}
+	var order []int
+	if !ordered {
+		order = make([]int, len(pool.Delegators))
+		for i := range order {
+			order[i] = i
+		}
+		slices.SortFunc(order, func(a, b int) int {
+			return compareCredentials(pool.Delegators[a].Credential, pool.Delegators[b].Credential)
+		})
+	}
+	for start := 0; !ordered && start < len(order); {
 		end := start + 1
 		for end < len(order) && pool.Delegators[order[end]].Credential ==
 			pool.Delegators[order[start]].Credential {
@@ -418,7 +430,7 @@ func ApplyPoolMemberRewards(
 			len(out.Rewards) >= processedDelegators-processedDelegators/4 {
 			// Grow faster only when the observed reward density is high;
 			// sparse pools should not retain capacity for every delegator.
-			next := len(delegatorIndexes)
+			next := len(pool.Delegators)
 			if cap(out.Rewards) <= next/4 {
 				next = cap(out.Rewards) * 4
 			}
@@ -488,7 +500,11 @@ func ApplyPoolMemberRewards(
 	effectiveCost := params.effectiveCost(pool.Cost)
 	var effectiveMargin *big.Rat
 	var calculator memberRewardCalculator
-	for i, index := range delegatorIndexes {
+	for i := range pool.Delegators {
+		index := i
+		if delegatorIndexes != nil {
+			index = delegatorIndexes[i]
+		}
 		delegator := pool.Delegators[index]
 		if _, owner := pool.Owners[delegator.Credential]; owner {
 			continue
