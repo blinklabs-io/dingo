@@ -404,7 +404,10 @@ func (n *Node) initLeiosVoteManager(ctx context.Context) error {
 			if !ok {
 				return
 			}
-			n.ouroboros().EnqueueLeiosPrototypeVote(data.Vote)
+			n.ouroboros().EnqueueLeiosPrototypeVote(
+				data.Vote,
+				data.RelayUntil,
+			)
 		},
 	)
 	// Received votes are re-diffused the same way locally emitted ones are.
@@ -422,6 +425,7 @@ func (n *Node) initLeiosVoteManager(ctx context.Context) error {
 			n.ouroboros().EnqueueLeiosPrototypeVoteFromPeer(
 				data.Vote,
 				data.OriginConnKey,
+				data.RelayUntil,
 			)
 		},
 	)
