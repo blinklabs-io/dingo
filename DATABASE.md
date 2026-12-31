@@ -8354,6 +8354,27 @@ epoch below the cutoff can see it partly deleted until the prune finishes.
 Cancelling the context stops the delete before its next prefix and skips the
 staged prune; the next boundary finishes both.
 
+A staged batch of any size applies under `utxoSetApplyMu` held exclusively, so
+the reads header verification makes for every header, a pool's stake snapshot
+row (`GetPoolStakeSnapshot`) and a ready epoch summary's total
+(`GetTotalActiveStake`), do not take it. A read takes the count of batches begun
+applying (`utxoSetApplies`), lists the staged batches, reads the set, and
+reads again when the count changed, so no commit's apply lands between the
+listing and the set read; after four repeats it reads under the lock. A
+commit's apply drops its batch only once the set has it, so a listed batch the
+set already holds is applied over its rows again, and snapshot and summary
+rows are puts and deletes by epoch, type or rollback slot, which end in the
+state the last listed change left. The read does not wait for the ledger's
+apply lock, so it does not wait out the ledger's own work in an apply, such as
+the ratification job's write of the reward stake inputs, unless it exhausts its
+repeats. It still waits for the store: a batch too large for one store
+transaction applies in chunks under the Badger store's gate, held from the
+first chunk to the last, and every store read transaction, these two reads
+included, starts only once the gate is free. So with a chunked store the read
+returns once the chunked apply finishes, and a batch that fits one transaction
+holds no gate. A total the summary does not answer sums snapshot rows and still
+reads under the lock.
+
 Retained for the life of the database: `epoch`, `epoch_summary`,
 `reward_ada_pots`, `reward_snapshot`, `reward_seed_failure`,
 `imported_pool_block_count`, `imported_epoch_block_total`, and
