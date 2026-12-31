@@ -309,6 +309,20 @@ func TestWithdrawalsMatchOnePerTransaction(t *testing.T) {
 				apply(t, separate, single)
 				got := withdrawalState(t, combined)
 				require.Equal(t, withdrawalState(t, separate), got, pass)
+				// A withdrawal moves no reward output, so the pending
+				// credit both stores share must still be the seeded one.
+				for _, table := range []string{
+					"drep_pending_credit", "drep_expiring_pending_credit",
+				} {
+					require.Equal(
+						t,
+						before[table],
+						got[table],
+						"%s %s",
+						pass,
+						table,
+					)
+				}
 				require.NoError(
 					t,
 					combined.CheckDRepVotingPower(context.Background()),
