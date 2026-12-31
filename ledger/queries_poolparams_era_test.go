@@ -235,9 +235,11 @@ func TestQueryStakePoolParams_EncodingFollowsLedgerEra(t *testing.T) {
 				require.NoError(t, err)
 				wire, err := cbor.Encode(got)
 				require.NoError(t, err)
+				// The reply converts the stored pool state, which keeps no
+				// proof of possession, so it never carries the BLS key.
 				require.Equal(
 					t,
-					poolParamsWire(t, tc.tagSets, tc.bls),
+					poolParamsWire(t, tc.tagSets, false),
 					hex.EncodeToString(wire),
 				)
 			})

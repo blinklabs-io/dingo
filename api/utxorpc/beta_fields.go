@@ -22,7 +22,6 @@ import (
 	"math"
 	"slices"
 
-	"connectrpc.com/connect"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/utxorpc/go-codegen/utxorpc/v1alpha/cardano"
 	betacardano "github.com/utxorpc/go-codegen/utxorpc/v1beta/cardano"
@@ -204,46 +203,43 @@ func attachBetaTxFields(dst *cardano.Tx, src lcommon.Transaction) error {
 }
 
 // betaRedeemerPurpose maps a redeemer tag to its v1beta purpose. The schema
-// has no purpose for guarding redeemers (Dijkstra), and UNSPECIFIED would make
-// a valid guarding redeemer indistinguishable from an unset tag, so a tag
-// without a purpose is an Unimplemented error rather than an ambiguous value.
-func betaRedeemerPurpose(
-	tag lcommon.RedeemerTag,
-) (betacardano.RedeemerPurpose, error) {
+// has no purpose for a Dijkstra guarding redeemer; cardano-node serves one
+// with purpose UNSPECIFIED and its index, so this does the same rather than
+// failing every call that would carry it.
+func betaRedeemerPurpose(tag lcommon.RedeemerTag) betacardano.RedeemerPurpose {
 	switch tag {
 	case lcommon.RedeemerTagSpend:
-		return betacardano.RedeemerPurpose_REDEEMER_PURPOSE_SPEND, nil
+		return betacardano.RedeemerPurpose_REDEEMER_PURPOSE_SPEND
 	case lcommon.RedeemerTagMint:
-		return betacardano.RedeemerPurpose_REDEEMER_PURPOSE_MINT, nil
+		return betacardano.RedeemerPurpose_REDEEMER_PURPOSE_MINT
 	case lcommon.RedeemerTagCert:
-		return betacardano.RedeemerPurpose_REDEEMER_PURPOSE_CERT, nil
+		return betacardano.RedeemerPurpose_REDEEMER_PURPOSE_CERT
 	case lcommon.RedeemerTagReward:
-		return betacardano.RedeemerPurpose_REDEEMER_PURPOSE_REWARD, nil
+		return betacardano.RedeemerPurpose_REDEEMER_PURPOSE_REWARD
 	case lcommon.RedeemerTagVoting:
-		return betacardano.RedeemerPurpose_REDEEMER_PURPOSE_VOTE, nil
+		return betacardano.RedeemerPurpose_REDEEMER_PURPOSE_VOTE
 	case lcommon.RedeemerTagProposing:
-		return betacardano.RedeemerPurpose_REDEEMER_PURPOSE_PROPOSE, nil
+		return betacardano.RedeemerPurpose_REDEEMER_PURPOSE_PROPOSE
 	case lcommon.RedeemerTagGuarding:
 	}
-	return betacardano.RedeemerPurpose_REDEEMER_PURPOSE_UNSPECIFIED,
-		connect.NewError(
-			connect.CodeUnimplemented,
-			fmt.Errorf(
-				"redeemer tag %d has no UTxO RPC v1beta purpose",
-				tag,
-			),
-		)
+	return betacardano.RedeemerPurpose_REDEEMER_PURPOSE_UNSPECIFIED
 }
 
-// betaRedeemers lists every witness-set redeemer, ordered by purpose then
-// index, with the redeemer data as on-chain in original_cbor.
+// betaRedeemers lists every witness-set redeemer, ordered by ledger tag then
+// index, with the redeemer data as on-chain in original_cbor. Ordering by tag
+// rather than by proto purpose keeps a guarding redeemer, whose purpose is
+// UNSPECIFIED, after the others, where cardano-node lists it.
 func betaRedeemers(
 	redeemers lcommon.TransactionWitnessRedeemers,
 ) ([]*betacardano.Redeemer, error) {
 	if redeemers == nil {
 		return nil, nil
 	}
-	var ret []*betacardano.Redeemer
+	type keyed struct {
+		key      lcommon.RedeemerKey
+		redeemer *betacardano.Redeemer
+	}
+	var entries []keyed
 	for key, value := range redeemers.Iter() {
 		if value.ExUnits.Memory < 0 || value.ExUnits.Steps < 0 {
 			return nil, errors.New("redeemer execution units are negative")
@@ -252,10 +248,6 @@ func betaRedeemers(
 		if err != nil {
 			return nil, fmt.Errorf("redeemer payload: %w", err)
 		}
-		purpose, err := betaRedeemerPurpose(key.Tag)
-		if err != nil {
-			return nil, err
-		}
 		betaPayload := &betacardano.PlutusData{}
 		if err := convertAlphaToBeta(
 			payload.ProtoReflect(),
@@ -263,8 +255,8 @@ func betaRedeemers(
 		); err != nil {
 			return nil, fmt.Errorf("redeemer payload: %w", err)
 		}
-		ret = append(ret, &betacardano.Redeemer{
-			Purpose: purpose,
+		entries = append(entries, keyed{key: key, redeemer: &betacardano.Redeemer{
+			Purpose: betaRedeemerPurpose(key.Tag),
 			Payload: betaPayload,
 			Index:   key.Index,
 			ExUnits: &betacardano.ExUnits{
@@ -272,14 +264,15 @@ func betaRedeemers(
 				Steps:  uint64(value.ExUnits.Steps),
 			},
 			OriginalCbor: value.Data.Cbor(),
-		})
+		}})
 	}
-	slices.SortStableFunc(ret, func(a, b *betacardano.Redeemer) int {
-		return cmp.Or(
-			cmp.Compare(a.GetPurpose(), b.GetPurpose()),
-			cmp.Compare(a.GetIndex(), b.GetIndex()),
-		)
+	slices.SortStableFunc(entries, func(a, b keyed) int {
+		return compareRedeemerKeys(a.key, b.key)
 	})
+	ret := make([]*betacardano.Redeemer, 0, len(entries))
+	for _, e := range entries {
+		ret = append(ret, e.redeemer)
+	}
 	return ret, nil
 }
 

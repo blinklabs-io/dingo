@@ -342,13 +342,13 @@ func (d *Database) repairAlonzoPParamsUnit(ctx context.Context) (bool, error) {
 	return true, nil
 }
 
-// Positions in the encoded alonzo.AlonzoProtocolParameters array. The array
-// carries ProtocolMajor and ProtocolMinor as separate items where the update
-// map has one key, so AdaPerUtxoByte (update key 17) sits at index 18.
-const (
-	alonzoPParamsArrayLen     = 26
-	alonzoAdaPerUtxoByteIndex = 18
-)
+// alonzoAdaPerUtxoByteIndexByLen gives AdaPerUtxoByte's position (update key
+// 17) in each stored layout of alonzo.AlonzoProtocolParameters. The legacy
+// 26-item array carries ProtocolMajor and ProtocolMinor as separate items and
+// a MinUtxoValue item, so it sits at index 18. The reference 24-item array
+// carries the protocol version as one tuple and omits MinUtxoValue, so it
+// sits at index 16.
+var alonzoAdaPerUtxoByteIndexByLen = map[int]int{26: 18, 24: 16}
 
 // replaceAlonzoAdaPerUtxoByte returns stored, an encoded Alonzo
 // protocol-parameter array, with the AdaPerUtxoByte item replaced by value.
@@ -363,12 +363,12 @@ func replaceAlonzoAdaPerUtxoByte(stored []byte, value uint64) ([]byte, error) {
 	if _, err := cbor.Decode(stored, &items); err != nil {
 		return nil, err
 	}
-	if len(items) != alonzoPParamsArrayLen ||
+	index, ok := alonzoAdaPerUtxoByteIndexByLen[len(items)]
+	if !ok || index >= len(items) ||
 		(!indefinite && count != len(items)) {
 		return nil, fmt.Errorf(
-			"row has %d items, want %d",
+			"row has %d items, want 24 or 26",
 			len(items),
-			alonzoPParamsArrayLen,
 		)
 	}
 	// The splice offsets are only right if the decoded items tile the stored
@@ -376,7 +376,7 @@ func replaceAlonzoAdaPerUtxoByte(stored []byte, value uint64) ([]byte, error) {
 	offset := int(headerSize)
 	start := 0
 	for i, item := range items {
-		if i == alonzoAdaPerUtxoByteIndex {
+		if i == index {
 			start = offset
 		}
 		if offset+len(item) > len(stored) ||
@@ -396,7 +396,7 @@ func replaceAlonzoAdaPerUtxoByte(stored []byte, value uint64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	old := items[alonzoAdaPerUtxoByteIndex]
+	old := items[index]
 	corrected := make([]byte, 0, len(stored)-len(old)+len(encoded))
 	corrected = append(corrected, stored[:start]...)
 	corrected = append(corrected, encoded...)

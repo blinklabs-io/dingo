@@ -138,7 +138,12 @@ func (o *Ouroboros) localtxsubmissionServerSubmitTx(
 			}
 		}()
 	}
-	admissionCtx, submission := group.Submission(valCtx, "")
+	// A full mempool holds the submission until it has room or the
+	// connection ends, as cardano-node does.
+	admissionCtx, submission := group.Submission(
+		mempool.WithClientSubmission(valCtx),
+		"",
+	)
 	err := o.admitObservedTx(
 		admissionCtx,
 		sdkchain.NewPayload(sdkchain.TxView{Type: uint(tx.EraId)}, rawTx),
@@ -258,6 +263,9 @@ func (e *hardForkApplyTxError) Unwrap() error {
 }
 
 func (e *hardForkApplyTxError) MarshalCBOR() ([]byte, error) {
+	if e.era == gledger.EraIdDijkstra {
+		return marshalDijkstraApplyTxErr(e.err)
+	}
 	if e.era == gledger.EraIdConway {
 		failures := make([]any, 0, 1)
 		causes := mergeMissingVKeyWitnesses(localTxSubmissionCauses(e.err))
@@ -290,19 +298,9 @@ func (e *hardForkApplyTxError) MarshalCBOR() ([]byte, error) {
 	}
 
 	var failure []any
-	_, allInputsSpent := errors.AsType[*eras.AllInputsSpentError](e.err)
 	switch {
-	case allInputsSpent && e.era == gledger.EraIdDijkstra:
-		failure = []any{dijkstraMempoolAllInputsAreSpent}
-	case e.inputSetEmpty && e.era == gledger.EraIdDijkstra:
-		failure = []any{
-			dijkstraMempoolLedgerFailure,
-			[]any{dijkstraLedgerUtxowFailure, e.utxowFailure()},
-		}
 	case e.inputSetEmpty && e.era == gledger.EraIdConway:
 		failure = []any{gledger.ConwayLedgerUtxowFailure, e.utxowFailure()}
-	case e.era == gledger.EraIdDijkstra:
-		failure = []any{dijkstraMempoolFailure, e.err.Error()}
 	default:
 		return nil, errors.New(
 			"transaction rejection cause is not representable as a ledger UTXOW failure",
@@ -562,11 +560,6 @@ const (
 func (e *hardForkApplyTxError) utxowFailure() []any {
 	switch e.era {
 	case gledger.EraIdConway:
-		return []any{
-			gledger.ConwayUtxowUtxoFailure,
-			[]any{gledger.ConwayUtxoInputSetEmptyUTxO},
-		}
-	case gledger.EraIdDijkstra:
 		return []any{
 			gledger.ConwayUtxowUtxoFailure,
 			[]any{gledger.ConwayUtxoInputSetEmptyUTxO},

@@ -15,6 +15,7 @@
 package ouroboros
 
 import (
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -390,4 +391,50 @@ func TestNativePeerAdmissionReportsAppliedDisposition(t *testing.T) {
 	}, testutil.AsyncWait, "actual peer applied-index disposition")
 	_, present := h.mA.GetTransaction(fixture.hash)
 	require.False(t, present)
+}
+
+// A body over MaxTxSize gets the ledger's verdict before any admission call,
+// so its submission is finished as invalid rather than left unclassified.
+func TestNativeTxSubmissionOversizedTxFinishesInvalid(t *testing.T) {
+	// Not t.Parallel: replaces process-global tracing state.
+	recorder := testutil.RecordSpans(t)
+	testutil.ConfigureBlockTracing(t, tracing.Config{Complete: true})
+	fixtures := txsubmissionTestFixtures(t)
+	oversized, limit := largestTxsubmissionFixture(t, fixtures)
+	h := newTxSubmissionRelayHarnessWithOpts(t, txSubmissionRelayHarnessOpts{
+		batchRequestsA: true,
+		decodeLimitsA: func(uint) peerDecodeLimits {
+			return peerDecodeLimits{maxTxSize: limit}
+		},
+	})
+	defer h.close(t)
+	addTxSubmissionTestFixtures(t, h.mB, fixtures...)
+	require.NoError(t, h.nodeB.txsubmissionClientStart(h.connB.Id()))
+	hash := fixtures[oversized].hash
+	var group map[attribute.Key]attribute.Value
+	var outcome string
+	testutil.WaitForCondition(t, func() bool {
+		for _, span := range recorder.Ended() {
+			a := admissionAttrs(span)
+			if a["admission.protocol"].AsString() != "tx-submission" {
+				continue
+			}
+			switch span.Name() {
+			case "tx.admission.group":
+				if slices.Contains(
+					a["admission.group.tx_ids"].AsStringSlice(), hash,
+				) {
+					group = a
+				}
+			case "tx.admission.submission":
+				if a["tx.hash"].AsString() == hash {
+					outcome = a["admission.outcome"].AsString()
+				}
+			}
+		}
+		return group != nil && outcome != ""
+	}, testutil.AsyncWait, "terminal group of the oversized transaction")
+	require.Equal(t, "invalid", outcome)
+	require.EqualValues(t, 1, group["admission.group.terminal.invalid"].AsInt64())
+	require.Zero(t, group["admission.group.unclassified"].AsInt64())
 }

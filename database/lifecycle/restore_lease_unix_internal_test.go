@@ -17,11 +17,14 @@
 package lifecycle
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -60,9 +63,22 @@ func TestCleanStaleRestoreWorkDirsKeepsHeldStaging(t *testing.T) {
 	require.FileExists(t, marker)
 
 	require.NoError(t, owned.close())
-	require.NoError(t, CleanStaleRestoreWorkDirs(parent))
-	_, err = os.Lstat(owned.dir.path)
-	require.ErrorIs(t, err, os.ErrNotExist)
+	// Closing the hold does not make the next probe certain to win it. A
+	// child forked by a parallel test before it execs still shares the
+	// released open file description, so the flock stays held until that
+	// child execs, and a pass that loses it skips the directory. Skipping is
+	// the safe direction, so repeat the pass until the lock is free.
+	var cleanErr error
+	reclaimed := assert.Eventually(t, func() bool {
+		if cleanErr = CleanStaleRestoreWorkDirs(parent); cleanErr != nil {
+			return false
+		}
+		_, err := os.Lstat(owned.dir.path)
+		return errors.Is(err, os.ErrNotExist)
+	}, testutil.AsyncWait, 5*time.Millisecond,
+		"released staging directory was never reclaimed")
+	require.NoError(t, cleanErr)
+	require.True(t, reclaimed)
 }
 
 // A directory nobody holds yet may belong to an attempt that has created it
