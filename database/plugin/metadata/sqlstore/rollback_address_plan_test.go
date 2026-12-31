@@ -66,7 +66,7 @@ SELECT 20002, id FROM address WHERE address = x'01'`)
 	query := spentUtxosMissingAddressAfterSlotSQL("sqlite")
 	legacy := strings.Replace(query, spentUtxosFromSQL("sqlite"),
 		"FROM utxo"+utxoSpentJoin, 1)
-	legacy = strings.ReplaceAll(legacy, "+utxo.id", "utxo.id")
+	legacy = strings.ReplaceAll(legacy, "+s.utxo_id", "utxo.id")
 	require.Contains(t, explainQueryPlan(t, s, legacy, 100, 0, 128), "SEARCH utxo USING INTEGER PRIMARY KEY", "fixture must reproduce the retained-history scan")
 	plan := explainQueryPlan(t, s, query, 100, 0, 128)
 	require.Contains(t, plan, "idx_utxo_spend_slot (slot>?)")

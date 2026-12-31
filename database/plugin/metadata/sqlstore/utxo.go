@@ -435,17 +435,21 @@ func (s *Store) GetSpentUtxosMissingAddressAfterSlot(
 
 func spentUtxosMissingAddressAfterSlotSQL(dialect string) string {
 	id := "utxo.id"
+	antiJoinID := "utxo.id"
 	if dialect == "sqlite" {
 		// A rowid-ordered LIMIT makes SQLite scan retained history before it
 		// finds the few recent spends. Disqualify that access path so the
 		// spend-slot range bounds the work, without naming a deferred index.
-		id = "+utxo.id"
+		id = "+s.utxo_id"
+		// Probing utxo_address by the spend row's id, not utxo.id, keeps
+		// SQLite from building a Bloom filter over every historical output.
+		antiJoinID = "s.utxo_id"
 	}
 	return `-- name: GetSpentUtxosMissingAddressAfterSlot
 SELECT ` + utxoRowColumns + ` ` + spentUtxosFromSQL(dialect) + `
 WHERE s.slot > ?
   AND ` + id + ` > ?
-  AND NOT EXISTS (SELECT 1 FROM utxo_address WHERE utxo_address.utxo_id = utxo.id)
+  AND NOT EXISTS (SELECT 1 FROM utxo_address WHERE utxo_address.utxo_id = ` + antiJoinID + `)
 ORDER BY ` + id + ` LIMIT ?`
 }
 

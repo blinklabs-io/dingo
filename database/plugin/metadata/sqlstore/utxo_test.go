@@ -794,6 +794,14 @@ WHERE tbl = 'utxo_spend' AND idx = 'idx_utxo_spend_slot'`)
 					require.NotContains(
 						t,
 						plan,
+						"BLOOM FILTER",
+						"rollback stake-ref query must not build a filter "+
+							"over all outputs: %s",
+						plan,
+					)
+					require.NotContains(
+						t,
+						plan,
 						"SCAN",
 						"rollback stake-ref query must not scan the table or "+
 							"an index: %s",
