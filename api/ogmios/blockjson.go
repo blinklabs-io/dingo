@@ -92,7 +92,12 @@ func encodeBlock(
 		if b.BlockHeader == nil {
 			return nil, errors.New("block has no header")
 		}
-		return encodePraosBlock(b, "dijkstra", &b.BlockHeader.Body)
+		ret, err := encodePraosBlock(b, "dijkstra", &b.BlockHeader.Body)
+		if err != nil {
+			return nil, err
+		}
+		encodeLeiosHeader(ret, b.BlockHeader)
+		return ret, nil
 	}
 	return nil, fmt.Errorf("unsupported block type %T", block)
 }
@@ -191,9 +196,7 @@ func encodeTPraosBlock(
 }
 
 // encodePraosBlock renders a Babbage, Conway or Dijkstra block: a single VRF
-// result serves as the leader value and there is no nonce. Ogmios renders a
-// Dijkstra header with the Babbage header encoder, so the Leios header fields
-// that follow the protocol version are not part of the output.
+// result serves as the leader value and there is no nonce.
 func encodePraosBlock(
 	block gledger.Block,
 	era string,
@@ -228,6 +231,32 @@ func encodePraosBlock(
 		),
 		"transactions": txs,
 	}, nil
+}
+
+// encodeLeiosHeader rewrites a Dijkstra block whose header carries the Leios
+// fields after the protocol version. In that header the second protocol
+// version number is the producer's self-reported software tag, not a minor
+// version, so Ogmios writes it as softwareTag beside the major version and
+// adds the Leios fields under "leios". A header without them keeps the
+// Babbage form.
+func encodeLeiosHeader(ret map[string]any, header *dijkstra.DijkstraBlockHeader) {
+	certified, ok := header.LeiosCertified()
+	if !ok {
+		return
+	}
+	version := header.Body.ProtoVersion
+	ret["protocol"] = map[string]any{
+		"version":     map[string]any{"major": version.Major},
+		"softwareTag": version.Minor,
+	}
+	leios := map[string]any{"blockBodyContainsLeiosCert": certified}
+	if hash, size, ok := header.LeiosAnnouncement(); ok {
+		leios["ebReferencesAnnouncement"] = map[string]any{
+			"hash": hash.String(),
+			"size": map[string]any{"bytes": size},
+		}
+	}
+	ret["leios"] = leios
 }
 
 // encodeByronBoundaryBlock renders an epoch boundary block. Ogmios prints the

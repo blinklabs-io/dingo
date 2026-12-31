@@ -275,6 +275,73 @@ func TestForkCandidateValidBodiesSwitchSelectedChain(t *testing.T) {
 	requireLedgerTipAt(t, fixture, tip)
 }
 
+// The selected chain can be ahead of the ledger, and a fork can leave it at a
+// block the ledger has not applied. That is no verdict on the fork: it is
+// deferred without opening a transaction, and adopted when it is proposed
+// again after the ledger has applied the ancestor.
+func TestForkCandidateDefersUntilLedgerAppliesAncestor(t *testing.T) {
+	t.Parallel()
+
+	fixture := newForkCandidateFixture(t, 432000)
+	unapplied, err := fixtures.GenerateAlonzoChain(
+		fixture.currentTip.BlockNumber+1,
+		lcommon.NewBlake2b256(fixture.currentTip.Point.Hash),
+		fixture.currentTip.Point.Slot+10,
+		10,
+		2,
+	)
+	require.NoError(t, err)
+	ancestor, localTip := unapplied[0], unapplied[1]
+	fork, err := fixtures.GenerateAlonzoChain(
+		ancestor.BlockNumber()+1,
+		ancestor.Hash(),
+		localTip.SlotNumber()+5,
+		1,
+		2,
+	)
+	require.NoError(t, err)
+	authorizeForkProducers(t, fixture, slices.Concat(unapplied, fork))
+	for _, block := range unapplied {
+		require.NoError(t, fixture.ls.chain.AddRawBlocks(
+			context.Background(), []chain.RawBlock{{
+				Slot:        block.SlotNumber(),
+				Hash:        block.Hash().Bytes(),
+				PrevHash:    block.PrevHash().Bytes(),
+				BlockNumber: block.BlockNumber(),
+				Type:        uint(block.Type()),
+				Cbor:        block.Cbor(),
+			}},
+		))
+	}
+	// The pipeline validates blocks it applies against the live parameters.
+	fixture.ls.currentPParams, _, err = fixture.ls.computePParams(
+		fixture.ls.currentEpoch, fixture.ls.currentEra, fixture.ls.epochCache,
+	)
+	require.NoError(t, err)
+	fixture.ls.publishSnapshotsLocked()
+	logs := &syncLogBuffer{}
+	fixture.ls.config.Logger = slog.New(slog.NewJSONHandler(logs, nil))
+	require.Less(
+		t, fixture.ls.currentTip.Point.Slot, ancestor.SlotNumber(),
+	)
+
+	deliverForkCandidate(t, fixture, fork)
+	assert.Equal(
+		t, localTip.Hash().Bytes(), fixture.ls.chain.Tip().Point.Hash,
+	)
+	require.NotContains(t, logs.String(), "rejecting fork candidate")
+	require.NotContains(t, logs.String(), "truncation sweep")
+	require.Contains(t, logs.String(), "deferring fork candidate")
+
+	runLedgerPipeline(t, fixture)
+	requireLedgerTipAt(t, fixture, localTip)
+	deliverForkCandidate(t, fixture, fork)
+
+	tip := fork[len(fork)-1]
+	assert.Equal(t, tip.Hash().Bytes(), fixture.ls.chain.Tip().Point.Hash)
+	requireLedgerTipAt(t, fixture, tip)
+}
+
 func TestForkCandidateCrossingEpochBoundarySwitchesSelectedChain(t *testing.T) {
 	t.Parallel()
 

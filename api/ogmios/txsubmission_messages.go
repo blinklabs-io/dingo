@@ -494,6 +494,9 @@ var submitFailureMessages = map[int]string{
 		"key that is already in use. The field 'data.poolId' " +
 		"indicates the offending pool, while the field " +
 		"'data.alreadyRegisteredVrfKey' designates the known vrf key.",
+	3173: "All inputs of the transaction are already spent. This " +
+		"usually means that the transaction has already been included " +
+		"in the ledger, so there's no need to submit it again.",
 	3997: "The transaction couldn't be added to the mempool. A " +
 		"justification is given as 'data.error'.",
 	3998: "Unrecognized certificate type. This error is a placeholder " +

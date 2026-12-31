@@ -4257,7 +4257,18 @@ endpoint) completes it through `eras.RehydratePersistedPParams`: an absent
 Plutus V4 cost-model entry is supplied from the configured Dijkstra genesis. Cost-model
 updates merge individual language entries, so this fallback preserves every
 explicitly stored model, including an empty model, and all other enacted
-parameters. Loading does not rewrite the stored row it read.
+parameters. A row written by a node that entered Dijkstra without a Dijkstra
+genesis holds none of the parameters that genesis introduces (the Leios,
+endorser-block, Peras and reference-input parameters): it is recognised by its
+null `leiosQuorumStakeThreshold`, which no update can produce, and each
+parameter still at its genesis-less value is supplied from the configured
+genesis. A zero in any other row is an enacted value and is kept. The marker
+records only that the threshold was never set, so a parameter update enacted
+before a genesis was configured is not tracked: an update that sets only the
+threshold leaves the other parameters as stored, and one that sets another
+parameter to its genesis-less value has it restored to the genesis value. The Leios
+committee, quorum and voting-period lookups read rows through the same function.
+Loading does not rewrite the stored row it read.
 The selection is a function of the proposals and the epoch records, so the
 proposals are also compared: for each genesis key the same proposals in the same order, newest
 first, as the store's row IDs give. The order between keys is not compared,
@@ -6499,6 +6510,9 @@ complete ledger state at its tip, so any live row of the LedgerDB set absent
 from it is marked inactive rather than deleted: accounts and DReps turn
 inactive (`ImportLedgerDB.DeactivateAccounts`, `DeactivateDreps`), a pool
 retires at the current epoch, and a live governance proposal is soft-deleted.
+A pool leaves the ledger only at an epoch boundary, so its retirement is
+recorded at the last slot before the current epoch as well as at the snapshot's
+slot; see [the import's pool rows](#pool-registrations-a-snapshot-import-writes).
 An account's import baseline turns inactive with it, so a later rollback does
 not restore the account. The set is first rolled back to the snapshot's point
 through its journal, which undoes every reward credit, withdrawal and UTxO
@@ -8354,6 +8368,27 @@ writes below the cutoff in between are deleted by that prune. A read of an
 epoch below the cutoff can see it partly deleted until the prune finishes.
 Cancelling the context stops the delete before its next prefix and skips the
 staged prune; the next boundary finishes both.
+
+A staged batch of any size applies under `utxoSetApplyMu` held exclusively, so
+the reads header verification makes for every header, a pool's stake snapshot
+row (`GetPoolStakeSnapshot`) and a ready epoch summary's total
+(`GetTotalActiveStake`), do not take it. A read takes the count of batches begun
+applying (`utxoSetApplies`), lists the staged batches, reads the set, and
+reads again when the count changed, so no commit's apply lands between the
+listing and the set read; after four repeats it reads under the lock. A
+commit's apply drops its batch only once the set has it, so a listed batch the
+set already holds is applied over its rows again, and snapshot and summary
+rows are puts and deletes by epoch, type or rollback slot, which end in the
+state the last listed change left. The read does not wait for the ledger's
+apply lock, so it does not wait out the ledger's own work in an apply, such as
+the ratification job's write of the reward stake inputs, unless it exhausts its
+repeats. It still waits for the store: a batch too large for one store
+transaction applies in chunks under the Badger store's gate, held from the
+first chunk to the last, and every store read transaction, these two reads
+included, starts only once the gate is free. So with a chunked store the read
+returns once the chunked apply finishes, and a batch that fits one transaction
+holds no gate. A total the summary does not answer sums snapshot rows and still
+reads under the lock.
 
 Retained for the life of the database: `epoch`, `epoch_summary`,
 `reward_ada_pots`, `reward_snapshot`, `reward_seed_failure`,
@@ -13101,14 +13136,15 @@ while deferring in-epoch re-registrations through `psFutureStakePoolParams`
 until after `SNAP` (`POOLREAP` in Conway and earlier, `POOLUPDATE` in Dijkstra).
 
 A Mithril snapshot import writes a pool's registration (`ImportPool`) stamped
-at the import slot, because the snapshot carries only the pool's current
-parameters, not the certificate history that produced them. Historical
-registration lookups filter by the snapshot window, so they cannot reconstruct
-the VRF key frozen in a snapshot captured before that anchor. The imported
-Mark/Set/Go and active-distribution rows therefore store that key directly in
-`pool_stake_snapshot.vrf_key_hash`, and header validation reads it before
-registration history. A legacy imported row with no frozen key and no
-historical registration fails with
+at the import slot (but see [the import's pool
+rows](#pool-registrations-a-snapshot-import-writes)), because the snapshot
+carries only the pool's current parameters, not the certificate history that
+produced them. Historical registration lookups filter by the snapshot window,
+so they cannot reconstruct the VRF key frozen in a snapshot captured before
+that anchor. The imported Mark/Set/Go and active-distribution rows therefore
+store that key directly in `pool_stake_snapshot.vrf_key_hash`, and header
+validation reads it before registration history. A legacy imported row with no
+frozen key and no historical registration fails with
 `errVrfKeyRegistrationHistoryUnavailable`; using the current anchor
 registration would guess across a possible key rotation.
 
@@ -13125,6 +13161,35 @@ boundary promotes them. Lookups at
 the import slot can resolve current and staged parameters by their index;
 electing snapshots do not depend on those rows because they carry their own
 key.
+
+### Pool registrations a snapshot import writes
+
+A read of the registration in effect in an epoch
+(`GetPoolRegistrationsEffectiveForEpoch`) prefers one from before the epoch and
+takes a later one for a re-registration waiting for the next boundary. The rows
+an import writes at its own slot fall inside the snapshot's epoch, so the pool
+history also says what was in force when that epoch began, which the first
+boundary after the import reads:
+
+- A catch-up keeps the history from before the gap it skips. For a pool whose
+  newest registration there is not the one the snapshot holds in force,
+  `ImportLedgerDB.ImportPoolsInForce` adds the snapshot's at the last slot before
+  the epoch, after every certificate of that slot. Earlier epochs still answer
+  from the kept history. A pool with no earlier registration, as after a fresh
+  import, one that did not change, and one retired by then get no such entry:
+  they already answer with the snapshot's parameters.
+- A pool in the active distribution that is no longer registered gets a
+  placeholder registration, with no reward account, and a retirement. Both are
+  dated to the last slot before the epoch, since the pool was reaped at the
+  boundary into it. If it registers again within the epoch, that registration is
+  a first one and is in effect at once.
+- A pool a catch-up finds gone from the snapshot is retired at that slot too, for
+  the same reason.
+
+`FutureParams` rows and pending retirements keep the import slot. An era history
+that cannot place the epoch leaves every row there. The import writes these
+events to the LedgerDB set only; the SQL reads give the same answers over the
+same rows.
 
 ### `GetPoolByVrfKeyHash` and `GetFuturePoolByVrfKeyHash`
 
@@ -13317,7 +13382,12 @@ and `reward_account_credential_tag` distinguishes key-hash vs script-hash reward
 credentials when looking up the reward account. Deposit
 refunds are applied in `ApplyPoolRetirements` (ledger): the deposit is credited
 to the registered, active reward account, or added to `network_state.treasury`
-when that account is missing or inactive. Both writes are slot-keyed (the
+when that account is missing or inactive. Through Conway that account is the one
+this query returns, because POOLREAP adopts the re-registrations waiting for the
+boundary before it reaps. A Dijkstra POOLREAP runs before POOLUPDATE adopts
+them, so `ApplyPoolRetirements` takes this query's pools and deposits there and
+the reward account from `GetPoolRegistrationsEffectiveForEpoch` for the ended
+epoch. Both writes are slot-keyed (the
 `account_reward_delta` journal and the boundary `network_state` row), so a
 rollback past the boundary reverts them and re-application is deterministic.
 
