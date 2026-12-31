@@ -125,6 +125,24 @@ func BenchmarkComputeBlockBodyHash(b *testing.B) {
 	}
 }
 
+// Not t.Parallel: AllocsPerRun measures process-wide allocations.
+func TestComputeBlockBodyHashAllocationBound(t *testing.T) {
+	items := []cbor.RawMessage{{0x80}}
+	var result lcommon.Blake2b256
+	allocs := testing.AllocsPerRun(100, func() {
+		hash, _, err := computeBlockBodyHash(
+			eraConway, nil, items, items,
+			lcommon.TransactionMetadataSet{}, nil, nil,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result = hash
+	})
+	require.NotEqual(t, lcommon.Blake2b256{}, result)
+	require.LessOrEqual(t, allocs, 11.0)
+}
+
 func BenchmarkComputeDijkstraBlockBodyHash(b *testing.B) {
 	const count = 100
 	transactions := make([]cbor.RawMessage, count)

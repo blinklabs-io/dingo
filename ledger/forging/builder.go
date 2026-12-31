@@ -1970,7 +1970,8 @@ func computeBlockBodyHash(
 		invalidTxs = []uint{}
 	}
 
-	var bodyHashes []byte
+	var bodyHashBuf [4 * 32]byte
+	bodyHashes := bodyHashBuf[:0]
 	var totalSize uint64
 
 	// Hash transaction bodies
