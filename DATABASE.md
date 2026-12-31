@@ -6134,6 +6134,10 @@ same transaction.
 
 ## SQL Conventions
 
+- SQLite rollback stake-reference reads drive the `utxo_spend.slot` range
+  before looking up outputs and credentials. A `CROSS JOIN` fixes that loop
+  order even with stale planner statistics; other dialects retain their normal
+  join. Deduplication stays in Go so a SQL `DISTINCT` cannot force a full scan.
 - Table and column names are the snake_case names declared by versioned SQL DDL.
 - Byte columns store raw bytes, not hex strings. In Postgres use `encode(col,
   'hex')` and `decode($1, 'hex')`. In MySQL use `HEX(col)` and `UNHEX(?)`.

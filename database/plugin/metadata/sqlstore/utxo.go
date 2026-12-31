@@ -240,7 +240,7 @@ func (s *Store) sweepOrphanTransactionIdentities(
 	return nil
 }
 
-// utxoStakeRefsAddedAfterSlot and utxoStakeRefsDeletedAfterSlotQuery
+// utxoStakeRefsAddedAfterSlotQuery and spentStakeRefsAfterSlotSQL
 // collect the stake credentials whose live stake a rollback sweep has to
 // recompute. They are deliberately free of SQL DISTINCT so the planner keeps
 // using the index that answers the slot predicate; see
@@ -251,10 +251,20 @@ const (
 	utxoUnspendAfterSlotQuery        = "DELETE FROM utxo_spend WHERE slot > ?"
 	utxoStakeRefsAddedAfterSlotQuery = "SELECT credential_tag, " +
 		utxoStakingKeyExpr + " FROM utxo WHERE added_slot > ?"
-	utxoStakeRefsDeletedAfterSlotQuery = "SELECT credential_tag, " +
-		utxoStakingKeyExpr + " FROM utxo" + utxoSpentJoin +
-		" WHERE s.slot > ?"
 )
+
+func spentStakeRefsAfterSlotSQL(dialect string) string {
+	from := " FROM utxo" + utxoSpentJoin
+	if dialect == "sqlite" {
+		// SQLite can scan all outputs before probing their spend rows when
+		// estimates are stale. CROSS JOIN fixes the recent-spend range as
+		// the outer loop without requiring a possibly deferred index.
+		from = " FROM utxo_spend s CROSS JOIN utxo ON utxo.id = s.utxo_id"
+	}
+	return "-- name: GetRollbackSpentStakeRefs :many\n" +
+		"SELECT credential_tag, " + utxoStakingKeyExpr + from +
+		" WHERE s.slot > ?"
+}
 
 func (s *Store) DeleteUtxosAfterSlot(
 	slot uint64,
@@ -457,7 +467,7 @@ func (s *Store) SetUtxosNotDeletedAfterSlot(
 			refs, err := queryStakeRefsDeduped(
 				ctx,
 				db,
-				utxoStakeRefsDeletedAfterSlotQuery,
+				spentStakeRefsAfterSlotSQL(s.dialect.Name()),
 				slotValue,
 			)
 			if err != nil {

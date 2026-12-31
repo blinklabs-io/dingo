@@ -696,29 +696,10 @@ func queryPlan(tb testing.TB, db *sql.DB, query string, args ...any) string {
 	return strings.Join(lines, "\n")
 }
 
-// TestRollbackStakeRefQueriesUseSlotIndexes pins the SQLite query plans of
-// the two statements the rollback sweep runs over utxo (from
-// DeleteUtxosAfterSlot and SetUtxosNotDeletedAfterSlot).
-//
-// With SQL DISTINCT over (credential_tag, staking_key), SQLite prefers an
-// index that already supplies that ordering -- idx_utxo_staking_deleted_amount
-// -- because it can then skip the temp B-tree, and it full-scans it. That
-// index carries no added_slot column, so for the added_slot statement the scan
-// is not even covering: every entry costs a row lookup just to evaluate the
-// slot predicate. The result is a pass over the entire utxo table on every
-// rollback, whatever the rollback depth -- minutes on a producer with a
-// multi-million-row table, during which the ledger holds its async DB
-// transaction and no block can be applied.
-//
-// Without DISTINCT the planner uses the index that answers the predicate and
-// only visits the rolled-back window, and it does so whether or not
-// sqlite_stat1 has been populated. That stats independence is the reason to
-// dedupe in Go rather than to rely on ANALYZE: a long-running node's utxo
-// stats are stale or absent ( runs ANALYZE only around a Mithril import),
-// and the MySQL and Postgres stores have their own planners.
-//
-// The assertion is on the plan rather than on elapsed time so it is
-// deterministic; BenchmarkRollbackStakeRefQueries carries the timings.
+// SQL DISTINCT can prefer a stake-ordered full scan to a slot range. After
+// spends move to their own table, stale statistics can also make an ordinary
+// join scan all outputs first. Deduping in Go and keeping recent spends as
+// SQLite's outer loop must bound both paths by the rollback window.
 func TestRollbackStakeRefQueriesUseSlotIndexes(t *testing.T) {
 	t.Parallel()
 	const rolledBackFrom = int64(2_656_808)
@@ -726,9 +707,11 @@ func TestRollbackStakeRefQueriesUseSlotIndexes(t *testing.T) {
 	for _, stats := range []struct {
 		name    string
 		analyze bool
+		stale   bool
 	}{
 		{name: "without_planner_stats"},
 		{name: "with_planner_stats", analyze: true},
+		{name: "stale_spend_stats", analyze: true, stale: true},
 	} {
 		t.Run(stats.name, func(t *testing.T) {
 			t.Parallel()
@@ -736,6 +719,14 @@ func TestRollbackStakeRefQueriesUseSlotIndexes(t *testing.T) {
 			seedRollbackUtxos(t, store, 2_000, 64, rolledBackFrom, 40)
 			if stats.analyze {
 				analyzeStore(t, store)
+			}
+			if stats.stale {
+				_, err := store.writeDB.Exec(`UPDATE sqlite_stat1
+SET stat = '354980366 8'
+WHERE tbl = 'utxo_spend' AND idx = 'idx_utxo_spend_slot'`)
+				require.NoError(t, err)
+				_, err = store.writeDB.Exec("ANALYZE sqlite_schema")
+				require.NoError(t, err)
 			}
 
 			for _, tc := range []struct {
@@ -752,7 +743,7 @@ func TestRollbackStakeRefQueriesUseSlotIndexes(t *testing.T) {
 				},
 				{
 					name:        "spend_slot",
-					query:       utxoStakeRefsDeletedAfterSlotQuery,
+					query:       spentStakeRefsAfterSlotSQL("sqlite"),
 					legacyQuery: legacyDistinctDeletedAfterSlotQuery,
 					wantSearch:  "idx_utxo_spend_slot (slot>?)",
 				},
@@ -884,7 +875,7 @@ func TestRollbackStakeRefsDedupeMatchesSQLDistinct(t *testing.T) {
 		},
 		{
 			name:        "deleted_slot",
-			query:       utxoStakeRefsDeletedAfterSlotQuery,
+			query:       spentStakeRefsAfterSlotSQL("sqlite"),
 			legacyQuery: legacyDistinctDeletedAfterSlotQuery,
 			want: []models.StakeCredentialRef{
 				models.NewStakeCredentialRef(1, keyA),
@@ -978,7 +969,7 @@ func BenchmarkRollbackStakeRefQueries(b *testing.B) {
 			},
 			{
 				name:  "deleted_slot/no_distinct",
-				query: utxoStakeRefsDeletedAfterSlotQuery,
+				query: spentStakeRefsAfterSlotSQL("sqlite"),
 			},
 			{
 				name:  "deleted_slot/distinct",
