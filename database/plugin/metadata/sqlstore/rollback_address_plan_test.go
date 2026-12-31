@@ -96,3 +96,23 @@ func TestRollbackAddressLookupKeepsNonSQLiteQueryShape(t *testing.T) {
 		require.NotContains(t, q, "CROSS JOIN")
 	}
 }
+
+func TestRollbackDatumCarrierLookupUsesPayloadIndex(t *testing.T) {
+	t.Parallel()
+	s := newFilePlannerStatsStore(t, prometheus.NewRegistry())
+	query := carrierQueries["datum"][0].query
+	plan := explainQueryPlan(t, s, query, []byte{1})
+	require.Contains(t, plan, "idx_plutus_data_carrier (data=?)")
+	require.NotContains(t, plan, "SCAN p")
+	_, err := s.writeDB.Exec(`INSERT INTO "transaction"(id,hash) VALUES
+ (1,randomblob(32)),(2,randomblob(32)),(3,randomblob(32))`)
+	require.NoError(t, err)
+	_, err = s.writeDB.Exec(`INSERT INTO applied_transaction(tx_id,slot) VALUES(1,10),(2,20)`)
+	require.NoError(t, err)
+	_, err = s.writeDB.Exec(`INSERT INTO plutus_data(data,transaction_id) VALUES
+ (x'01',1),(x'01',1),(x'01',2),(x'01',3),(x'02',2)`)
+	require.NoError(t, err)
+	slots, err := carrierSlots(context.Background(), s.writeDB, query, []byte{1})
+	require.NoError(t, err)
+	require.ElementsMatch(t, []uint64{10, 20}, slots)
+}

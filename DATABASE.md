@@ -13896,3 +13896,9 @@ Live restore preserves the current node's files in both the new data directory
 and the old directory retained for rollback. Replaying or truncating the ledger
 cannot lower a credential's signing floor. Old credentials retain their fixed
 record so reactivating a former key does not forget its signing decisions.
+
+SQLite rollback also retains a covering witness-data index on
+`plutus_data(data, transaction_id)`. Canonical datum carrier resolution must
+search that index rather than scan historical witness data. Upgrading an
+existing API database builds the index once; allow disk headroom for the key
+payloads and SQLite's index construction before upgrading large databases.
