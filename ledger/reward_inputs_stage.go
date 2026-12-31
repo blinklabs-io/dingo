@@ -293,11 +293,13 @@ func (s stagingLedgerDB) stakeInputs(
 func (s stagingLedgerDB) ResolvePoolRewardAccountAutoVotes(
 	ctx context.Context,
 	snapshots []*models.PoolStakeSnapshot,
+	rewardAccounts map[string]models.StakeCredentialRef,
 	txn ledgerdb.Txn,
 ) error {
 	return database.ResolveRewardAccountAutoVotes(
 		ctx,
 		snapshots,
+		rewardAccounts,
 		func(pkhs []lcommon.PoolKeyHash) ([]models.Pool, error) {
 			return s.GetPools(ctx, pkhs, txn)
 		},

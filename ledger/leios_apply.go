@@ -1934,6 +1934,9 @@ func (ls *LedgerState) leiosCertifiedAnnouncementFromParent(
 	ctx context.Context,
 	prevHash []byte,
 ) (hash lcommon.Blake2b256, expectedSlot uint64, announced bool, err error) {
+	if parent, ok := forkCandidateAnnouncementFrom(ctx, prevHash); ok {
+		return parent.eb.hash, parent.eb.slot, parent.announced, nil
+	}
 	if ls.db == nil {
 		return lcommon.Blake2b256{}, 0, false, errors.New(
 			"resolve certifying block parent: database unavailable",
