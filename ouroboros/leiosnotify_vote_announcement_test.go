@@ -205,17 +205,24 @@ func TestLeiosTransientEvictionNeverSendsVoteWithoutAnnouncement(
 		announcement: raw,
 		expiresAt:    time.Now().Add(time.Minute),
 	})
-	for voter := range uint64(leiosEBLogMaxTransientEntries) {
-		log.append(leiosForgedEBEntry{vote: testVoteFor(rbHash, voter)})
+	log.append(leiosForgedEBEntry{vote: testVoteFor(rbHash, 1)})
+	for i := range uint64(leiosEBLogMaxTransientEntries) {
+		later, _ := testVoteAnnouncement(t, 12+i)
+		log.append(leiosForgedEBEntry{
+			announcement: later,
+			expiresAt:    time.Now().Add(time.Minute),
+		})
 	}
 
 	votes, announced := drainVoteOrder(t, log, "slow")
-	require.Empty(t, announced, "the announcement was evicted")
+	require.Len(t, announced, leiosEBLogMaxTransientEntries)
+	require.NotContains(t, announced, rbHash, "the announcement was evicted")
 	require.Empty(t, votes)
 }
 
 // markLeiosRbAnnounced records rbHash as announced on connKey, for tests of
-// vote delivery that do not exercise the announcement itself.
+// vote delivery that do not exercise the announcement itself. Each ranking
+// block gets a slot of its own.
 func markLeiosRbAnnounced(
 	log *leiosForgedEBLog,
 	connKey string,
@@ -224,9 +231,14 @@ func markLeiosRbAnnounced(
 	log.mu.Lock()
 	defer log.mu.Unlock()
 	if log.announcedRbs[connKey] == nil {
-		log.announcedRbs[connKey] = make(map[lcommon.Blake2b256]time.Time)
+		log.announcedRbs[connKey] = make(
+			map[lcommon.Blake2b256]leiosAnnouncedRb,
+		)
 	}
-	log.announcedRbs[connKey][rbHash] = time.Now().Add(time.Hour)
+	log.announcedRbs[connKey][rbHash] = leiosAnnouncedRb{
+		slot:   uint64(len(log.announcedRbs[connKey])),
+		expiry: time.Now().Add(time.Hour),
+	}
 }
 
 // fullCborHeaderLedger reports a chain that names Dijkstra headers by the
@@ -311,8 +323,8 @@ func TestLeiosEvictedInFlightAnnouncementIsRecordedOnDelivery(t *testing.T) {
 	require.NotNil(t, entry)
 	require.NotEmpty(t, entry.announcement)
 
-	for voter := range uint64(leiosEBLogMaxTransientEntries) {
-		log.append(leiosForgedEBEntry{vote: testVoteFor(rbHash, voter)})
+	for range leiosEBLogMaxTransientEntries {
+		log.append(leiosForgedEBEntry{announcement: []byte("later")})
 	}
 	require.False(t, log.ownsReservation("slow", nil), "entry was evicted")
 

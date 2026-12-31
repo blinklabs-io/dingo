@@ -24,8 +24,11 @@ import (
 // which a chain-following node sends Leios requests. A peer that does not run
 // the mini-protocols resets the connection on the first request. cardano-node
 // offers them from version 16 and 11.3.0 also offers 17, while 11.2.0 stops at
-// a version 16 without them.
-const leiosMinNodeToNodeVersion = 17
+// a version 16 without them. Requests start only once the ledger is in a Leios
+// era, so an 11.2.0 peer on a network still before Dijkstra is never sent one.
+// 11.2.0 is not compatible with Dijkstra chains such as Preview, so from then
+// on a version 16 peer is treated as speaking Leios.
+const leiosMinNodeToNodeVersion = 16
 
 // leiosPeerSpeaks reports whether Leios requests may be sent to conn.
 func (o *Ouroboros) leiosPeerSpeaks(conn *ouroboros.Connection) bool {
