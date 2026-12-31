@@ -15,9 +15,11 @@
 package ledger
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"math/big"
+	"sync/atomic"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
@@ -35,11 +37,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// dijkstraForkBlock returns an empty Dijkstra block as decoded from the wire.
+// dijkstraForkBlock returns an empty Dijkstra block, after change is applied to
+// it, as decoded from the wire.
 func dijkstraForkBlock(
 	t *testing.T,
 	number, slot uint64,
 	prevHash []byte,
+	change ...func(*dijkstra.DijkstraBlock),
 ) gledger.Block {
 	t.Helper()
 	block := &dijkstra.DijkstraBlock{
@@ -65,6 +69,9 @@ func dijkstraForkBlock(
 				Signature: make([]byte, 448),
 			},
 		},
+	}
+	for _, fn := range change {
+		fn(block)
 	}
 	body, err := block.BlockBody.MarshalCBOR()
 	require.NoError(t, err)
@@ -362,4 +369,127 @@ func testForkCandidateRatifiesAtDijkstraBoundary(
 		require.NoError(t, err)
 		assert.Empty(t, rows)
 	}
+}
+
+// A certifying block on a fork certifies the endorser block its parent
+// announced, and the parent can be on the fork too. The candidate must validate
+// although the parent is not stored and the node never held the endorser block:
+// a fork that is refused once is refused on every later header.
+func TestForkCandidateValidatesCertifiedEndorserBlock(t *testing.T) {
+	t.Parallel()
+
+	fixture := newForkCandidateFixture(t, 432_000)
+	ls, db := fixture.ls, fixture.ls.db
+	ls.config.EnableDijkstra = true
+	ls.activeEras = eras.ActiveEras(true)
+	nonce := testHashBytes("dijkstra-certified-fork")
+	require.NoError(t, seedDB(t, db).SetEpoch(
+		0, 0, nonce, nonce, nonce, nil, eras.DijkstraEraDesc.Id,
+		1000, 432_000, nil,
+	))
+	pparams := &dijkstra.DijkstraProtocolParameters{}
+	pparams.ConwayProtocolParameters = *donationTestConwayPParams(
+		dijkstra.MinProtocolVersionDijkstra,
+	)
+	pparams.MaxBlockBodySize = 100_000
+	pparams.MaxBlockHeaderSize = 100_000
+	encodedPParams, err := cbor.Encode(pparams)
+	require.NoError(t, err)
+	require.NoError(t, seedDB(t, db).SetPParams(
+		encodedPParams, 0, 0, eras.DijkstraEraDesc.Id, nil,
+	))
+
+	// The certification timing rule reads the live epoch and parameters.
+	ls.epochCache, err = ls.ledgerDB().GetEpochs(nil)
+	require.NoError(t, err)
+	ls.currentEpoch = ls.epochCache[len(ls.epochCache)-1]
+	ls.currentEra = eras.DijkstraEraDesc
+	ls.currentPParams = pparams
+	ls.publishSnapshotsLocked()
+
+	ebHash := lcommon.NewBlake2b256(leiosTestHash(0xEB))
+	announcer := dijkstraForkBlock(
+		t, fixture.ancestorTip.BlockNumber+1,
+		fixture.currentTip.Point.Slot+10, fixture.ancestorTip.Point.Hash,
+		func(block *dijkstra.DijkstraBlock) {
+			block.BlockHeader.LeiosHeaderExtension = []cbor.RawMessage{
+				leiosTestRaw(t, false),
+				leiosTestRaw(t, []any{ebHash.Bytes(), uint64(4096)}),
+			}
+		},
+	)
+	certifier := dijkstraForkBlock(
+		t, announcer.BlockNumber()+1, announcer.SlotNumber()+20,
+		announcer.Hash().Bytes(),
+		func(block *dijkstra.DijkstraBlock) {
+			block.BlockHeader.LeiosHeaderExtension = []cbor.RawMessage{
+				leiosTestRaw(t, true), {0xf6},
+			}
+			block.BlockBody.LeiosCertificate = &dijkstra.DijkstraLeiosCertificate{
+				Signers:             []byte{0x80},
+				AggregatedSignature: make([]byte, 48),
+			}
+		},
+	)
+
+	var held atomic.Bool
+	var fetches atomic.Int32
+	ls.config.EndorserBlockProvider = func(
+		hash []byte, slot uint64,
+	) ([]cbor.RawMessage, bool) {
+		return nil, held.Load() && bytes.Equal(hash, ebHash.Bytes()) &&
+			slot == announcer.SlotNumber()
+	}
+	ls.config.EndorserBlockFetcher = func(
+		_ context.Context, slot uint64, hash []byte,
+	) error {
+		assert.Equal(t, announcer.SlotNumber(), slot)
+		assert.Equal(t, ebHash.Bytes(), hash)
+		fetches.Add(1)
+		held.Store(true)
+		return nil
+	}
+	ls.leiosBackfill = newLeiosBackfiller(ls.config)
+	var certified [][]byte
+	ls.config.ValidateLeiosCertificate = func(
+		_ uint64, announcingBlockHash []byte, _, _ []byte,
+	) error {
+		certified = append(certified, bytes.Clone(announcingBlockHash))
+		return nil
+	}
+	validate := func(blocks ...gledger.Block) error {
+		return ls.validateForkCandidate(
+			t.Context(), fixture.ancestorTip.Point, fixture.currentTip,
+			blocks, nil,
+		)
+	}
+
+	require.NoError(t, validate(announcer, certifier))
+	assert.Positive(t, fetches.Load())
+	require.NotEmpty(t, certified)
+	for _, hash := range certified {
+		assert.Equal(t, announcer.Hash().Bytes(), hash)
+	}
+
+	// A parent on the fork that announced nothing is still a verdict.
+	silent := dijkstraForkBlock(
+		t, announcer.BlockNumber(), announcer.SlotNumber(),
+		fixture.ancestorTip.Point.Hash,
+	)
+	orphan := dijkstraForkBlock(
+		t, silent.BlockNumber()+1, silent.SlotNumber()+20,
+		silent.Hash().Bytes(),
+		func(block *dijkstra.DijkstraBlock) {
+			block.BlockHeader.LeiosHeaderExtension = []cbor.RawMessage{
+				leiosTestRaw(t, true), {0xf6},
+			}
+			block.BlockBody.LeiosCertificate = &dijkstra.DijkstraLeiosCertificate{
+				Signers:             []byte{0x80},
+				AggregatedSignature: make([]byte, 48),
+			}
+		},
+	)
+	require.ErrorIs(
+		t, validate(silent, orphan), errLeiosCertificateWithoutAnnouncement,
+	)
 }
