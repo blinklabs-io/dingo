@@ -4901,7 +4901,7 @@ func rewardCredentialRefs(
 			validCount++
 		}
 	}
-	refsByKey := make(map[[1 + rewards.CredentialHashSize]byte]int)
+	refsByKey := make(map[[1 + rewards.CredentialHashSize]byte]int, validCount)
 	refs := make(
 		[]models.StakeCredentialRef,
 		0,
