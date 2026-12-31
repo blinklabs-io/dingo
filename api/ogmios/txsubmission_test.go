@@ -36,6 +36,7 @@ import (
 	"github.com/blinklabs-io/gouroboros/ledger/alonzo"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
+	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -440,6 +441,42 @@ func TestSubmitTransactionEncodesLedgerRejection(t *testing.T) {
 			assert.JSONEq(t, test.data, string(got.Error.Data))
 		})
 	}
+}
+
+// From Dijkstra the MEMPOOL rule reports a transaction whose inputs are all
+// spent as its own failure, which Ogmios answers with 3173 and no data. Before
+// Dijkstra the ledger reports it as a mempool failure string, answered 3997.
+// The ledger's era decides, not the transaction's: a Dijkstra ledger accepts a
+// transaction that decodes as Conway.
+func TestSubmitTransactionReportsAllInputsSpentPerEra(t *testing.T) {
+	t.Parallel()
+	spent := fmt.Errorf("validate: %w", &eras.AllInputsSpentError{})
+	submit := func(t *testing.T, era uint) (int, string, json.RawMessage) {
+		t.Helper()
+		got := call(t, &txSubmission{
+			mempool: &stubMempool{err: spent},
+			ledger:  &stubLedger{era: era},
+		}, "submitTransaction", txParams(testTxHex))
+		require.NotNil(t, got.Error)
+		return got.Error.Code, got.Error.Message, got.Error.Data
+	}
+	t.Run("dijkstra", func(t *testing.T) {
+		t.Parallel()
+		code, message, data := submit(t, dijkstra.EraIdDijkstra)
+		assert.Equal(t, 3173, code)
+		assert.Equal(t, "All inputs of the transaction are already spent. "+
+			"This usually means that the transaction has already been "+
+			"included in the ledger, so there's no need to submit it again.",
+			message)
+		assert.Empty(t, data)
+	})
+	t.Run("conway", func(t *testing.T) {
+		t.Parallel()
+		code, _, data := submit(t, conway.EraIdConway)
+		assert.Equal(t, 3997, code)
+		assert.JSONEq(t, fmt.Sprintf(`{"error":%q}`, eras.AllInputsSpentMessage),
+			string(data))
+	})
 }
 
 func TestSubmitTransactionReportsEraMismatch(t *testing.T) {
