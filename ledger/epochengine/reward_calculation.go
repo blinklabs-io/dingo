@@ -2171,8 +2171,8 @@ func PrecomputedRewardAccountAmountsMatchInputs(
 	// Member stake keyed by pool + credential, matching the account output
 	// identity. Owners never receive member rewards, so they are excluded.
 	type memberStakeKey struct {
-		pool string
-		cred string
+		pool rewards.PoolID
+		cred rewards.Credential
 	}
 	memberStakeByKey := make(map[memberStakeKey]uint64, len(stakeInputs))
 	for _, input := range stakeInputs {
@@ -2189,9 +2189,15 @@ func PrecomputedRewardAccountAmountsMatchInputs(
 		if err != nil {
 			return false
 		}
+		if len(input.PoolKeyHash) != rewards.CredentialHashSize {
+			// Only a valid pool hash can match a decoded account output.
+			continue
+		}
+		var poolID rewards.PoolID
+		copy(poolID[:], input.PoolKeyHash)
 		memberStakeByKey[memberStakeKey{
-			pool: string(input.PoolKeyHash),
-			cred: credential.Key(),
+			pool: poolID,
+			cred: credential,
 		}] = uint64(input.Stake)
 	}
 	// Any decode error, missing input, or amount overflow rejects reuse and
@@ -2202,6 +2208,8 @@ func PrecomputedRewardAccountAmountsMatchInputs(
 		if err != nil {
 			return false
 		}
+		// One conversion serves both pool-output and pool-input lookups.
+		//nolint:staticcheck // SA6001: the same key is reused
 		poolKey := string(output.PoolKeyHash)
 		poolOutput, ok := poolOutputByKey[poolKey]
 		if !ok {
@@ -2221,8 +2229,8 @@ func PrecomputedRewardAccountAmountsMatchInputs(
 				return false
 			}
 			stake, ok := memberStakeByKey[memberStakeKey{
-				pool: poolKey,
-				cred: reward.Credential.Key(),
+				pool: reward.PoolID,
+				cred: reward.Credential,
 			}]
 			if !ok {
 				return false
