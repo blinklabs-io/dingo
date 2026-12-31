@@ -3238,6 +3238,11 @@ type StakeDistribution struct {
 
 // GetStakeDistribution returns the mark stake distribution at the requested
 // snapshot epoch. Callers choose the Praos-active epoch before calling.
+//
+// Like the reference ledger's calculatePoolDistr, it holds only pools some
+// credential delegates to: the snapshot also has a row for every registered
+// pool nobody delegates to, and such a pool must not take a Leios committee
+// seat. A pool whose delegators hold nothing stays in at zero stake.
 func (lv *LedgerView) GetStakeDistribution(
 	epoch uint64,
 ) (*StakeDistribution, error) {
@@ -3256,6 +3261,9 @@ func (lv *LedgerView) GetStakeDistribution(
 	}
 
 	for _, s := range snapshots {
+		if !governance.InPoolDistribution(s) {
+			continue
+		}
 		poolKey := hex.EncodeToString(s.PoolKeyHash)
 		stake := uint64(s.TotalStake)
 		dist.PoolStakes[poolKey] = stake

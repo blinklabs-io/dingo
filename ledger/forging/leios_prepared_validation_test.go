@@ -135,7 +135,10 @@ func (p parallelPartitionTestProvider) WithParallelLeiosSelection(
 		if err != nil {
 			return nil, err
 		}
-		return &partitionTestPreparedTransaction{tx: tx, raw: bytes.Clone(raw)}, nil
+		return &partitionTestPreparedTransaction{
+			tx:  tx,
+			raw: bytes.Clone(raw),
+		}, nil
 	}
 	validate := func(
 		prepared PreparedLeiosTransaction,
@@ -195,6 +198,36 @@ func TestPreparedLeiosPartitionOffersRankingLimitMissToEndorser(
 			require.NoError(t, err)
 			require.Empty(t, ranking)
 			require.Equal(t, []MempoolTransaction{tx}, endorser)
+		})
+	}
+}
+
+func TestPreparedLeiosBoundedResultCapacity(t *testing.T) {
+	t.Parallel()
+	txs := preparationCandidates(t, 128)
+	for _, tc := range []struct {
+		name     string
+		provider PreparedLeiosSelectionProvider
+	}{
+		{"serial", serialPartitionTestProvider{}},
+		{"parallel", parallelPartitionTestProvider{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var bodies [][]byte
+			ranking, endorser, _, _, err := selectPreparedLeiosTransactions(
+				t.Context(),
+				txs,
+				tc.provider,
+				leiosSelectionLimits{caps: leiosEBCaps{maxRefs: 1}},
+				leiosSelectionBasis{preparedBodies: &bodies},
+			)
+			require.NoError(t, err)
+			require.Empty(t, ranking)
+			require.Len(t, endorser, 1)
+			require.Equal(t, 1, cap(endorser))
+			require.Len(t, bodies, 1)
+			require.Equal(t, 1, cap(bodies))
 		})
 	}
 }

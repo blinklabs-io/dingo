@@ -744,14 +744,15 @@ func (e *Engine) stakeRewardPrecomputeChunk(ctx context.Context,
 		)
 	}
 	stakeByPool := make(
-		map[string][]*models.RewardStakeInput,
+		map[rewards.PoolID][]*models.RewardStakeInput,
 		len(chunkPools),
 	)
 	for _, input := range stakeInputs {
-		if input == nil {
+		if input == nil || len(input.PoolKeyHash) != len(rewards.PoolID{}) {
 			continue
 		}
-		key := string(input.PoolKeyHash)
+		var key rewards.PoolID
+		copy(key[:], input.PoolKeyHash)
 		stakeByPool[key] = append(stakeByPool[key], input)
 	}
 	activeAccounts, refs, err := rewardActiveAccounts(ctx,
@@ -772,9 +773,11 @@ func (e *Engine) stakeRewardPrecomputeChunk(ctx context.Context,
 	var poolOutputs []*models.RewardPoolOutput
 	var accountOutputs []*models.RewardAccountOutput
 	for _, input := range chunkPools {
+		var poolID rewards.PoolID
+		copy(poolID[:], input.PoolKeyHash)
 		pool, err := rewardPoolFromInput(
 			input,
-			stakeByPool[string(input.PoolKeyHash)],
+			stakeByPool[poolID],
 			activeAccounts,
 			prefilterAccounts,
 			round.BlockCounts[string(input.PoolKeyHash)],

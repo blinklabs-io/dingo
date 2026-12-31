@@ -6510,6 +6510,9 @@ complete ledger state at its tip, so any live row of the LedgerDB set absent
 from it is marked inactive rather than deleted: accounts and DReps turn
 inactive (`ImportLedgerDB.DeactivateAccounts`, `DeactivateDreps`), a pool
 retires at the current epoch, and a live governance proposal is soft-deleted.
+A pool leaves the ledger only at an epoch boundary, so its retirement is
+recorded at the last slot before the current epoch as well as at the snapshot's
+slot; see [the import's pool rows](#pool-registrations-a-snapshot-import-writes).
 An account's import baseline turns inactive with it, so a later rollback does
 not restore the account. The set is first rolled back to the snapshot's point
 through its journal, which undoes every reward credit, withdrawal and UTxO
@@ -6765,7 +6768,7 @@ that keeps them. The body-reading lookups (`BlockBeforeSlot`, `BlockByIndex`,
 | `address_transaction` | `id`, `payment_key_id`, `payment_script`, `credential_tag`, `staking_key_id`, `transaction_id`, `slot`, `tx_index` | PK `id`; indexes `transaction_id`, `slot`; composites `(credential_tag, staking_key_id, slot, tx_index, payment_key_id)` and `(payment_key_id, slot, tx_index, transaction_id)` | API-mode address-to-transaction index. Join to `transaction.id`. `payment_key_id` and `staking_key_id` are ids in `credential` (migration `utxo-credential-dictionary`); NULL means the address has no such credential. `payment_script` distinguishes key hashes from script hashes, which share one byte namespace. A transaction's rows are the addresses of its outputs (or, when phase-2 invalid, its collateral return), inputs and collateral inputs; a reference input adds none, since db-sync's address history leaves reference inputs out. The `address-transaction-reference-only` migration removes the rows earlier indexers wrote for reference inputs (see the migration notes). `credential_tag`: 0 key hash, 1 script hash for stake-bearing addresses. The stake composite index supports credential-scoped pagination and its leading columns cover simple credential lookups; the payment composite (`idx_addr_tx_payment_position`) pages a payment hash's transactions in chain order and serves every `payment_key_id` lookup. `GetAddressTransactionsByCredential` returns each row's `payment_script` with its payment key hash, so the API builds a key or a script address from the row itself; it scans the stake composite in chain order and breaks ties within one transaction by each address's first row, then its lowest output index in that first transaction (an address being its payment key hash with its `payment_script`, since a key and a script credential can share hash bytes), matching the db-sync address id Blockfrost orders by; each address's first row and the output index are computed once per address of the account, over its whole history (a range bound cannot change a retained row's first appearance, which is never later than the row): the first slot from one pass over the account's rows on the stake composite, the first row's `tx_index` and transaction by seeks on the stake composite at that slot, and the output index by a seek on `utxo(tx_id, output_idx)`, each matching the address inside the aggregate; a NULL `payment_key_id` or `payment_script` (rows written before the column existed) matches a NULL, as the account's rows group them. The page then reads the account's rows in `(slot, tx_index)` order on the stake composite and sorts only the rows of one transaction, so it stops after its offset plus its limit. On a Preprod IndexerDB, the first page of an account with 87,269 rows over 15 addresses takes about 0.08 s this way; ordering the whole history first took about 0.35 s. It never reads the payment composite, which for a script payment key holds every account staking under that script. The slot, stake-position, and payment query indexes are deferred during bulk import. The transaction-id index remains resident because SetTransaction clears address history by transaction_id on replays. Migration `v46` stages the old transaction inventory and reconstructs typed rows from retained blocks before API startup; startup fails if required block or input history is unavailable. The rebuild finds each transaction row by hash, not by `block_index`: a valid Dijkstra transaction stores each sub-transaction as its own row ahead of itself, so `block_index` counts those levels, and a certified Leios closure transaction is stored under its ranking block while its transaction offset names the endorser block's standalone blob, from which only its body is read, its stored `valid` deciding whether it produced its outputs or only its collateral return. |
 | `transaction_metadata_label` | `id`, `transaction_id`, `label`, `slot`, `cbor_value`, `json_value` | PK `id`; unique `(transaction_id, label)`; indexes `label`, `slot`, `idx_transaction_metadata_label_label_slot` `(label, slot, transaction_id)` (schema version 58) | API-mode per-label metadata index. Join to `transaction.id`. `GetTransactionsByMetadataLabel` drives from the label rows through the `(label, slot, transaction_id)` index and joins `transaction` and `applied_transaction`, so a page reads its first rows in slot order and sorts only ties within a slot (by `block_index`, `id`) instead of every transaction carrying the label. `cbor_value` is the `DOFF` offset of the label's value CBOR in the transaction's block; no query reads it. A label row's `slot` equals its transaction's `slot`. The label, slot and label-slot indexes are deferred during bulk import and restored before API or rollback traffic; the unique key remains for idempotent inserts. |
 | `key_witness` | `id`, `transaction_id`, `type`, `vkey`, `signature`, `public_key`, `chain_code`, `attributes` | PK `id`; indexes `transaction_id`, `type` | API-mode vkey/bootstrap witnesses. Join to `transaction.id`. The type index is deferred and rebuilt before API traffic; transaction_id remains resident because SetTransaction clears witness rows on replays. |
-| `redeemer_script` | `transaction_id`, `tag`, `index`, `script_hash`, `slot`, `tx_index` | PK (`transaction_id`, `tag`, `index`); FK `transaction_id -> transaction.id` `ON DELETE CASCADE`; index `idx_redeemer_script_position` (`script_hash`, `slot`, `tx_index`, `tag`, `index`) | API-mode index of the script each redeemer executes, one row per attributed redeemer pointer, written by `storeRedeemerScripts` next to the `redeemer` rows. A redeemer pointer does not name its script: it resolves through the transaction body -- the spent input's address for a spend (the index points into the inputs sorted by transaction id and output index, not their body order; the address is read from the stored output's `payment_key` and `payment_script`), the sorted mint policy for a mint, the certificate or withdrawal credential, the voter, the proposal guardrail. A guarding redeemer resolves to the guard at its index in the body's guards set, in serialized order. A pointer that cannot be resolved (an input the index never saw, a spend of an output no script locks, a key-hash guard) has no row rather than failing the block. `slot` and `tx_index` repeat the transaction position so a script's redeemers page in chain order straight off the index; replaying a transaction deletes and rewrites its rows, and the cascade is how rollback reaches them. |
+| `redeemer_script` | `transaction_id`, `tag`, `index`, `script_hash`, `slot`, `tx_index` | PK (`transaction_id`, `tag`, `index`); FK `transaction_id -> transaction.id` `ON DELETE CASCADE`; index `idx_redeemer_script_position` (`script_hash`, `slot`, `tx_index`, `tag`, `index`) | API-mode index of the script each redeemer executes, one row per attributed redeemer pointer, written by `storeRedeemerScripts` next to the `redeemer` rows. A redeemer pointer does not name its script: it resolves through the transaction body -- the spent input's address for a spend (the index points into the inputs sorted by transaction id and output index, not their body order; the address is read from the stored output's `payment_key` and `payment_script`), the sorted mint policy for a mint, the certificate or withdrawal credential, the voter and the proposal guardrail (both stored, but not listed by `GetScriptRedeemers`). A guarding redeemer resolves to the guard at its index in the body's guards set, in serialized order. A pointer that cannot be resolved (an input the index never saw, a spend of an output no script locks, a key-hash guard) has no row rather than failing the block. `slot` and `tx_index` repeat the transaction position so a script's redeemers page in chain order straight off the index; replaying a transaction deletes and rewrites its rows, and the cascade is how rollback reaches them. |
 | `witness_scripts` | `id`, `transaction_id`, `script_hash`, `type` | PK `id`; indexes `transaction_id`, `script_hash`, `type` | API-mode witness-script references. Join `script_hash = script.hash`. The script-hash and type indexes are deferred and rebuilt before API traffic; transaction_id remains resident because SetTransaction clears witness rows on replays. |
 | `script` | `id`, `hash`, `content`, `created_slot`, `type` | PK `id`; unique `hash` (`uni_script_hash`, which serves hash lookups and is the `ON CONFLICT (hash)` target); index `type` | API-mode de-duplicated scripts by hash. `content` is the `DOFF` offset of the script's raw bytes in a block that carries it, the first one until that block expires, or a `DEXP` marker (see "Payload columns"). The type index is unused by live query predicates and is rebuilt by background maintenance. A write queues the row with the transaction's other detail rows, and the batch writes them with multi-row inserts that keep the first row of a hash, as `datum` does. |
 | `plutus_data` | `id`, `transaction_id`, `data` | PK `id`; index `transaction_id` | API-mode Plutus data from witness sets. Join to `transaction.id`. Its transaction-id index remains resident because SetTransaction clears Plutus data on replays. |
@@ -7344,7 +7347,9 @@ on-chain bytes.
 
 The API-mode off-chain metadata fetcher discovers pointers from
 `pool_registration.metadata_url`, DRep anchor rows, governance proposal/vote
-anchors, constitutions, and committee resignations. Each discovery pass reads
+anchors, constitutions, and committee resignations. With
+`offchainMetadata.enabled: false` it does not run: no pointers are discovered
+and only rows already cached are served. Each discovery pass reads
 each source table by its increasing `id` through two `sync_state` cursors, in
 pages of at most 64 rows, so memory stays bounded and restarts resume without
 loading the complete pointer history. `offchain-metadata-discovery-high-water:<source
@@ -8365,6 +8370,27 @@ writes below the cutoff in between are deleted by that prune. A read of an
 epoch below the cutoff can see it partly deleted until the prune finishes.
 Cancelling the context stops the delete before its next prefix and skips the
 staged prune; the next boundary finishes both.
+
+A staged batch of any size applies under `utxoSetApplyMu` held exclusively, so
+the reads header verification makes for every header, a pool's stake snapshot
+row (`GetPoolStakeSnapshot`) and a ready epoch summary's total
+(`GetTotalActiveStake`), do not take it. A read takes the count of batches begun
+applying (`utxoSetApplies`), lists the staged batches, reads the set, and
+reads again when the count changed, so no commit's apply lands between the
+listing and the set read; after four repeats it reads under the lock. A
+commit's apply drops its batch only once the set has it, so a listed batch the
+set already holds is applied over its rows again, and snapshot and summary
+rows are puts and deletes by epoch, type or rollback slot, which end in the
+state the last listed change left. The read does not wait for the ledger's
+apply lock, so it does not wait out the ledger's own work in an apply, such as
+the ratification job's write of the reward stake inputs, unless it exhausts its
+repeats. It still waits for the store: a batch too large for one store
+transaction applies in chunks under the Badger store's gate, held from the
+first chunk to the last, and every store read transaction, these two reads
+included, starts only once the gate is free. So with a chunked store the read
+returns once the chunked apply finishes, and a batch that fits one transaction
+holds no gate. A total the summary does not answer sums snapshot rows and still
+reads under the lock.
 
 Retained for the life of the database: `epoch`, `epoch_summary`,
 `reward_ada_pots`, `reward_snapshot`, `reward_seed_failure`,
@@ -11704,9 +11730,11 @@ page's rows with `GetUtxosByRefs` in the same read transaction.
 The script endpoints read the API script indexes. `ListScriptHashes` lists
 `script` by `id` and `CountScripts` counts its rows. `GetScriptRedeemers` reads
 `redeemer_script` for one `script_hash` in `(slot, tx_index, tag, index)` order,
-vote and propose redeemers included, though db-sync attributes no script to
-them and Blockfrost leaves them out, and `CountScriptRedeemers` counts the same
-rows; the adapter resolves each
+with `tag NOT IN (4, 5)` (vote, propose) in the `WHERE` clause, since db-sync
+stores no script hash for a vote or propose redeemer and Blockfrost leaves them
+out; limit and offset page over the remaining rows and `CountScriptRedeemers`
+counts the same rows. `storeRedeemerScripts` still writes vote and propose rows,
+so the exclusion holds for databases indexed before it. The adapter resolves each
 reference through the transaction's stored redeemers for the execution units,
 fee and datum hash. `GetScriptReferenceUtxos` selects live `utxo` rows whose
 `id` is in `utxo_reference_script` for the hash, ordered by `utxo.id`, and
@@ -13110,14 +13138,15 @@ while deferring in-epoch re-registrations through `psFutureStakePoolParams`
 until after `SNAP` (`POOLREAP` in Conway and earlier, `POOLUPDATE` in Dijkstra).
 
 A Mithril snapshot import writes a pool's registration (`ImportPool`) stamped
-at the import slot, because the snapshot carries only the pool's current
-parameters, not the certificate history that produced them. Historical
-registration lookups filter by the snapshot window, so they cannot reconstruct
-the VRF key frozen in a snapshot captured before that anchor. The imported
-Mark/Set/Go and active-distribution rows therefore store that key directly in
-`pool_stake_snapshot.vrf_key_hash`, and header validation reads it before
-registration history. A legacy imported row with no frozen key and no
-historical registration fails with
+at the import slot (but see [the import's pool
+rows](#pool-registrations-a-snapshot-import-writes)), because the snapshot
+carries only the pool's current parameters, not the certificate history that
+produced them. Historical registration lookups filter by the snapshot window,
+so they cannot reconstruct the VRF key frozen in a snapshot captured before
+that anchor. The imported Mark/Set/Go and active-distribution rows therefore
+store that key directly in `pool_stake_snapshot.vrf_key_hash`, and header
+validation reads it before registration history. A legacy imported row with no
+frozen key and no historical registration fails with
 `errVrfKeyRegistrationHistoryUnavailable`; using the current anchor
 registration would guess across a possible key rotation.
 
@@ -13134,6 +13163,35 @@ boundary promotes them. Lookups at
 the import slot can resolve current and staged parameters by their index;
 electing snapshots do not depend on those rows because they carry their own
 key.
+
+### Pool registrations a snapshot import writes
+
+A read of the registration in effect in an epoch
+(`GetPoolRegistrationsEffectiveForEpoch`) prefers one from before the epoch and
+takes a later one for a re-registration waiting for the next boundary. The rows
+an import writes at its own slot fall inside the snapshot's epoch, so the pool
+history also says what was in force when that epoch began, which the first
+boundary after the import reads:
+
+- A catch-up keeps the history from before the gap it skips. For a pool whose
+  newest registration there is not the one the snapshot holds in force,
+  `ImportLedgerDB.ImportPoolsInForce` adds the snapshot's at the last slot before
+  the epoch, after every certificate of that slot. Earlier epochs still answer
+  from the kept history. A pool with no earlier registration, as after a fresh
+  import, one that did not change, and one retired by then get no such entry:
+  they already answer with the snapshot's parameters.
+- A pool in the active distribution that is no longer registered gets a
+  placeholder registration, with no reward account, and a retirement. Both are
+  dated to the last slot before the epoch, since the pool was reaped at the
+  boundary into it. If it registers again within the epoch, that registration is
+  a first one and is in effect at once.
+- A pool a catch-up finds gone from the snapshot is retired at that slot too, for
+  the same reason.
+
+`FutureParams` rows and pending retirements keep the import slot. An era history
+that cannot place the epoch leaves every row there. The import writes these
+events to the LedgerDB set only; the SQL reads give the same answers over the
+same rows.
 
 ### `GetPoolByVrfKeyHash` and `GetFuturePoolByVrfKeyHash`
 
@@ -13326,7 +13384,12 @@ and `reward_account_credential_tag` distinguishes key-hash vs script-hash reward
 credentials when looking up the reward account. Deposit
 refunds are applied in `ApplyPoolRetirements` (ledger): the deposit is credited
 to the registered, active reward account, or added to `network_state.treasury`
-when that account is missing or inactive. Both writes are slot-keyed (the
+when that account is missing or inactive. Through Conway that account is the one
+this query returns, because POOLREAP adopts the re-registrations waiting for the
+boundary before it reaps. A Dijkstra POOLREAP runs before POOLUPDATE adopts
+them, so `ApplyPoolRetirements` takes this query's pools and deposits there and
+the reward account from `GetPoolRegistrationsEffectiveForEpoch` for the ended
+epoch. Both writes are slot-keyed (the
 `account_reward_delta` journal and the boundary `network_state` row), so a
 rollback past the boundary reverts them and re-application is deterministic.
 

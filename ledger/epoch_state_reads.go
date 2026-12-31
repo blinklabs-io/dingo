@@ -385,34 +385,74 @@ func applyStagedSnapshotOps(
 	}
 }
 
-// snapshotRowViewLocked is one pool's row of snapshotViewLocked's view, read
-// without the other rows. The caller holds utxoSetApplyMu for reading.
-func (ls *LedgerState) snapshotRowViewLocked(
+// readStableOfApplies runs read, which lays staged batches over a row of the
+// set, without utxoSetApplyMu, which a commit's apply holds exclusively for as
+// long as the set takes to write it. read lists the staged batches before it
+// reads the set, and an apply drops a batch from them only after the set has
+// it, so a batch read lists that the set already holds is applied over its own
+// rows again: a row put, or a delete of rows by epoch, type or rollback slot,
+// ends in the state its last change in the list left. That holds only while
+// no later commit has applied since the listing, because the set would then
+// hold a row newer than the listed batch wrote, which replaying the batch
+// overwrites or deletes. utxoSetApplies is raised before an apply changes the
+// set, so a count taken before the listing and unchanged after the set read
+// shows no apply began in between, and read repeats otherwise. After a few
+// repeats read runs once under the read lock, which no apply can interrupt.
+//
+// This frees the read of the ledger's apply lock only. A store that applies a
+// large batch in chunks keeps its own gate until the last chunk, and the read
+// starts its store transaction behind that gate.
+func (ls *LedgerState) readStableOfApplies(read func() error) error {
+	for range 4 {
+		applies := ls.utxoSetApplies.Load()
+		err := read()
+		if ls.utxoSetApplies.Load() == applies {
+			return err
+		}
+	}
+	ls.utxoSetApplyMu.RLock()
+	defer ls.utxoSetApplyMu.RUnlock()
+	return read()
+}
+
+// snapshotRowView is one pool's row of snapshotViewLocked's view, read
+// without the other rows and without utxoSetApplyMu (see readStableOfApplies).
+// The row comes out the same as under the lock.
+func (ls *LedgerState) snapshotRowView(
 	r EpochStateReader,
 	txn ledgerdb.Txn,
 	epoch uint64,
 	typ string,
 	poolKeyHash []byte,
 ) (*models.PoolStakeSnapshot, error) {
-	ops := ls.stagedEpochStateOps(txn)
-	row, err := r.PoolStakeSnapshot(epoch, typ, poolKeyHash)
+	var out *models.PoolStakeSnapshot
+	err := ls.readStableOfApplies(func() error {
+		ops := ls.stagedEpochStateOps(txn)
+		row, err := r.PoolStakeSnapshot(epoch, typ, poolKeyHash)
+		if err != nil {
+			return err
+		}
+		starts, err := stagedRollbackEpochStarts(r, ops)
+		if err != nil {
+			return err
+		}
+		view := make(map[string]*models.PoolStakeSnapshot, 1)
+		if row != nil {
+			view[string(poolKeyHash)] = row
+		}
+		key := poolKeyHash
+		if key == nil {
+			// A nil filter keeps every staged pool.
+			key = []byte{}
+		}
+		applyStagedSnapshotOps(view, ops, starts, epoch, typ, key)
+		out = view[string(key)]
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	starts, err := stagedRollbackEpochStarts(r, ops)
-	if err != nil {
-		return nil, err
-	}
-	view := make(map[string]*models.PoolStakeSnapshot, 1)
-	if row != nil {
-		view[string(poolKeyHash)] = row
-	}
-	if poolKeyHash == nil {
-		// A nil filter keeps every staged pool.
-		poolKeyHash = []byte{}
-	}
-	applyStagedSnapshotOps(view, ops, starts, epoch, typ, poolKeyHash)
-	return view[string(poolKeyHash)], nil
+	return out, nil
 }
 
 // epochStateReader returns the set's epoch state reader and the read mode,
@@ -622,10 +662,9 @@ func (s stagingLedgerDB) GetPoolStakeSnapshot(
 		return nil, s.ls.setFamilyUnserved(nodesettings.FamilyEpochs)
 	}
 	// Header verification reads one pool's row for every header a peer
-	// delivers, so this must not cost a read of the whole snapshot.
-	s.ls.utxoSetApplyMu.RLock()
-	defer s.ls.utxoSetApplyMu.RUnlock()
-	return s.ls.snapshotRowViewLocked(
+	// delivers, so this must not cost a read of the whole snapshot, nor wait
+	// for a commit's apply to the set.
+	return s.ls.snapshotRowView(
 		r, txn, epoch, snapshotType, poolKeyHash,
 	)
 }

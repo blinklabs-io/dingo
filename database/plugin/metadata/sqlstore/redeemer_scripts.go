@@ -45,14 +45,23 @@ func (s *Store) redeemerScriptHashes(
 	// A spend redeemer indexes the inputs in ledger set order, which a body
 	// need not list them in.
 	inputs := gscript.SortInputs(transaction.Inputs())
-	var mint lcommon.MultiAsset[lcommon.MultiAssetTypeMint]
-	if assetMint := transaction.AssetMint(); assetMint != nil {
-		mint = *assetMint
-	}
+	// The other ledger-ordered sets are built on the first redeemer that
+	// indexes them: a transaction fixes their order, and sorting per redeemer
+	// is quadratic in a transaction that runs a script per member.
+	var (
+		policies    []lcommon.Blake2b224
+		withdrawals []*lcommon.Address
+		voters      []*lcommon.Voter
+		// A built set may be empty, so nil does not mean unbuilt.
+		havePolicies, haveWithdrawals, haveVoters bool
+	)
 	var zero lcommon.ScriptHash
 	ret := make(map[lcommon.RedeemerKey]lcommon.ScriptHash)
 	for key := range witnesses.Redeemers().Iter() {
-		if key.Tag == lcommon.RedeemerTagSpend {
+		index := uint64(key.Index)
+		var purpose gscript.ScriptPurpose
+		switch key.Tag {
+		case lcommon.RedeemerTagSpend:
 			hash, ok, err := s.spendScriptHash(ctx, db, inputs, key.Index)
 			if err != nil {
 				return nil, err
@@ -61,8 +70,7 @@ func (s *Store) redeemerScriptHashes(
 				ret[key] = hash
 			}
 			continue
-		}
-		if key.Tag == lcommon.RedeemerTagGuarding {
+		case lcommon.RedeemerTagGuarding:
 			// BuildScriptPurpose takes no guards set, so a guarding redeemer
 			// resolves here: its index points into the body's guards in
 			// serialized order, as the ledger's script-purpose walk assigns it.
@@ -70,25 +78,65 @@ func (s *Store) redeemerScriptHashes(
 				ret[key] = hash
 			}
 			continue
+		case lcommon.RedeemerTagMint:
+			if !havePolicies {
+				havePolicies = true
+				if mint := transaction.AssetMint(); mint != nil {
+					// Policies returns them in ledger order.
+					policies = mint.Policies()
+				}
+			}
+			if index < uint64(len(policies)) {
+				purpose = gscript.ScriptPurposeMinting{
+					PolicyId: policies[index],
+				}
+			}
+		case lcommon.RedeemerTagReward:
+			if !haveWithdrawals {
+				haveWithdrawals = true
+				withdrawals = gscript.SortWithdrawalAddresses(
+					transaction.Withdrawals(),
+				)
+			}
+			if index < uint64(len(withdrawals)) && withdrawals[index] != nil {
+				purpose = gscript.ScriptPurposeRewarding{
+					StakeCredential: lcommon.Credential{
+						CredType:   lcommon.CredentialTypeScriptHash,
+						Credential: withdrawals[index].StakeKeyHash(),
+					},
+				}
+			}
+		case lcommon.RedeemerTagVoting:
+			if !haveVoters {
+				haveVoters = true
+				voters = gscript.SortVoters(transaction.VotingProcedures())
+			}
+			if index < uint64(len(voters)) && voters[index] != nil {
+				purpose = gscript.ScriptPurposeVoting{Voter: *voters[index]}
+			}
+		case lcommon.RedeemerTagCert, lcommon.RedeemerTagProposing:
+			// These index lists already in body order. The script hash of a
+			// purpose does not depend on the protocol version, which only
+			// shapes the script context built from it.
+			built, err := gscript.BuildScriptPurpose(
+				key,
+				nil,
+				nil,
+				lcommon.MultiAsset[lcommon.MultiAssetTypeMint]{},
+				transaction.Certificates(),
+				nil,
+				nil,
+				transaction.ProposalProcedures(),
+				nil,
+				0,
+			)
+			// A purpose that cannot be built leaves the redeemer unattributed
+			// rather than failing the block that carries it.
+			if err == nil {
+				purpose = built
+			}
 		}
-		// None of these purposes reads a resolved input, and the script hash
-		// of a purpose does not depend on the protocol version, which only
-		// shapes the script context built from it.
-		purpose, err := gscript.BuildScriptPurpose(
-			key,
-			nil,
-			inputs,
-			mint,
-			transaction.Certificates(),
-			transaction.Withdrawals(),
-			transaction.VotingProcedures(),
-			transaction.ProposalProcedures(),
-			nil,
-			0,
-		)
-		// A purpose that cannot be built leaves the redeemer unattributed
-		// rather than failing the block that carries it.
-		if err != nil || purpose == nil {
+		if purpose == nil {
 			continue
 		}
 		if hash := purpose.ScriptHash(); hash != zero {

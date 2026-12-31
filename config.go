@@ -159,6 +159,8 @@ type KoiosParityConfig struct {
 // OffchainMetadataConfig controls API-mode off-chain metadata fetching.
 // Zero values use the internal fetcher defaults.
 type OffchainMetadataConfig struct {
+	// Enabled runs the fetcher in API mode. Nil means true.
+	Enabled               *bool
 	HTTPClient            *http.Client
 	Interval              time.Duration
 	RequestTimeout        time.Duration
@@ -687,6 +689,22 @@ func (n *Node) configValidate() error {
 			internalconfig.StartEraDijkstra,
 		)
 	}
+	// Without a catch-up factory node-managed Mithril never runs, so its
+	// settings are not read.
+	if n.config.cfg.Mithril.Enabled && n.config.mithrilCatchUp != nil {
+		errs := n.config.cfg.Mithril.ValidateNodeManaged()
+		if len(errs) > 0 {
+			return errors.Join(errs...)
+		}
+		if n.config.historyExpiry.Enabled && n.config.hasIndexerDB {
+			return errors.New(
+				"node-managed Mithril with history expiry keeps only " +
+					"recent blocks, and storage mode api replays every " +
+					"block from genesis: disable history expiry, or use " +
+					"storage mode core",
+			)
+		}
+	}
 	if len(n.config.cfg.BlockProducerPools) > 0 &&
 		n.config.cfg.HasSinglePoolKeys() {
 		return errors.New(
@@ -946,6 +964,7 @@ func NewConfig(opts ...ConfigOptionFunc) Config {
 			KoiosParity:         internalconfig.DefaultKoiosParityConfig(),
 			Logging:             internalconfig.DefaultLoggingConfig(),
 			Midnight:            internalconfig.DefaultMidnightConfig(),
+			Mithril:             internalconfig.DefaultMithrilConfig(),
 			DMQ:                 internalconfig.DefaultDMQConfig(),
 			CORSAllowedOrigins:  []string{"*"},
 
@@ -2706,9 +2725,20 @@ func WithBarkLifecycleOperatorClientCommonNames(
 	}
 }
 
-// WithMithrilConfig sets the Mithril configuration, including the
-// node-managed catch-up settings under mithril.enabled.
-func WithMithrilConfig(cfg internalconfig.MithrilConfig) ConfigOptionFunc {
+// MithrilConfig configures Mithril, including node-managed catch-up. Start
+// from DefaultMithrilConfig: node-managed catch-up rejects zero window, batch,
+// worker and interval settings.
+type MithrilConfig = internalconfig.MithrilConfig
+
+// DefaultMithrilConfig returns the Mithril settings NewConfig starts from.
+// Set Enabled to turn on node-managed catch-up.
+func DefaultMithrilConfig() MithrilConfig {
+	return internalconfig.DefaultMithrilConfig()
+}
+
+// WithMithrilConfig replaces the Mithril configuration. Node-managed catch-up
+// also requires WithMithrilCatchUp.
+func WithMithrilConfig(cfg MithrilConfig) ConfigOptionFunc {
 	return func(c *Config) {
 		c.cfg.Mithril = cfg
 	}
@@ -2717,7 +2747,8 @@ func WithMithrilConfig(cfg internalconfig.MithrilConfig) ConfigOptionFunc {
 // WithMithrilCatchUp supplies the Mithril half of node-managed Mithril
 // catch-up. Run calls factory once; a nil MithrilCatchUp from it leaves the
 // node syncing from Ouroboros alone. Without this option the node never
-// contacts an aggregator, whatever mithril.enabled says.
+// contacts an aggregator, whatever mithril.enabled says. Programs embedding
+// the node pass New from the mithril/nodemithril package.
 func WithMithrilCatchUp(factory MithrilCatchUpFactory) ConfigOptionFunc {
 	return func(c *Config) {
 		c.mithrilCatchUp = factory
@@ -2728,6 +2759,8 @@ func WithMithrilCatchUp(factory MithrilCatchUpFactory) ConfigOptionFunc {
 // to when its live UTxO set cannot be brought to the ledger from a checkpoint.
 // It is independent of mithril.enabled: the network's aggregator is used. A
 // nil reimporter from the factory leaves that recovery without a source.
+// Programs embedding the node pass NewReimporter from the mithril/nodemithril
+// package.
 func WithMithrilLedgerReimport(
 	factory MithrilLedgerReimportFactory,
 ) ConfigOptionFunc {
@@ -2807,7 +2840,12 @@ func WithOffchainMetadataConfig(cfg OffchainMetadataConfig) ConfigOptionFunc {
 	return func(c *Config) {
 		// Preserve the programmatic runtime-only HTTPClient and full cfg
 		c.offchainMetadata = cfg
+		var enabled *bool
+		if cfg.Enabled != nil {
+			enabled = new(*cfg.Enabled)
+		}
 		c.cfg.OffchainMetadata = internalconfig.OffchainMetadataConfig{
+			Enabled:               enabled,
 			Interval:              cfg.Interval,
 			RequestTimeout:        cfg.RequestTimeout,
 			UserAgent:             cfg.UserAgent,
@@ -3763,7 +3801,7 @@ func (c *Config) AdvertiseAddress() string {
 }
 
 // Mithril returns the Mithril bootstrap configuration.
-func (c *Config) Mithril() internalconfig.MithrilConfig {
+func (c *Config) Mithril() MithrilConfig {
 	return c.cfg.Mithril
 }
 

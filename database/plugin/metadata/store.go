@@ -2682,8 +2682,11 @@ type MetadataStore interface {
 	// GetPoolsRetiringAtEpoch returns the pools whose effective retirement
 	// (the latest retirement not cancelled by a later re-registration, as of
 	// the boundary slot) takes effect at the given epoch, along with the
-	// reward account and deposit from their active registration. Used to apply
-	// POOLREAP deposit refunds at the epoch boundary.
+	// reward account and deposit from their latest registration, a
+	// re-registration still waiting for the boundary included. Used to apply
+	// POOLREAP deposit refunds at the epoch boundary; from the Dijkstra era the
+	// refund's reward account is that of the registration in effect in the
+	// ended epoch, from GetPoolRegistrationsEffectiveForEpoch.
 	GetPoolsRetiringAtEpoch(
 		epoch uint64,
 		boundarySlot uint64,
@@ -3269,11 +3272,11 @@ type MetadataStore interface {
 	// CountScripts returns the number of stored scripts.
 	CountScripts(txn types.Txn) (int, error)
 
-	// GetScriptRedeemers returns the redeemers that executed a script in
-	// chain order (oldest first, or newest first when descending). API
-	// storage mode only, and only for transactions applied after the
-	// redeemer_script index existed. A limit of zero or less applies no
-	// limit.
+	// GetScriptRedeemers returns the redeemers that executed a script,
+	// vote and propose redeemers excluded as Blockfrost does, in chain order (oldest
+	// first, or newest first when descending). API storage mode only, and
+	// only for transactions applied after the redeemer_script index
+	// existed. A limit of zero or less applies no limit.
 	GetScriptRedeemers(
 		hash lcommon.ScriptHash,
 		limit int,
@@ -3283,7 +3286,7 @@ type MetadataStore interface {
 	) ([]models.ScriptRedeemerRef, error)
 
 	// CountScriptRedeemers returns the number of redeemers that executed a
-	// script.
+	// script, vote and propose redeemers excluded.
 	CountScriptRedeemers(hash lcommon.ScriptHash, txn types.Txn) (int, error)
 
 	// GetScriptReferenceUtxos returns the live UTxOs carrying the script as a

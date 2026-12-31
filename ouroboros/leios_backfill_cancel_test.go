@@ -86,6 +86,12 @@ func TestFetchEndorserBlockByPointCancelledBeforeStartIsNotAPeerFailure(
 	t.Parallel()
 
 	o, cm, done := newBackfillCancelOuroboros(t, -1)
+	offerLeiosClosureForTest(
+		t,
+		o,
+		ocommon.NewPoint(3412, make([]byte, lcommon.Blake2b256Size)),
+		cm.LeiosFetchConnectionIds()...,
+	)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
@@ -147,6 +153,7 @@ func cancelBackfillInFlight(
 	point ocommon.Point,
 ) {
 	t.Helper()
+	offerLeiosClosureForTest(t, o, point, cm.LeiosFetchConnectionIds()...)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 

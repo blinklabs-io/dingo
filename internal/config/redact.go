@@ -378,6 +378,7 @@ var logPlainConfigFields = []string{
 	"NetworkMagic",
 	"OffchainMetadata.AllowPrivateAddresses",
 	"OffchainMetadata.BatchSize",
+	"OffchainMetadata.Enabled",
 	"OffchainMetadata.Interval",
 	"OffchainMetadata.MaxBytes",
 	"OffchainMetadata.RequestTimeout",

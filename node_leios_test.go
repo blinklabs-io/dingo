@@ -907,6 +907,41 @@ func TestInitLeiosVoteManagerUnsubscribesAcrossLiveLifecycleCycles(
 			"not once per accumulated live-lifecycle cycle")
 }
 
+// The node hands a vote's relay deadline to the outbound queue: a vote whose
+// event is handled only after it is not queued.
+func TestLeiosVoteSubscribersPassRelayDeadline(t *testing.T) {
+	t.Parallel()
+	for name, publish := range map[string]func(*event.EventBus, time.Time){
+		"emitted": func(bus *event.EventBus, relayUntil time.Time) {
+			bus.Publish(leios.VoteEmittedEventType, event.NewEvent(
+				leios.VoteEmittedEventType,
+				leios.VoteEmittedEvent{RelayUntil: relayUntil},
+			))
+		},
+		"received": func(bus *event.EventBus, relayUntil time.Time) {
+			bus.Publish(leios.VoteReceivedEventType, event.NewEvent(
+				leios.VoteReceivedEventType,
+				leios.VoteReceivedEvent{RelayUntil: relayUntil},
+			))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			n, _ := newLiveLifecycleTestNode(t, 1)
+			require.NoError(t, n.initLeiosVoteManager(context.Background()))
+			publish(n.eventBus, time.Now().Add(-time.Second))
+			publish(n.eventBus, time.Time{})
+			require.Eventually(t, func() bool {
+				return n.ouroboros().LeiosVoteEnqueueCount() >= 1
+			}, 2*time.Second, 10*time.Millisecond, "the live vote is queued")
+			require.Never(t, func() bool {
+				return n.ouroboros().LeiosVoteEnqueueCount() != 1
+			}, 250*time.Millisecond, 10*time.Millisecond,
+				"the expired vote is not queued")
+		})
+	}
+}
+
 func TestLeiosPersistenceRetentionRequiresStabilityWindow(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {

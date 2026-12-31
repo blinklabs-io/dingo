@@ -504,7 +504,7 @@ type Ouroboros struct {
 	// running: a second start would fail and drop the server cursor.
 	leiosNotifyStartedMu sync.Mutex
 	leiosNotifyStarted   map[ouroboros.ConnectionId]*ouroboros.Connection
-	// leiosVoteEnqueueCount counts EnqueueLeiosPrototypeVote calls -- see
+	// leiosVoteEnqueueCount counts votes queued for diffusion -- see
 	// LeiosVoteEnqueueCount's doc comment for why this, not a queue-depth
 	// check, is what tests must use.
 	leiosVoteEnqueueCount atomic.Uint64

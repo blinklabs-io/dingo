@@ -865,6 +865,39 @@ func TestBuildDingoConfigForwardsAdvertiseAddress(t *testing.T) {
 	}
 }
 
+func TestBuildDingoConfigForwardsOffchainMetadataEnabled(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		setting *bool
+		enabled bool
+	}{
+		{setting: nil, enabled: true},
+		{setting: new(true), enabled: true},
+		{setting: new(false), enabled: false},
+	} {
+		cfg := &config.Config{
+			OffchainMetadata: config.OffchainMetadataConfig{
+				Enabled: tc.setting,
+			},
+		}
+		built := buildDingoConfig(
+			cfg,
+			slog.New(slog.NewTextHandler(new(bytes.Buffer), nil)),
+			nil,
+			nil,
+			false,
+			dingo.StorageModeAPI,
+			30*time.Second,
+			chainsync.DefaultStallTimeout,
+			chainsync.HeaderSyncStrategyPrimary,
+		)
+		if got := built.OffchainMetadata().FetcherEnabled(); got != tc.enabled {
+			t.Fatalf("offchainMetadata.enabled = %t, want %t", got, tc.enabled)
+		}
+	}
+}
+
 // TestBuildDingoConfigForwardsBlockProducerPools covers the pool list, which
 // TestBuildDingoConfigForwardsScalarConfigFields skips as a slice of structs.
 // Without it a multi-pool config would reach the node with no keys at all.

@@ -623,6 +623,9 @@ func ogmiosDijkstraParameters(
 	perBlock := ogmios.Bytes(p.MaxRefScriptSizePerBlock)
 	out.MaxReferenceScriptsSizePerTransaction = &perTx
 	out.MaxReferenceScriptsSizePerBlock = &perBlock
+	if out.DijkstraParameters, err = ogmios.NewDijkstraParameters(p); err != nil {
+		return out, fmt.Errorf("%w: %w", errPParamsInvalid, err)
+	}
 	return out, nil
 }
 

@@ -12,10 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package nodemithril implements dingo.MithrilCatchUp on the mithril
-// package. The root dingo package cannot import mithril, which depends on
-// internal/node, so the serve command passes New to the node through
-// dingo.WithMithrilCatchUp.
+// Package nodemithril implements dingo.MithrilCatchUp and
+// dingo.MithrilLedgerReimporter on the mithril package. The root dingo package
+// cannot import mithril, which depends on internal/node, so a program composing
+// a node passes these factories in:
+//
+//	mithrilCfg := dingo.DefaultMithrilConfig()
+//	mithrilCfg.Enabled = true
+//	cfg := dingo.NewConfig(
+//		dingo.WithMithrilConfig(mithrilCfg),
+//		dingo.WithMithrilCatchUp(nodemithril.New),
+//		dingo.WithMithrilLedgerReimport(nodemithril.NewReimporter),
+//		// network, storage and the other node options
+//	)
 package nodemithril
 
 import (
