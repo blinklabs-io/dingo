@@ -148,7 +148,7 @@ func requireSpendRangeUsesIndex(t *testing.T, store *Store) {
 	}
 	for name, statement := range map[string]string{
 		"un-spend":    utxoUnspendAfterSlotQuery,
-		"stake sweep": utxoStakeRefsDeletedAfterSlotQuery,
+		"stake sweep": spentStakeRefsAfterSlotSQL(store.dialect.Name()),
 	} {
 		require.Contains(t, explain(statement), "idx_utxo_spend_slot", name)
 	}
