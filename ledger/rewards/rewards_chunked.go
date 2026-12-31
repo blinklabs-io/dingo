@@ -260,6 +260,7 @@ func CalculateBaseRewards(
 	)
 	poolRewards := make([]PoolReward, len(poolOrder))
 	baseTotals := make([]uint64, len(poolOrder))
+	var optimalWork optimalPoolRewardWorkspace
 	for i, index := range poolOrder {
 		pool := poolSummaries[index]
 		poolReward, err := calculatePoolRewardsWithFactors(
@@ -270,6 +271,7 @@ func CalculateBaseRewards(
 			totalBlocksProduced,
 			params,
 			factors,
+			&optimalWork,
 		)
 		if err != nil {
 			return RoundTotals{}, nil, fmt.Errorf(

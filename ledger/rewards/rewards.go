@@ -437,6 +437,7 @@ func Calculate(
 	// the CIP-0163 full-pot apportionment below.
 	poolRewards := make([]PoolReward, len(pools))
 	baseTotals := make([]uint64, len(pools))
+	var optimalWork optimalPoolRewardWorkspace
 	for i, pool := range pools {
 		poolReward, err := calculatePoolRewardsWithFactors(
 			pool,
@@ -446,6 +447,7 @@ func Calculate(
 			totalBlocks,
 			params,
 			factors,
+			&optimalWork,
 		)
 		if err != nil {
 			return nil, fmt.Errorf(
@@ -1290,7 +1292,7 @@ func calculatePoolRewards(
 ) (PoolReward, error) {
 	return calculatePoolRewardsWithFactors(
 		pool, availableRewards, totalActiveStake, totalCirculation,
-		totalBlocks, params, nil,
+		totalBlocks, params, nil, nil,
 	)
 }
 
@@ -1302,6 +1304,7 @@ func calculatePoolRewardsWithFactors(
 	totalBlocks uint64,
 	params Parameters,
 	factors *optimalPoolRewardFactors,
+	optimalWork *optimalPoolRewardWorkspace,
 ) (PoolReward, error) {
 	ret := PoolReward{
 		PoolID:     pool.ID,
@@ -1339,6 +1342,7 @@ func calculatePoolRewardsWithFactors(
 		optimalReward = optimalPoolRewardCheckedWithFactors(
 			factors, params.PledgeInfluence, pool.DelegatedStake,
 			pool.Pledge, totalCirculation, params.pledgeLeverageCap(),
+			optimalWork,
 		)
 	}
 	if optimalReward.Sign() < 0 {
@@ -1620,13 +1624,20 @@ func optimalPoolRewardChecked(
 		prepareOptimalPoolRewardFactors(
 			availableRewards, optimalPoolCount, a0, totalStake,
 		),
-		a0, poolStake, pledge, totalStake, pledgeLeverage,
+		a0, poolStake, pledge, totalStake, pledgeLeverage, nil,
 	)
 }
 
 type optimalPoolRewardFactors struct {
 	z0   big.Rat
 	left big.Rat
+}
+
+// An optimalPoolRewardWorkspace belongs to one sequential reward calculation.
+type optimalPoolRewardWorkspace struct {
+	stakeInt, pledgeInt, totalInt          big.Int
+	sigma, pledgeRatio, leverageCap        big.Rat
+	inner, scratch, numerator, denominator big.Int
 }
 
 func prepareOptimalPoolRewardFactors(
@@ -1656,19 +1667,22 @@ func optimalPoolRewardCheckedWithFactors(
 	pledge uint64,
 	totalStake uint64,
 	pledgeLeverage *big.Rat,
+	work *optimalPoolRewardWorkspace,
 ) *big.Int {
 	if factors == nil {
 		return new(big.Int)
 	}
 	z0 := &factors.z0
-	var stakeInt, pledgeInt, totalInt big.Int
-	stakeInt.SetUint64(poolStake)
-	pledgeInt.SetUint64(pledge)
-	totalInt.SetUint64(totalStake)
-	var sigma, pledgeRatio big.Rat
-	sigma.SetFrac(&stakeInt, &totalInt)
-	pledgeRatio.SetFrac(&pledgeInt, &totalInt)
-	s := &sigma
+	var localWork optimalPoolRewardWorkspace
+	if work == nil {
+		work = &localWork
+	}
+	work.stakeInt.SetUint64(poolStake)
+	work.pledgeInt.SetUint64(pledge)
+	work.totalInt.SetUint64(totalStake)
+	work.sigma.SetFrac(&work.stakeInt, &work.totalInt)
+	work.pledgeRatio.SetFrac(&work.pledgeInt, &work.totalInt)
+	s := &work.sigma
 	if s.Cmp(z0) > 0 {
 		s = z0
 	}
@@ -1679,13 +1693,12 @@ func optimalPoolRewardCheckedWithFactors(
 	// the pledge-influence term negative; with a0 > 0 and L = 0 (or any L below
 	// about a0*p'/z0) the whole product is negative, and so is the result.
 	if pledgeLeverage != nil {
-		var leverageCap big.Rat
-		leverageCap.Mul(pledgeLeverage, &pledgeRatio)
-		if leverageCap.Cmp(s) < 0 {
-			s = &leverageCap
+		work.leverageCap.Mul(pledgeLeverage, &work.pledgeRatio)
+		if work.leverageCap.Cmp(s) < 0 {
+			s = &work.leverageCap
 		}
 	}
-	p := &pledgeRatio
+	p := &work.pledgeRatio
 	if p.Cmp(z0) > 0 {
 		p = z0
 	}
@@ -1697,28 +1710,27 @@ func optimalPoolRewardCheckedWithFactors(
 	pn, pd := p.Num(), p.Denom()
 	k := z0.Denom()
 	a, b := a0.Num(), a0.Denom()
-	var inner, scratch, numerator, denominator big.Int
-	inner.Mul(sn, pd)
-	scratch.Mul(pn, sd)
-	inner.Sub(&inner, &scratch)
-	scratch.Mul(k, pn)
-	scratch.Mul(&scratch, sn)
-	inner.Add(&inner, &scratch)
+	work.inner.Mul(sn, pd)
+	work.scratch.Mul(pn, sd)
+	work.inner.Sub(&work.inner, &work.scratch)
+	work.scratch.Mul(k, pn)
+	work.scratch.Mul(&work.scratch, sn)
+	work.inner.Add(&work.inner, &work.scratch)
 
-	numerator.Mul(sn, b)
-	numerator.Mul(&numerator, pd)
-	numerator.Mul(&numerator, pd)
-	scratch.Mul(pn, a)
-	scratch.Mul(&scratch, k)
-	scratch.Mul(&scratch, &inner)
-	numerator.Add(&numerator, &scratch)
+	work.numerator.Mul(sn, b)
+	work.numerator.Mul(&work.numerator, pd)
+	work.numerator.Mul(&work.numerator, pd)
+	work.scratch.Mul(pn, a)
+	work.scratch.Mul(&work.scratch, k)
+	work.scratch.Mul(&work.scratch, &work.inner)
+	work.numerator.Add(&work.numerator, &work.scratch)
 
-	denominator.Mul(b, sd)
-	denominator.Mul(&denominator, pd)
-	denominator.Mul(&denominator, pd)
-	numerator.Mul(&numerator, factors.left.Num())
-	denominator.Mul(&denominator, factors.left.Denom())
-	return new(big.Int).Div(&numerator, &denominator)
+	work.denominator.Mul(b, sd)
+	work.denominator.Mul(&work.denominator, pd)
+	work.denominator.Mul(&work.denominator, pd)
+	work.numerator.Mul(&work.numerator, factors.left.Num())
+	work.denominator.Mul(&work.denominator, factors.left.Denom())
+	return new(big.Int).Div(&work.numerator, &work.denominator)
 }
 
 func leaderRewardChecked(
