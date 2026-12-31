@@ -2514,6 +2514,25 @@ type MithrilConfig struct {
 	Server MithrilServerConfig `yaml:"server"`
 }
 
+// DefaultMithrilConfig returns the Mithril settings a node starts from.
+// Enabled is false.
+func DefaultMithrilConfig() MithrilConfig {
+	return MithrilConfig{
+		WindowChunks:       DefaultMithrilWindowChunks,
+		BatchChunks:        DefaultMithrilBatchChunks,
+		DownloadWorkers:    DefaultMithrilDownloadWorkers,
+		MinGapChunks:       DefaultMithrilMinGapChunks,
+		CheckInterval:      DefaultMithrilCheckInterval,
+		RetryBackoff:       DefaultMithrilRetryBackoff,
+		Backend:            "v2",
+		CleanupAfterLoad:   true,
+		VerifyCertificates: true,
+		Server: MithrilServerConfig{
+			Port: DefaultMithrilServerPort,
+		},
+	}
+}
+
 // MithrilServerConfig holds configuration for producing Mithril snapshot
 // artifacts and serving them over HTTP. All endpoints accept anonymous requests.
 type MithrilServerConfig struct {
@@ -2771,22 +2790,7 @@ func newDefaultConfig() *Config {
 		// KES configuration defaults (mainnet values)
 		SlotsPerKESPeriod: 129600, // 1.5 days at 1 second per slot
 		MaxKESEvolutions:  62,     // 2^6 - 2 for KES depth 6
-		// Mithril defaults
-		Mithril: MithrilConfig{
-			Enabled:            false,
-			WindowChunks:       DefaultMithrilWindowChunks,
-			BatchChunks:        DefaultMithrilBatchChunks,
-			DownloadWorkers:    DefaultMithrilDownloadWorkers,
-			MinGapChunks:       DefaultMithrilMinGapChunks,
-			CheckInterval:      DefaultMithrilCheckInterval,
-			RetryBackoff:       DefaultMithrilRetryBackoff,
-			Backend:            "v2",
-			CleanupAfterLoad:   true,
-			VerifyCertificates: true,
-			Server: MithrilServerConfig{
-				Port: DefaultMithrilServerPort,
-			},
-		},
+		Mithril:           DefaultMithrilConfig(),
 		// Database lifecycle defaults
 		DatabaseLifecycle: DatabaseLifecycleConfig{
 			SnapshotEveryNEpochs:   1,

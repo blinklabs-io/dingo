@@ -1458,3 +1458,42 @@ func TestWithTxSubmissionMaxPerSecondUpdatesRuntimeMirror(t *testing.T) {
 		})
 	}
 }
+
+func TestProgrammaticMithrilCatchUpValidation(t *testing.T) {
+	t.Parallel()
+
+	require.Equal(t, DefaultMithrilConfig(), new(NewConfig()).Mithril())
+
+	enabled := DefaultMithrilConfig()
+	enabled.Enabled = true
+	factory := func(MithrilCatchUpParams) (MithrilCatchUp, error) {
+		return nil, nil
+	}
+	validate := func(opts ...ConfigOptionFunc) error {
+		opts = append(opts,
+			WithNetworkMagic(42),
+			WithListeners(ListenerConfig{
+				ListenNetwork: "tcp",
+				ListenAddress: "127.0.0.1:0",
+			}),
+		)
+		return (&Node{config: NewConfig(opts...)}).configValidate()
+	}
+
+	require.NoError(t, validate(
+		WithMithrilConfig(enabled), WithMithrilCatchUp(factory),
+	))
+	// A hand-built config has no check interval, which the coordinator's
+	// ticker would panic on.
+	handBuilt := MithrilConfig{Enabled: true}
+	require.ErrorContains(t, validate(
+		WithMithrilConfig(handBuilt), WithMithrilCatchUp(factory),
+	), "mithril.checkInterval")
+	require.NoError(t, validate(WithMithrilConfig(handBuilt)))
+	require.ErrorContains(t, validate(
+		WithMithrilConfig(enabled),
+		WithMithrilCatchUp(factory),
+		WithStorageMode(StorageModeAPI),
+		WithHistoryExpiry(HistoryExpiryConfig{Enabled: true}),
+	), "history expiry")
+}

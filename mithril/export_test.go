@@ -22,7 +22,7 @@ import (
 
 // This file is compiled only into this package's tests, and exports to the
 // external mithril_test package what a test there needs: it can import the
-// packages that import mithril (internal/nodemithril), which a test inside
+// packages that import mithril (mithril/nodemithril), which a test inside
 // package mithril cannot.
 
 // TestAggregator is a v2 mock aggregator serving a certified artifact.
