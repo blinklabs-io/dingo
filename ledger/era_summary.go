@@ -15,6 +15,7 @@
 package ledger
 
 import (
+	"context"
 	"errors"
 	"time"
 
@@ -49,5 +50,7 @@ func (ls *LedgerState) GetPParamsForEpoch(
 	if era.DecodePParamsFunc == nil {
 		return nil, nil
 	}
-	return ls.loadPersistedProtocolParameters(epoch, era, nil)
+	return ls.loadPersistedProtocolParameters(
+		context.Background(), epoch, era, nil,
+	)
 }

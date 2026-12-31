@@ -557,7 +557,7 @@ func TestLoadPParamsRehydratesPersistedDijkstraProtocolParameters(
 
 	cfg := dijkstraRetentionNodeConfig(t)
 	ls := dijkstraRetentionRestartLedgerState(t, cfg)
-	require.NoError(t, ls.loadPParams())
+	require.NoError(t, ls.loadPParams(t.Context()))
 	retained, ok := ls.currentPParams.(*gdijkstra.DijkstraProtocolParameters)
 	require.True(t, ok)
 	assertDijkstraRetentionPParams(t, retained)
@@ -571,7 +571,7 @@ func TestLoadPParamsRejectsInvalidRehydratedDijkstraCommitteeParameters(
 	cfg := dijkstraRetentionNodeConfigWithCommitteeParameters(t, 0.5, 0.6)
 	ls := dijkstraRetentionRestartLedgerState(t, cfg)
 
-	err := ls.loadPParams()
+	err := ls.loadPParams(t.Context())
 	require.ErrorContains(t, err, "validate persisted Dijkstra pparams")
 	require.ErrorContains(
 		t,

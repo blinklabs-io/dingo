@@ -76,6 +76,7 @@ func TestLoadPersistedDijkstraGenesisCostModel(t *testing.T) {
 			}
 			engine := epochengine.New(engineConfig, sqlHost{ldb: ldb})
 			loaded, err := engine.LoadPersistedProtocolParameters(
+				t.Context(),
 				7,
 				eras.DijkstraEraDesc,
 				nil,

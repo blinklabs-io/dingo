@@ -15,6 +15,7 @@
 package ledger
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"time"
@@ -139,6 +140,7 @@ func (ls *LedgerState) leiosEpochsForSlots(
 }
 
 func (ls *LedgerState) leiosPParamsForEpoch(
+	ctx context.Context,
 	snapshot *consensusSnapshot,
 	epoch models.Epoch,
 ) (*dijkstra.DijkstraProtocolParameters, error) {
@@ -155,6 +157,7 @@ func (ls *LedgerState) leiosPParamsForEpoch(
 		}
 		var err error
 		pparams, err = ls.loadPersistedProtocolParameters(
+			ctx,
 			epoch.EpochId,
 			*era,
 			nil,
@@ -194,7 +197,9 @@ func (ls *LedgerState) LeiosCertificationGap(
 	if err != nil {
 		return 0, err
 	}
-	pparams, err := ls.leiosPParamsForEpoch(snapshot, epoch)
+	pparams, err := ls.leiosPParamsForEpoch(
+		context.Background(), snapshot, epoch,
+	)
 	if err != nil {
 		return 0, fmt.Errorf(
 			"resolve certification protocol parameters: %w",
@@ -214,11 +219,14 @@ func (ls *LedgerState) CheckLeiosCertificationTiming(
 	announcingSlot uint64,
 	slot uint64,
 ) error {
-	_, err := ls.checkLeiosCertificationTiming(announcingSlot, slot)
+	_, err := ls.checkLeiosCertificationTiming(
+		context.Background(), announcingSlot, slot,
+	)
 	return err
 }
 
 func (ls *LedgerState) checkLeiosCertificationTiming(
+	ctx context.Context,
 	announcingSlot uint64,
 	slot uint64,
 ) (models.Epoch, error) {
@@ -238,7 +246,7 @@ func (ls *LedgerState) checkLeiosCertificationTiming(
 	if announcingEpoch.EpochId != certifyingEpoch.EpochId {
 		return models.Epoch{}, errLeiosCertificateAcrossEpochBoundary
 	}
-	pparams, err := ls.leiosPParamsForEpoch(snapshot, announcingEpoch)
+	pparams, err := ls.leiosPParamsForEpoch(ctx, snapshot, announcingEpoch)
 	if err != nil {
 		return models.Epoch{}, fmt.Errorf(
 			"resolve certification protocol parameters: %w",

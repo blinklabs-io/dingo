@@ -520,6 +520,7 @@ func (ls *LedgerState) govStatePParams(
 	}
 	prevEpoch := epoch.EpochId - 1
 	prevReply, err := ls.historicalProtocolParameters(
+		ctx,
 		ls.loadConsensusSnapshot(), prevEpoch, at, txn,
 	)
 	if err != nil {

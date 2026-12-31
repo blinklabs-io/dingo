@@ -2606,6 +2606,7 @@ func TestMalformedGenesisDelegationDoesNotBlamePeer(t *testing.T) {
 	ls.publishSnapshotsLocked()
 
 	handled, err := ls.verifyGenesisDelegateHeaderWithEpochCache(
+		t.Context(),
 		tb.block, false, ls.epochCacheSnapshot(),
 	)
 	require.True(t, handled)
@@ -2713,6 +2714,7 @@ func TestGenesisOverlayStateDefersAcrossEpochs(t *testing.T) {
 	ls.publishSnapshotsLocked()
 
 	handled, err := ls.verifyGenesisDelegateHeaderWithEpochCache(
+		t.Context(),
 		&mockBabbageBlock{slot: uint64(firstEpoch.LengthInSlots) + 1},
 		true,
 		ls.epochCacheSnapshot(),
@@ -2853,6 +2855,7 @@ func TestGenesisOverlayUsesEffectiveEpochPParamsAtBoundary(t *testing.T) {
 		slot:  172_780,
 	}
 	_, status, err := ls.genesisOverlayDelegationForBlockWithEpochCache(
+		t.Context(),
 		precedingBlock,
 		genesisCfg.ShelleyGenesis(),
 		ls.epochCacheSnapshot(),
@@ -2865,6 +2868,7 @@ func TestGenesisOverlayUsesEffectiveEpochPParamsAtBoundary(t *testing.T) {
 		slot:  172_836,
 	}
 	_, status, err = ls.genesisOverlayDelegationForBlockWithEpochCache(
+		t.Context(),
 		block,
 		genesisCfg.ShelleyGenesis(),
 		ls.epochCacheSnapshot(),
@@ -2938,10 +2942,11 @@ func TestGenesisOverlayBoundaryBlockUsesBodyEraPParams(t *testing.T) {
 		Block: tb.block,
 		slot:  86_400,
 	}
-	pparams := ls.genesisOverlayProtocolParamsForBlock(block)
+	pparams := ls.genesisOverlayProtocolParamsForBlock(t.Context(), block)
 	require.NotNil(t, pparams)
 	assert.Equal(t, big.NewRat(1, 1), epochengine.DecentralizationParam(pparams))
 	handled, err := ls.verifyGenesisDelegateHeaderWithEpochCache(
+		t.Context(),
 		block, false, ls.epochCacheSnapshot(),
 	)
 	require.NoError(t, err)
@@ -3005,7 +3010,7 @@ func TestGenesisOverlayBoundaryBlockUsesBoundaryEpochPredecessorPParams(
 		Block: &mockBabbageBlock{slot: 86_400},
 		slot:  86_400,
 	}
-	pparams := ls.genesisOverlayProtocolParamsForBlock(block)
+	pparams := ls.genesisOverlayProtocolParamsForBlock(t.Context(), block)
 	require.NotNil(t, pparams)
 	require.Equal(t, big.NewRat(1, 1), epochengine.DecentralizationParam(pparams))
 }
@@ -3078,6 +3083,7 @@ func TestVerifyBlockHeaderState_GenesisDelegateNonOverlaySlotUsesPoolThreshold(
 	seedPoolStakeSnapshot(t, db, 4, dummyPool, 1_000_000_000_000_000_000)
 
 	_, status, err := ls.genesisOverlayDelegationForBlockWithEpochCache(
+		t.Context(),
 		tb.block,
 		ls.config.CardanoNodeConfig.ShelleyGenesis(),
 		ls.epochCacheSnapshot(),
@@ -6204,11 +6210,12 @@ func TestGenesisOverlayUnresolvablePParamsDefers(t *testing.T) {
 	}
 	require.Nil(
 		t,
-		ls.genesisOverlayProtocolParamsForBlock(block),
+		ls.genesisOverlayProtocolParamsForBlock(t.Context(), block),
 		"fixture must reach the unresolvable-parameters branch",
 	)
 
 	_, status, err := ls.genesisOverlayDelegationForBlockWithEpochCache(
+		t.Context(),
 		block,
 		genesisCfg.ShelleyGenesis(),
 		ls.epochCacheSnapshot(),
@@ -7416,6 +7423,7 @@ func TestGenesisOverlayRejectsUnavailableProtocolParams(t *testing.T) {
 			}
 			ls.publishSnapshotsLocked()
 			handled, err := ls.verifyGenesisDelegateHeaderWithEpochCache(
+				t.Context(),
 				&mockBabbageBlock{slot: 50}, false, ls.epochCacheSnapshot(),
 			)
 			if available {
@@ -9775,10 +9783,11 @@ func TestGenesisOverlayForecastsNextEpochInEraUpdate(t *testing.T) {
 		Block: &mockBabbageBlock{slot: 172_836},
 		slot:  172_836,
 	}
-	pparams := ls.genesisOverlayProtocolParamsForBlock(block)
+	pparams := ls.genesisOverlayProtocolParamsForBlock(t.Context(), block)
 	require.NotNil(t, pparams)
 	require.Equal(t, big.NewRat(0, 1), epochengine.DecentralizationParam(pparams))
 	_, status, err := ls.genesisOverlayDelegationForBlockWithEpochCache(
+		t.Context(),
 		block,
 		genesisCfg.ShelleyGenesis(),
 		ls.epochCache,
@@ -9850,7 +9859,7 @@ func TestGenesisOverlayKeepsFrozenParametersAfterEmptyEpoch(t *testing.T) {
 		Block: &mockBabbageBlock{slot: 3*86_400 + 36},
 		slot:  3*86_400 + 36,
 	}
-	pparams := ls.genesisOverlayProtocolParamsForBlock(block)
+	pparams := ls.genesisOverlayProtocolParamsForBlock(t.Context(), block)
 	require.NotNil(t, pparams)
 	require.Equal(t, big.NewRat(1, 1), epochengine.DecentralizationParam(pparams))
 }

@@ -29,12 +29,13 @@ import (
 // Dijkstra's genesis-only stake thresholds and an absent genesis V4 cost model.
 // Explicitly stored cost models always take precedence over genesis.
 func (e *Engine) LoadPersistedProtocolParameters(
+	ctx context.Context,
 	epoch uint64,
 	era eras.EraDesc,
 	txn ledgerdb.Txn,
 ) (lcommon.ProtocolParameters, error) {
 	return e.loadPersistedProtocolParametersWith(
-		context.Background(), epoch, era, era.DecodePParamsFunc, txn,
+		ctx, epoch, era, era.DecodePParamsFunc, txn,
 	)
 }
 
