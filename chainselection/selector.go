@@ -4303,10 +4303,11 @@ func (cs *ChainSelector) compareTransportLocked(
 			}
 		}
 	}
-	if connIdA.String() < connIdB.String() {
+	aKey, bKey := connIdA.String(), connIdB.String()
+	if aKey < bKey {
 		return ChainABetter
 	}
-	if connIdB.String() < connIdA.String() {
+	if bKey < aKey {
 		return ChainBBetter
 	}
 	return ChainEqual

@@ -19,7 +19,6 @@ import (
 	"strings"
 	"testing"
 
-	"connectrpc.com/connect"
 	"github.com/blinklabs-io/gouroboros/ledger/byron"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/plutigo/data"
@@ -161,10 +160,10 @@ func TestBetaConversionReportsEvalErrorsAndTraces(t *testing.T) {
 	require.Equal(t, "trace line", beta.GetTraces()[0].GetMsg())
 }
 
-// v1beta has no purpose for a guarding redeemer, so the transaction fails with
-// Unimplemented rather than carrying a redeemer whose purpose reads as unset.
-// v1alpha, which has no witness-set redeemers, still converts it.
-func TestBetaGuardingRedeemerIsUnimplemented(t *testing.T) {
+// v1beta has no purpose for a guarding redeemer. cardano-node serves it with
+// purpose UNSPECIFIED, listed after every other purpose, so the transaction
+// and any block holding it still convert.
+func TestBetaGuardingRedeemerHasUnspecifiedPurpose(t *testing.T) {
 	t.Parallel()
 	tx := richConwayTx(t)
 	tx.WitnessSet.WsRedeemers.Redeemers[lcommon.RedeemerKey{
@@ -178,9 +177,27 @@ func TestBetaGuardingRedeemerIsUnimplemented(t *testing.T) {
 	_, err := wireV1Alpha.cardanoTx(tx)
 	require.NoError(t, err)
 
-	_, err = wireV1Beta.cardanoTx(tx)
-	require.Error(t, err)
-	require.Equal(t, connect.CodeUnimplemented, connect.CodeOf(err))
+	alphaTx, err := wireV1Beta.cardanoTx(tx)
+	require.NoError(t, err)
+	converted, err := alphaToBetaMessage(alphaTx)
+	require.NoError(t, err)
+	betaTx, ok := converted.(*betacardano.Tx)
+	require.True(t, ok, "converted to %T", converted)
+	redeemers := betaTx.GetWitnesses().GetRedeemers()
+	require.Len(t, redeemers, 3)
+	last := redeemers[len(redeemers)-1]
+	require.Equal(
+		t,
+		betacardano.RedeemerPurpose_REDEEMER_PURPOSE_UNSPECIFIED,
+		last.GetPurpose(),
+	)
+	require.Equal(t, uint32(0), last.GetIndex())
+	require.Equal(t, uint64(1), last.GetExUnits().GetSteps())
+	require.Equal(
+		t,
+		betacardano.RedeemerPurpose_REDEEMER_PURPOSE_SPEND,
+		redeemers[0].GetPurpose(),
+	)
 }
 
 // gouroboros converts no Byron block or transaction, so v1alpha answers with

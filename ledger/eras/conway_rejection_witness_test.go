@@ -445,10 +445,14 @@ func missingAndInvalidWitnessTx(
 
 // cardano-node reports a witness that is missing and a signature that does
 // not verify, missing first, though gouroboros stops at the signature.
-func requireMissingBeforeInvalidWitnesses(
+// requireWitnessFailureOrder checks that err reports both the missing input
+// witness for owner and the invalid signature, the missing one first when
+// missingFirst is set.
+func requireWitnessFailureOrder(
 	t *testing.T,
 	err error,
 	owner lcommon.Blake2b224,
+	missingFirst bool,
 ) {
 	t.Helper()
 	missingAt := ruleFailureIndex(t, err, func(failure error) bool {
@@ -461,7 +465,11 @@ func requireMissingBeforeInvalidWitnesses(
 	})
 	require.GreaterOrEqual(t, missingAt, 0, "no missing-witness failure in %v", err)
 	require.GreaterOrEqual(t, invalidAt, 0, "no signature failure in %v", err)
-	assert.Less(t, missingAt, invalidAt)
+	if missingFirst {
+		assert.Less(t, missingAt, invalidAt)
+	} else {
+		assert.Less(t, invalidAt, missingAt)
+	}
 	missing, ok := errors.AsType[*MissingVKeyWitnessesError](err)
 	require.True(t, ok)
 	assert.Equal(t, []lcommon.Blake2b224{owner}, missing.KeyHashes)
@@ -475,10 +483,10 @@ func TestValidateTxConwayReportsMissingWitnessesBeforeInvalidSignatures(
 
 	err := ValidateTxConway(tx, 0, ls, &conway.ConwayProtocolParameters{})
 
-	requireMissingBeforeInvalidWitnesses(t, err, owner)
+	requireWitnessFailureOrder(t, err, owner, true)
 }
 
-func TestValidateTxBabbageReportsMissingWitnessesBeforeInvalidSignatures(
+func TestValidateTxBabbageReportsInvalidSignaturesBeforeMissingWitnesses(
 	t *testing.T,
 ) {
 	t.Parallel()
@@ -488,5 +496,66 @@ func TestValidateTxBabbageReportsMissingWitnessesBeforeInvalidSignatures(
 
 	err = ValidateTxBabbage(tx, 0, ls, &babbage.BabbageProtocolParameters{})
 
-	requireMissingBeforeInvalidWitnesses(t, err, owner)
+	requireWitnessFailureOrder(t, err, owner, false)
+}
+
+// A required signer's missing witness comes from a rule that runs before the
+// signature rule, with or without a key-locked input that also lacks one.
+func TestValidateTxBabbageReportsInvalidSignaturesBeforeMissingSigners(
+	t *testing.T,
+) {
+	t.Parallel()
+	signer := rejectionTestHash28(0x55)
+	owner := rejectionTestHash28(0x44)
+	for _, tc := range []struct {
+		name     string
+		owned    bool
+		expected []lcommon.Blake2b224
+	}{
+		{name: "signer only", expected: []lcommon.Blake2b224{signer}},
+		{
+			name:     "signer and input",
+			owned:    true,
+			expected: []lcommon.Blake2b224{owner, signer},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			spent := rejectionTestInput(0x01)
+			ls := newMockLedgerState()
+			if tc.owned {
+				ls.addUtxo(spent, rejectionTestOutput(t, owner, 10_000_000, nil))
+			}
+			vkey, key := witnessTestKey(0x01)
+			conwayTx := witnessTestTx(t, map[uint]any{
+				0:  cbor.NewSetType([]any{spent}, false),
+				1:  []any{},
+				2:  uint64(200_000),
+				14: cbor.NewSetType([]lcommon.Blake2b224{signer}, false),
+			}, nil, []ed25519.PublicKey{vkey}, func([]byte, int) []byte {
+				return ed25519.Sign(key, []byte("not the body"))
+			})
+			tx, err := babbage.NewBabbageTransactionFromCbor(conwayTx.Cbor())
+			require.NoError(t, err)
+
+			err = ValidateTxBabbage(
+				tx, 0, ls, &babbage.BabbageProtocolParameters{},
+			)
+
+			missingAt := ruleFailureIndex(t, err, func(failure error) bool {
+				_, ok := errors.AsType[*MissingVKeyWitnessesError](failure)
+				return ok
+			})
+			invalidAt := ruleFailureIndex(t, err, func(failure error) bool {
+				_, ok := errors.AsType[*InvalidWitnessesError](failure)
+				return ok
+			})
+			require.GreaterOrEqual(t, missingAt, 0, "no missing-witness failure in %v", err)
+			require.GreaterOrEqual(t, invalidAt, 0, "no signature failure in %v", err)
+			assert.Less(t, invalidAt, missingAt)
+			missing, ok := errors.AsType[*MissingVKeyWitnessesError](err)
+			require.True(t, ok)
+			assert.Equal(t, tc.expected, missing.KeyHashes)
+		})
+	}
 }

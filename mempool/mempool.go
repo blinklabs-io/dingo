@@ -1251,6 +1251,23 @@ func isAPISubmission(ctx context.Context) bool {
 	return ok
 }
 
+type clientSubmissionKey struct{}
+
+// WithClientSubmission marks ctx as belonging to a transaction a
+// node-to-client LocalTxSubmission client submitted. Like an API submission,
+// it waits for room in a full pool rather than being refused, until ctx ends.
+func WithClientSubmission(ctx context.Context) context.Context {
+	return context.WithValue(ctx, clientSubmissionKey{}, struct{}{})
+}
+
+// waitsForRoom reports whether a submission waits for room in a full pool, as
+// cardano-node holds a client's submission until a block frees room. Peer
+// relay waits for headroom itself before it requests the body.
+func waitsForRoom(ctx context.Context) bool {
+	_, client := ctx.Value(clientSubmissionKey{}).(struct{})
+	return client || isAPISubmission(ctx)
+}
+
 // WithPeerSubmission marks ctx as belonging to a transaction relayed by a
 // peer. Admission uses the marker only to classify a ledger rejection for a
 // transaction already applied in the validation snapshot.
@@ -2180,9 +2197,10 @@ const maxRevalidationCatchupRounds = 16
 // because the ledger moved under it.
 const maxAdmissionReconciles = 2
 
-// apiSettleWait bounds how long an API submission keeps retrying while the
-// ledger moves under its admission.
-const apiSettleWait = 5 * time.Second
+// clientSettleWait bounds how long a client submission (WithAPISubmission or
+// WithClientSubmission) keeps retrying while the ledger moves under its
+// admission.
+const clientSettleWait = 5 * time.Second
 
 // ErrValidationPanic marks an error that stands in for a panic raised while
 // validating a transaction.
@@ -2191,7 +2209,7 @@ var ErrValidationPanic = errors.New("mempool: transaction validation panicked")
 // ErrPendingStateMoved is returned by AddTransaction when the ledger kept
 // publishing new state while the transaction was being admitted, so no
 // verdict was reached. It is not a rejection: the same transaction may be admitted
-// once the ledger settles. An API submission is retried for apiSettleWait
+// once the ledger settles. A client submission is retried for clientSettleWait
 // before it gets this error, if the validator is a TxValidationSettledProvider.
 var ErrPendingStateMoved = errors.New(
 	"mempool: ledger moved since pending transactions were validated",
@@ -3279,7 +3297,7 @@ func (m *Mempool) AddTransaction(
 	if err != nil {
 		return err
 	}
-	defer release()
+	defer func() { release() }()
 	// Decode transaction outside the lock (CPU-bound, no shared state)
 	tmpTx, err := safedecode.Transaction(txType, txBytes)
 	if err != nil {
@@ -3299,63 +3317,16 @@ func (m *Mempool) AddTransaction(
 		admissionHash = tmpTx.Hash().String()
 		admission.SetHash(admissionHash)
 	}
-	if translator, ok := m.validator.(SubmittedTxTranslator); ok {
-		originalHash := tmpTx.Hash()
-		originalType := txType
-		tmpTx, err = translator.TranslateSubmittedTx(tmpTx)
-		if err != nil && isAPISubmission(ctx) {
-			// txType is our decoder's guess, which tries the newest eras
-			// first. A ledger before that era judges the bytes in its own.
-			if older, ok := safedecode.InLedgerEra(err, txBytes); ok {
-				tmpTx, err = older, nil
-			}
-		}
-		if err != nil {
-			var eraError interface{ SubmissionEra() uint }
-			invalidSubmission = errors.As(err, &eraError)
-			if _, ok := errors.AsType[*gledger.EraMismatch](err); ok {
-				invalidSubmission = true
-			}
-			return fmt.Errorf("translate transaction: %w", err)
-		}
-		if tmpTx == nil {
-			return errors.New("translate transaction: translator returned nil")
-		}
-		if tmpTx.Type() < 0 {
-			return fmt.Errorf(
-				"translate transaction: invalid transaction type %d",
-				tmpTx.Type(),
-			)
-		}
-		if tmpTx.Hash() != originalHash {
-			return errors.New(
-				"translate transaction: transaction ID changed",
-			)
-		}
-		txType = uint(tmpTx.Type()) // #nosec G115 -- checked non-negative above
-		txBytes = tmpTx.Cbor()
-		if len(txBytes) == 0 {
-			return errors.New(
-				"translate transaction: empty transaction encoding",
-			)
-		}
-		if txType != originalType {
-			if err := m.rejectOversizedTx(txType, txBytes); err != nil {
-				invalidSubmission = true
-				return &submittedTxValidationError{era: txType, err: err}
-			}
-		}
-	}
-	if checker, ok := m.validator.(TxExUnitsLimitChecker); ok {
-		if err := guardValidation(func() error {
-			return checker.CheckTxExUnits(txType, tmpTx)
-		}); err != nil {
-			invalidSubmission = true
-			return fmt.Errorf(
-				"validate transaction: %w",
-				&submittedTxValidationError{era: txType, err: err},
-			)
-		}
+	// A wait for room can outlast a hard fork, so the decoded transaction is
+	// kept to prepare again for the era the ledger reaches.
+	decodedTx, decodedType, decodedBytes := tmpTx, txType, txBytes
+	var invalid bool
+	tmpTx, txType, txBytes, invalid, err = m.prepareSubmittedTx(
+		ctx, decodedTx, decodedType, decodedBytes,
+	)
+	if err != nil {
+		invalidSubmission = invalid
+		return err
 	}
 	txHashRaw := tmpTx.Hash()
 	ctx, span = tracing.StartTx(
@@ -3367,12 +3338,13 @@ func (m *Mempool) AddTransaction(
 	txHash := txHashRaw.String()
 	var addEvent *event.Event
 	var evictedEvents []event.Event
-	// An API client takes an error for the answer to its transaction, so its
+	// A client takes an error for the answer to its transaction, so its
 	// submission waits for a moving ledger to settle. Other callers get
 	// ErrPendingStateMoved at once; peer relay retries it itself.
+	clientWait := waitsForRoom(ctx)
 	var retryDeadline time.Time
-	if isAPISubmission(ctx) {
-		retryDeadline = time.Now().Add(apiSettleWait)
+	if clientWait {
+		retryDeadline = time.Now().Add(clientSettleWait)
 	}
 	// Each attempt validates against the pool's state overlay. When the ledger
 	// has moved since that overlay's transactions were validated, some may
@@ -3395,6 +3367,33 @@ func (m *Mempool) AddTransaction(
 				validationOutcome = "completed"
 			}
 			admission.EndValidationAttempt(attemptedAt, validationOutcome)
+		}
+		if full, ok := errors.AsType[*MempoolFullError](err); ok && clientWait {
+			// The validation slot is given up while waiting, so a client
+			// waiting for room never holds back validation of others.
+			release()
+			if err = m.waitForRoom(ctx, full, txHash); err != nil {
+				release = func() {}
+				return err
+			}
+			release, err = m.waitSubmissionSlot(ctx, slots)
+			if err != nil {
+				release = func() {}
+				return err
+			}
+			tmpTx, txType, txBytes, invalid, err = m.prepareSubmittedTx(
+				ctx, decodedTx, decodedType, decodedBytes,
+			)
+			if err != nil {
+				invalidSubmission = invalid
+				return err
+			}
+			// Room is freed when a block confirms transactions, which can
+			// be before the ledger has applied that block, so the woken
+			// submission gets a full settle wait of its own.
+			retryDeadline = time.Now().Add(clientSettleWait)
+			reconciles = 0
+			continue
 		}
 		if !errors.Is(err, ErrPendingStateMoved) {
 			break
@@ -3444,6 +3443,111 @@ func (m *Mempool) AddTransaction(
 		}
 	}
 	return nil
+}
+
+// prepareSubmittedTx brings a decoded submission into the ledger's current era
+// and checks the limits judged in that era. It returns the transaction, era
+// and bytes to admit, and whether an error is a verdict on the transaction.
+func (m *Mempool) prepareSubmittedTx(
+	ctx context.Context,
+	tx gledger.Transaction,
+	txType uint,
+	txBytes []byte,
+) (gledger.Transaction, uint, []byte, bool, error) {
+	var err error
+	if translator, ok := m.validator.(SubmittedTxTranslator); ok {
+		originalHash := tx.Hash()
+		originalType := txType
+		tx, err = translator.TranslateSubmittedTx(tx)
+		if err != nil && isAPISubmission(ctx) {
+			// txType is our decoder's guess, which tries the newest eras
+			// first. A ledger before that era judges the bytes in its own.
+			if older, ok := safedecode.InLedgerEra(err, txBytes); ok {
+				tx, err = older, nil
+			}
+		}
+		if err != nil {
+			var eraError interface{ SubmissionEra() uint }
+			invalid := errors.As(err, &eraError)
+			if _, ok := errors.AsType[*gledger.EraMismatch](err); ok {
+				invalid = true
+			}
+			return nil, 0, nil, invalid, fmt.Errorf(
+				"translate transaction: %w", err,
+			)
+		}
+		if tx == nil {
+			return nil, 0, nil, false, errors.New(
+				"translate transaction: translator returned nil",
+			)
+		}
+		if tx.Type() < 0 {
+			return nil, 0, nil, false, fmt.Errorf(
+				"translate transaction: invalid transaction type %d",
+				tx.Type(),
+			)
+		}
+		if tx.Hash() != originalHash {
+			return nil, 0, nil, false, errors.New(
+				"translate transaction: transaction ID changed",
+			)
+		}
+		txType = uint(tx.Type()) // #nosec G115 -- checked non-negative above
+		txBytes = tx.Cbor()
+		if len(txBytes) == 0 {
+			return nil, 0, nil, false, errors.New(
+				"translate transaction: empty transaction encoding",
+			)
+		}
+		if txType != originalType {
+			if err := m.rejectOversizedTx(txType, txBytes); err != nil {
+				return nil, 0, nil, true,
+					&submittedTxValidationError{era: txType, err: err}
+			}
+		}
+	}
+	if checker, ok := m.validator.(TxExUnitsLimitChecker); ok {
+		if err := guardValidation(func() error {
+			return checker.CheckTxExUnits(txType, tx)
+		}); err != nil {
+			return nil, 0, nil, true, fmt.Errorf(
+				"validate transaction: %w",
+				&submittedTxValidationError{era: txType, err: err},
+			)
+		}
+	}
+	return tx, txType, txBytes, false, nil
+}
+
+// waitForRoom waits until the pool has room for the transaction full refused,
+// or holds txHash, which another submission of it admitted, bounded only by
+// ctx and the pool's lifetime. A transaction larger than the
+// whole admission capacity can never fit, so full is returned at once:
+// cardano-node relies on the ledger's MaxTxSize to keep such a transaction
+// out, and would otherwise wait on it forever.
+func (m *Mempool) waitForRoom(
+	ctx context.Context,
+	full *MempoolFullError,
+	txHash string,
+) error {
+	need := int64(full.TxSize)
+	if need > m.MaxAdmissionHeadroomBytes() {
+		return full
+	}
+	if m.waitForHeadroomOrTx(need, txHash, ctx.Done()) {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("wait for mempool room: %w", err)
+	}
+	m.RLock()
+	stopped := m.stopped
+	m.RUnlock()
+	if stopped {
+		return ErrMempoolStopped
+	}
+	// The capacity shrank below the transaction while it waited.
+	return full
 }
 
 func admissionRetryExpired(deadline time.Time) bool {
@@ -4261,6 +4365,19 @@ func (m *Mempool) waitForAdmissionHeadroom(
 	minBytes int64,
 	done <-chan struct{},
 ) bool {
+	return m.waitForHeadroomOrTx(minBytes, "", done)
+}
+
+// waitForHeadroomOrTx is waitForAdmissionHeadroom that also ends, reporting
+// true, once the pool holds txHash, when txHash is not empty. Membership is
+// read under the same lock as the headroom: the submission that admits the
+// transaction takes room without announcing it, so a waiter that missed it
+// would wait for the next removal.
+func (m *Mempool) waitForHeadroomOrTx(
+	minBytes int64,
+	txHash string,
+	done <-chan struct{},
+) bool {
 	if minBytes < 0 || minBytes > m.MaxAdmissionHeadroomBytes() {
 		return false
 	}
@@ -4274,7 +4391,8 @@ func (m *Mempool) waitForAdmissionHeadroom(
 			m.RUnlock()
 			return false
 		}
-		if m.admissionHeadroomBytesLocked() >= minBytes {
+		if m.admissionHeadroomBytesLocked() >= minBytes ||
+			(txHash != "" && m.txByHash[txHash] != nil) {
 			m.RUnlock()
 			return true
 		}
