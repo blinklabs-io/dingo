@@ -6495,6 +6495,9 @@ complete ledger state at its tip, so any live row of the LedgerDB set absent
 from it is marked inactive rather than deleted: accounts and DReps turn
 inactive (`ImportLedgerDB.DeactivateAccounts`, `DeactivateDreps`), a pool
 retires at the current epoch, and a live governance proposal is soft-deleted.
+A pool leaves the ledger only at an epoch boundary, so its retirement is
+recorded at the last slot before the current epoch as well as at the snapshot's
+slot; see [the import's pool rows](#pool-registrations-a-snapshot-import-writes).
 An account's import baseline turns inactive with it, so a later rollback does
 not restore the account. The set is first rolled back to the snapshot's point
 through its journal, which undoes every reward credit, withdrawal and UTxO
@@ -13097,14 +13100,15 @@ while deferring in-epoch re-registrations through `psFutureStakePoolParams`
 until after `SNAP` (`POOLREAP` in Conway and earlier, `POOLUPDATE` in Dijkstra).
 
 A Mithril snapshot import writes a pool's registration (`ImportPool`) stamped
-at the import slot, because the snapshot carries only the pool's current
-parameters, not the certificate history that produced them. Historical
-registration lookups filter by the snapshot window, so they cannot reconstruct
-the VRF key frozen in a snapshot captured before that anchor. The imported
-Mark/Set/Go and active-distribution rows therefore store that key directly in
-`pool_stake_snapshot.vrf_key_hash`, and header validation reads it before
-registration history. A legacy imported row with no frozen key and no
-historical registration fails with
+at the import slot (but see [the import's pool
+rows](#pool-registrations-a-snapshot-import-writes)), because the snapshot
+carries only the pool's current parameters, not the certificate history that
+produced them. Historical registration lookups filter by the snapshot window,
+so they cannot reconstruct the VRF key frozen in a snapshot captured before
+that anchor. The imported Mark/Set/Go and active-distribution rows therefore
+store that key directly in `pool_stake_snapshot.vrf_key_hash`, and header
+validation reads it before registration history. A legacy imported row with no
+frozen key and no historical registration fails with
 `errVrfKeyRegistrationHistoryUnavailable`; using the current anchor
 registration would guess across a possible key rotation.
 
@@ -13121,6 +13125,35 @@ boundary promotes them. Lookups at
 the import slot can resolve current and staged parameters by their index;
 electing snapshots do not depend on those rows because they carry their own
 key.
+
+### Pool registrations a snapshot import writes
+
+A read of the registration in effect in an epoch
+(`GetPoolRegistrationsEffectiveForEpoch`) prefers one from before the epoch and
+takes a later one for a re-registration waiting for the next boundary. The rows
+an import writes at its own slot fall inside the snapshot's epoch, so the pool
+history also says what was in force when that epoch began, which the first
+boundary after the import reads:
+
+- A catch-up keeps the history from before the gap it skips. For a pool whose
+  newest registration there is not the one the snapshot holds in force,
+  `ImportLedgerDB.ImportPoolsInForce` adds the snapshot's at the last slot before
+  the epoch, after every certificate of that slot. Earlier epochs still answer
+  from the kept history. A pool with no earlier registration, as after a fresh
+  import, one that did not change, and one retired by then get no such entry:
+  they already answer with the snapshot's parameters.
+- A pool in the active distribution that is no longer registered gets a
+  placeholder registration, with no reward account, and a retirement. Both are
+  dated to the last slot before the epoch, since the pool was reaped at the
+  boundary into it. If it registers again within the epoch, that registration is
+  a first one and is in effect at once.
+- A pool a catch-up finds gone from the snapshot is retired at that slot too, for
+  the same reason.
+
+`FutureParams` rows and pending retirements keep the import slot. An era history
+that cannot place the epoch leaves every row there. The import writes these
+events to the LedgerDB set only; the SQL reads give the same answers over the
+same rows.
 
 ### `GetPoolByVrfKeyHash` and `GetFuturePoolByVrfKeyHash`
 
@@ -13313,7 +13346,12 @@ and `reward_account_credential_tag` distinguishes key-hash vs script-hash reward
 credentials when looking up the reward account. Deposit
 refunds are applied in `ApplyPoolRetirements` (ledger): the deposit is credited
 to the registered, active reward account, or added to `network_state.treasury`
-when that account is missing or inactive. Both writes are slot-keyed (the
+when that account is missing or inactive. Through Conway that account is the one
+this query returns, because POOLREAP adopts the re-registrations waiting for the
+boundary before it reaps. A Dijkstra POOLREAP runs before POOLUPDATE adopts
+them, so `ApplyPoolRetirements` takes this query's pools and deposits there and
+the reward account from `GetPoolRegistrationsEffectiveForEpoch` for the ended
+epoch. Both writes are slot-keyed (the
 `account_reward_delta` journal and the boundary `network_state` row), so a
 rollback past the boundary reverts them and re-application is deterministic.
 
