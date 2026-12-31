@@ -16,13 +16,25 @@ package ledger
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"log/slog"
+	"math/big"
+	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/chain"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/ledger/eras"
+	ouroboros "github.com/blinklabs-io/gouroboros"
+	"github.com/blinklabs-io/gouroboros/cbor"
+	gledger "github.com/blinklabs-io/gouroboros/ledger"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/conway"
+	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
 )
 
@@ -213,4 +225,190 @@ func TestHeaderEpochForecastRecomputedAfterChainRewind(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEqual(t, stale.LastEpochBlockNonce, fresh.LastEpochBlockNonce,
 		"forecast kept the removed block's nonce inputs")
+}
+
+// forecastedNextEpochFixture returns a fixture whose ledger holds a header
+// forecast for the epoch after the published one, and the first slot of it.
+func forecastedNextEpochFixture(
+	t *testing.T,
+) (*chainsyncRollbackFixture, uint64) {
+	t.Helper()
+
+	fixture := newNextEpochForecastFixture(t)
+	slot := uint64(forecastRollbackEpochLength)
+	_, err := fixture.ls.epochForSlot(slot)
+	require.Error(t, err, "the published cache already reaches the slot")
+	require.NoError(t, fixture.ls.forecastHeaderEpoch(t.Context(), slot))
+	require.NotNil(t, fixture.ls.headerForecast.Load(), "no forecast was made")
+	return fixture, slot
+}
+
+// The readers below take the next epoch from the header forecast, which no
+// snapshot reader sees, so each is checked against a forecast alone.
+
+func TestHasCachedEpochNonceForSlotSeesForecast(t *testing.T) {
+	t.Parallel()
+
+	fixture := newNextEpochForecastFixture(t)
+	slot := uint64(forecastRollbackEpochLength)
+	require.False(t, fixture.ls.hasCachedEpochNonceForSlot(slot))
+	require.NoError(t, fixture.ls.forecastHeaderEpoch(t.Context(), slot))
+	require.True(t, fixture.ls.hasCachedEpochNonceForSlot(slot))
+}
+
+func TestBlockPipelineEta0ProviderSeesForecast(t *testing.T) {
+	t.Parallel()
+
+	fixture := newNextEpochForecastFixture(t)
+	slot := uint64(forecastRollbackEpochLength)
+	_, err := fixture.ls.blockPipelineEta0Provider(slot)
+	require.ErrorIs(t, err, errHeaderVerificationDeferred)
+
+	fixture, slot = forecastedNextEpochFixture(t)
+	eta0, err := fixture.ls.blockPipelineEta0Provider(slot)
+	require.NoError(t, err)
+	require.NotEmpty(t, eta0)
+}
+
+func TestGenesisOverlayParamsSeeForecast(t *testing.T) {
+	t.Parallel()
+
+	fixture := newNextEpochForecastFixture(t)
+	ls := fixture.ls
+	const nextEpoch = forecastRollbackEpoch + 1
+	persisted := conwayBlockTestPparams()
+	persisted.MaxBlockBodySize = 77_777
+	fillRats(reflect.ValueOf(persisted).Elem())
+	encoded, err := cbor.Encode(persisted)
+	require.NoError(t, err)
+	require.NoError(t, seedDB(t, ls.db).SetPParams(
+		encoded, forecastRollbackEpochLength, nextEpoch,
+		eras.ConwayEraDesc.Id, nil,
+	))
+	slot := uint64(forecastRollbackEpochLength)
+	block := &forecastTestBlock{slot: slot}
+
+	// Unforecast, the slot falls back to the published parameters.
+	got, ok := ls.genesisOverlayProtocolParamsForBlock(block).(*conway.ConwayProtocolParameters)
+	require.False(t, ok && got.MaxBlockBodySize == persisted.MaxBlockBodySize)
+
+	require.NoError(t, ls.forecastHeaderEpoch(t.Context(), slot))
+	got, ok = ls.genesisOverlayProtocolParamsForBlock(block).(*conway.ConwayProtocolParameters)
+	require.True(t, ok, "forecast epoch's parameters were not resolved")
+	require.Equal(t, persisted.MaxBlockBodySize, got.MaxBlockBodySize)
+}
+
+func TestElectingPoolStakeSeesForecast(t *testing.T) {
+	t.Parallel()
+
+	fixture := newNextEpochForecastFixture(t)
+	ls := fixture.ls
+	pool := electingTestPool(1)
+	// The forecast epoch is elected by the mark snapshot of the ledger epoch.
+	seedPoolStakeSnapshotOfType(
+		t, ls.db, forecastRollbackEpoch,
+		models.PoolStakeSnapshotTypeMark, pool[:], 700, 0,
+	)
+	slot := uint64(forecastRollbackEpochLength)
+	_, err := ls.ElectingPoolStake(slot, pool)
+	require.ErrorIs(t, err, ErrLeaderStakeSnapshotUnavailable)
+
+	require.NoError(t, ls.forecastHeaderEpoch(t.Context(), slot))
+	stake, err := ls.ElectingPoolStake(slot, pool)
+	require.NoError(t, err)
+	require.Equal(t, uint64(700), stake)
+}
+
+// fillRats sets every unset rational in v, which cannot be encoded as nil.
+func fillRats(v reflect.Value) {
+	ratType := reflect.TypeFor[cbor.Rat]()
+	switch {
+	case v.Type() == ratType:
+		if v.Field(0).IsNil() {
+			v.Field(0).Set(reflect.ValueOf(big.NewRat(1, 2)))
+		}
+	case v.Kind() == reflect.Pointer && v.Type().Elem() == ratType:
+		if v.IsNil() {
+			v.Set(reflect.New(ratType))
+		}
+		fillRats(v.Elem())
+	case v.Kind() == reflect.Struct:
+		for i := range v.NumField() {
+			if v.Field(i).CanSet() {
+				fillRats(v.Field(i))
+			}
+		}
+	}
+}
+
+// forecastTestBlock is a Conway block known only by slot and era.
+type forecastTestBlock struct {
+	gledger.Block
+	slot uint64
+}
+
+func (b *forecastTestBlock) Era() lcommon.Era { return conway.EraConway }
+
+func (b *forecastTestBlock) SlotNumber() uint64 { return b.slot }
+
+// forecastHideHandler rewinds the raw chain once the forecast is stored, the
+// moment a rewind hides it from the re-read.
+type forecastHideHandler struct {
+	slog.Handler
+	onStored func()
+	fired    atomic.Bool
+}
+
+func (h *forecastHideHandler) Handle(
+	ctx context.Context,
+	r slog.Record,
+) error {
+	if r.Message == "forecast next epoch for header verification" &&
+		h.fired.CompareAndSwap(false, true) {
+		h.onStored()
+	}
+	return h.Handler.Handle(ctx, r)
+}
+
+// A raw chain rewind between storing the forecast and reading it back hides
+// the forecast. The header is not at fault: admission must retry it, not
+// reject it.
+func TestEnsureEpochForSlotRetriesWhenForecastIsHidden(t *testing.T) {
+	t.Parallel()
+
+	fixture := newNextEpochForecastFixture(t)
+	ls := fixture.ls
+	ls.config.Logger = slog.New(&forecastHideHandler{
+		Handler: slog.NewTextHandler(io.Discard, &slog.HandlerOptions{
+			Level: slog.LevelDebug,
+		}),
+		onStored: func() {
+			require.NoError(t, ls.chain.Rollback(
+				t.Context(), fixture.ancestorTip.Point,
+			))
+		},
+	})
+
+	_, err := ls.ensureEpochForSlot(t.Context(), forecastRollbackEpochLength)
+	require.ErrorIs(t, err, errHeaderVerificationContextChanged)
+	require.True(t, IsHeaderVerificationContextTransient(err))
+}
+
+// A transient verification context is not a verdict on the deferred header, so
+// it is not typed as a validation failure the pipeline rewinds past.
+func TestDeferredHeaderVerificationFailureClassification(t *testing.T) {
+	t.Parallel()
+
+	point := ocommon.NewPoint(10, testHashBytes("deferred"))
+	var source ouroboros.ConnectionId
+
+	transient := fmt.Errorf("verify: %w", errHeaderVerificationContextChanged)
+	err := deferredHeaderVerificationFailure(point, source, transient)
+	var validationErr *headerValidationError
+	require.False(t, errors.As(err, &validationErr))
+	require.True(t, IsHeaderVerificationContextTransient(err))
+
+	err = deferredHeaderVerificationFailure(point, source, errors.New("bad vrf"))
+	require.ErrorAs(t, err, &validationErr)
+	require.Equal(t, point, validationErr.BlockPoint)
 }

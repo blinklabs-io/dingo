@@ -3906,7 +3906,19 @@ func (ls *LedgerState) ensureEpochForSlot(
 	if err := ls.forecastHeaderEpoch(ctx, targetSlot); err != nil {
 		return models.Epoch{}, fmt.Errorf("forecast epoch: %w", err)
 	}
-	return ls.headerEpochForSlot(targetSlot)
+	epoch, err := ls.headerEpochForSlot(targetSlot)
+	if err != nil {
+		// The forecast succeeded, so the slot is covered unless a rewind or
+		// publication discarded it since. That says nothing about the header:
+		// admission retries it against the settled context.
+		return models.Epoch{}, fmt.Errorf(
+			"%w: forecast epoch for slot %d is no longer current: %w",
+			errHeaderVerificationContextChanged,
+			targetSlot,
+			err,
+		)
+	}
+	return epoch, nil
 }
 
 // forecastHeaderEpoch computes a same-era target epoch's parameters and nonce

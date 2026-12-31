@@ -1274,6 +1274,32 @@ func deferredHeaderMarkerSource(value string) (ouroboros.ConnectionId, error) {
 	}, nil
 }
 
+// deferredHeaderVerificationFailure classifies a failed deferred header check.
+// A transient verification context (a snapshot publication or a rewind in
+// flight) says nothing about the header, so it is returned as is for the
+// caller to retry. Any other failure is typed so the pipeline can rewind past
+// this block instead of restarting onto it forever: the block is already
+// persisted, so that failure is deterministic. The block is still rejected,
+// see headerValidationError.
+func deferredHeaderVerificationFailure(
+	point ocommon.Point,
+	source ouroboros.ConnectionId,
+	err error,
+) error {
+	if IsHeaderVerificationContextTransient(err) {
+		return err
+	}
+	return &headerValidationError{
+		BlockPoint: point,
+		Cause: fmt.Errorf(
+			"deferred block header verification failed at slot %d: %w",
+			point.Slot,
+			err,
+		),
+		Source: source,
+	}
+}
+
 func (ls *LedgerState) verifyDeferredBlockHeaderState(
 	ctx context.Context,
 	txn ledgerdb.Txn,
@@ -1314,19 +1340,7 @@ func (ls *LedgerState) verifyDeferredBlockHeaderState(
 			errors.Is(err, context.DeadlineExceeded) {
 			return err
 		}
-		// Typed so the pipeline can rewind past this block instead of
-		// restarting onto it forever: the block is already persisted, so
-		// this failure is deterministic rather than transient. The block is
-		// still rejected — see headerValidationError.
-		return &headerValidationError{
-			BlockPoint: point,
-			Cause: fmt.Errorf(
-				"deferred block header verification failed at slot %d: %w",
-				point.Slot,
-				err,
-			),
-			Source: source,
-		}
+		return deferredHeaderVerificationFailure(point, source, err)
 	}
 	if !markerRequired {
 		return nil
