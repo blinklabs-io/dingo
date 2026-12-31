@@ -64,7 +64,9 @@ SELECT 20002, id FROM address WHERE address = x'01'`)
 	}
 	require.NoError(t, s.refreshReadPool(context.Background()))
 	query := spentUtxosMissingAddressAfterSlotSQL("sqlite")
-	legacy := strings.ReplaceAll(query, "+utxo.id", "utxo.id")
+	legacy := strings.Replace(query, spentUtxosFromSQL("sqlite"),
+		"FROM utxo"+utxoSpentJoin, 1)
+	legacy = strings.ReplaceAll(legacy, "+utxo.id", "utxo.id")
 	require.Contains(t, explainQueryPlan(t, s, legacy, 100, 0, 128), "SEARCH utxo USING INTEGER PRIMARY KEY", "fixture must reproduce the retained-history scan")
 	plan := explainQueryPlan(t, s, query, 100, 0, 128)
 	require.Contains(t, plan, "idx_utxo_spend_slot (slot>?)")
@@ -91,5 +93,6 @@ func TestRollbackAddressLookupKeepsNonSQLiteQueryShape(t *testing.T) {
 		require.Contains(t, q, "ORDER BY utxo.id LIMIT ?")
 		require.NotContains(t, q, "+utxo.id")
 		require.NotContains(t, q, "INDEXED BY")
+		require.NotContains(t, q, "CROSS JOIN")
 	}
 }
