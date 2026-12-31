@@ -90,6 +90,7 @@ func (s *Store) HasOutputsOfBatch(txIDs [][32]byte) (map[[32]byte]bool, error) {
 func (s *Store) ReplaceCbor(outputs []Output) (int, error) {
 	maxEntries, maxBytes := s.txnBudget()
 	replaced := 0
+	txnIdx := 0
 	for start := 0; start < len(outputs); {
 		// An output deletes and writes up to three index rows each (address,
 		// stake and inline datum bodies, ledger.UtxoIndexBodies), writes
@@ -101,6 +102,10 @@ func (s *Store) ReplaceCbor(outputs []Output) (int, error) {
 		end := start
 		var entries, size int64
 		for end < len(outputs) {
+			if s.replaceCborMaxPerTxn > 0 &&
+				end-start >= s.replaceCborMaxPerTxn {
+				break
+			}
 			e := int64(perOutput)
 			b := int64(len(outputs[end].Cbor)) + perOutput*perEntryBytes
 			if end > start && (entries+e > maxEntries || size+b > maxBytes) {
@@ -115,6 +120,11 @@ func (s *Store) ReplaceCbor(outputs []Output) (int, error) {
 		n := 0
 		err := s.update(func(txn *badger.Txn) error {
 			n = 0
+			if s.replaceCborTxnHook != nil {
+				if err := s.replaceCborTxnHook(txnIdx); err != nil {
+					return err
+				}
+			}
 			if _, pending, err := readPendingRollback(txn); err != nil {
 				return err
 			} else if pending {
@@ -162,6 +172,17 @@ func (s *Store) ReplaceCbor(outputs []Output) (int, error) {
 			)
 		}
 		replaced += n
+		txnIdx++
 	}
 	return replaced, nil
+}
+
+// SetReplaceCborFaultForTest limits how many outputs ReplaceCbor processes per
+// Badger transaction and installs hook before each transaction's writes.
+func (s *Store) SetReplaceCborFaultForTest(
+	maxPerTxn int,
+	hook func(txnIndex int) error,
+) {
+	s.replaceCborMaxPerTxn = maxPerTxn
+	s.replaceCborTxnHook = hook
 }

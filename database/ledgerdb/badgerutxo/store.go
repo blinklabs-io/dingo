@@ -107,6 +107,10 @@ type Store struct {
 	// afterTxIndexBackfillOwnedScan observes a reset after its ownership scan
 	// and before its deletion transaction. Only tests set it.
 	afterTxIndexBackfillOwnedScan func()
+	// replaceCborMaxPerTxn and replaceCborTxnHook bound and observe
+	// ReplaceCbor transactions. Only tests set them.
+	replaceCborMaxPerTxn int
+	replaceCborTxnHook   func(txnIndex int) error
 	// late tells a write below an earlier prune from one at the tip; see
 	// lateslot.go.
 	late lateState

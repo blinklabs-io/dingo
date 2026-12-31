@@ -61,8 +61,11 @@ func (s *Set) RestoreChainBytes(
 
 // RestoreChainBytesBatch restores the producing-block CBOR bytes for live
 // outputs across a batch of blocks, invoking onBlock after each block is
-// committed. Batching the UTxO existence checks across blocks avoids
-// per-transaction and per-block Badger view/iterator overhead.
+// committed. If a block fails after partially committing replacements, onBlock
+// is invoked with the partial count before returning the restoration error
+// (any callback error on that path does not mask the restoration error).
+// Batching the UTxO existence checks across blocks avoids per-transaction and
+// per-block Badger view/iterator overhead.
 func (s *Set) RestoreChainBytesBatch(
 	blocks []immutable.Block,
 	onBlock func(slot uint64, restored int) error,
@@ -123,6 +126,9 @@ func (s *Set) RestoreChainBytesBatch(
 					b.Slot, b.Hash, b.Cbor, decoded[i].block, live,
 				)
 				if err != nil {
+					if onBlock != nil && n > 0 {
+						_ = onBlock(b.Slot, n)
+					}
 					return err
 				}
 			}

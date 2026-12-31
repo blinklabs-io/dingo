@@ -93,3 +93,12 @@ func (s *Set) StoreKeysForTest() ([]string, error) {
 	})
 	return keys, err
 }
+
+// SetReplaceCborFaultForTest configures ReplaceCbor batch size and fault
+// injection on the underlying Badger store.
+func (s *Set) SetReplaceCborFaultForTest(
+	maxPerTxn int,
+	hook func(txnIndex int) error,
+) {
+	s.store.SetReplaceCborFaultForTest(maxPerTxn, hook)
+}
