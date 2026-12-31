@@ -91,6 +91,12 @@ func RehydratePersistedPParams(
 // is missing. An unset leiosQuorumStakeThreshold does: the parameter is not
 // nullable and an update can only set it. In a row marked that way, a parameter
 // that no longer holds its genesis-less value was enacted and is kept.
+//
+// The marker records only that the quorum threshold was never set, so a row
+// cannot show which other parameters an update enacted before a genesis was
+// configured. An update that sets only the quorum threshold marks the row as
+// complete and leaves the other parameters as stored, and an update that sets
+// another parameter to its genesis-less value is restored to the genesis value.
 func restoreDijkstraGenesisParams(
 	p *gdijkstra.DijkstraProtocolParameters,
 	genesis *gdijkstra.DijkstraGenesis,

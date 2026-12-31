@@ -4262,7 +4262,11 @@ genesis holds none of the parameters that genesis introduces (the Leios,
 endorser-block, Peras and reference-input parameters): it is recognised by its
 null `leiosQuorumStakeThreshold`, which no update can produce, and each
 parameter still at its genesis-less value is supplied from the configured
-genesis. A zero in any other row is an enacted value and is kept. The Leios
+genesis. A zero in any other row is an enacted value and is kept. The marker
+records only that the threshold was never set, so a parameter update enacted
+before a genesis was configured is not tracked: an update that sets only the
+threshold leaves the other parameters as stored, and one that sets another
+parameter to its genesis-less value has it restored to the genesis value. The Leios
 committee, quorum and voting-period lookups read rows through the same function.
 Loading does not rewrite the stored row it read.
 The selection is a function of the proposals and the epoch records, so the
