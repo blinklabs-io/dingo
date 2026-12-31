@@ -110,15 +110,14 @@ func dijkstraApplyTxFailure(cause error) ([]any, bool, error) {
 		return dijkstraLedger([]any{dijkstraLedgerEntitiesFailure, failure}),
 			true, nil
 	}
-	if _, ok := errors.AsType[*eras.NativeScriptsFailedError](cause); !ok {
-		if e, ok := errorValue[conway.NativeScriptFailedError](cause); ok {
-			// The rule stops at the first script that fails, so the set
-			// holds that one script.
-			return dijkstraLedger(conwayUtxowFailure(
-				gledger.ConwayUtxowScriptWitnessNotValidating,
-				ledgerSet([]any{e.ScriptHash.Bytes()}),
-			)), true, nil
-		}
+	// cardano-ledger reports every failing native script, and every missing
+	// and every extraneous script, as one set; the Dijkstra rules name only
+	// the first, so unless the set is attached the cause keeps its text.
+	_, nativeSet := errors.AsType[*eras.NativeScriptsFailedError](cause)
+	if (!nativeSet && isErrorValue[conway.NativeScriptFailedError](cause)) ||
+		isErrorValue[lcommon.MissingScriptWitnessesError](cause) ||
+		isErrorValue[lcommon.ExtraneousScriptWitnessesError](cause) {
+		return nil, false, nil
 	}
 	failure, ok, err := conwayLedgerFailure(cause)
 	if !ok || err != nil {

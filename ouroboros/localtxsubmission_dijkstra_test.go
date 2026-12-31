@@ -160,25 +160,6 @@ func TestLocalTxSubmissionDijkstraAccountsMapOrder(t *testing.T) {
 	require.Equal(t, expected, hex.EncodeToString(wire))
 }
 
-// TestLocalTxSubmissionDijkstraNativeScriptWire pins a native guard script
-// that fails for a missing signature: UTXOW ScriptWitnessNotValidatingUTXOW,
-// constructor 4, under LEDGER UtxowFailure 1.
-func TestLocalTxSubmissionDijkstraNativeScriptWire(t *testing.T) {
-	t.Parallel()
-	var hash lcommon.ScriptHash
-	copy(hash[:], bytes.Repeat([]byte{0xab}, len(hash)))
-	wire := conwayRejectionTestReply(
-		t,
-		gledger.EraIdDijkstra,
-		dijkstraRuleError(conway.NativeScriptFailedError{ScriptHash: hash}),
-	)
-	require.Equal(
-		t,
-		"81820781820182018204d9010281581c"+hex.EncodeToString(hash[:]),
-		hex.EncodeToString(wire),
-	)
-}
-
 // TestLocalTxSubmissionDijkstraConwayShapedWire pins causes whose encoding
 // Dijkstra shares with Conway, renumbers or nests
 // (Dijkstra/Rules/{Utxo,Ledger}.hs).
@@ -235,10 +216,23 @@ func TestLocalTxSubmissionDijkstraConwayShapedWire(t *testing.T) {
 
 // TestLocalTxSubmissionDijkstraUnmappedCausesKeepText pins the mempool text
 // failure for a cause with no exact Dijkstra encoding: one whose level is
-// unknown, and one Dijkstra dropped.
+// unknown, one Dijkstra dropped, and the first of a set cardano-ledger
+// reports whole (Dijkstra/Rules/Utxow.hs) where the Dijkstra rule stops at
+// the first failing native script, missing script or extraneous script.
 func TestLocalTxSubmissionDijkstraUnmappedCausesKeepText(t *testing.T) {
 	t.Parallel()
+	var hash lcommon.ScriptHash
+	copy(hash[:], bytes.Repeat([]byte{0xab}, len(hash)))
 	for name, cause := range map[string]error{
+		"first failing native script": conway.NativeScriptFailedError{
+			ScriptHash: hash,
+		},
+		"first missing script": lcommon.MissingScriptWitnessesError{
+			ScriptHash: hash,
+		},
+		"first extraneous script": lcommon.ExtraneousScriptWitnessesError{
+			ScriptHash: hash,
+		},
 		"sub-transaction level unknown": &eras.SubTransactionLevelFailureError{
 			Err: shelley.BadInputsUtxoError{},
 		},
