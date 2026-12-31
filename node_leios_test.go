@@ -35,12 +35,14 @@ import (
 	"github.com/blinklabs-io/dingo/internal/test/livesettest"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/dingo/ledger"
+	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/dingo/ledger/forging"
 	"github.com/blinklabs-io/dingo/ledger/leios"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	gdijkstra "github.com/blinklabs-io/gouroboros/ledger/dijkstra"
+	mockledger "github.com/blinklabs-io/ouroboros-mock/ledger"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -343,13 +345,51 @@ func TestLeiosDijkstraPParamsFallbackUsesFirstEraRow(t *testing.T) {
 	txn := db.MetadataTxn(context.Background(), false)
 	defer txn.Rollback()
 
-	pp, err := leiosDijkstraPParamsForEpoch(db, 9, txn)
+	pp, err := leiosDijkstraPParamsForEpoch(db, nil, 9, txn)
 	require.NoError(t, err)
 	assert.Equal(t, uint16(17), pp.LeiosCommitteeSize)
 
-	pp, err = leiosDijkstraPParamsForEpoch(db, 23, txn)
+	pp, err = leiosDijkstraPParamsForEpoch(db, nil, 23, txn)
 	require.NoError(t, err)
 	assert.Equal(t, uint16(23), pp.LeiosCommitteeSize)
+}
+
+// A node that entered Dijkstra before its release carried the network's
+// Dijkstra genesis stored a row with no Leios parameters. Once it has the
+// genesis, the committee parameters of every epoch that row covers resolve.
+func TestLeiosCommitteeParamsFromGenesislessRow(t *testing.T) {
+	t.Parallel()
+
+	n, stop := bootSetNode(t, t.TempDir(), "preview")
+	defer stop()
+	conwayParams := mockledger.NewMockConwayProtocolParams()
+	pp, err := eras.HardForkDijkstra(nil, &conwayParams)
+	require.NoError(t, err)
+	raw, err := cbor.Encode(pp)
+	require.NoError(t, err)
+	require.NoError(t, n.utxoSet.ApplyLedgerChanges(nil, ledger.LedgerChanges{
+		PParams: []models.PParams{{
+			Cbor:      raw,
+			AddedSlot: 131760000,
+			Epoch:     1525,
+			EraId:     uint(gdijkstra.EraIdDijkstra),
+		}},
+	}))
+	adapter := &leiosCommitteeParamsAdapter{ledgerState: n.ledgerState}
+
+	// 1527 resolves the row; 1524 precedes it and takes the fallback.
+	for _, epoch := range []uint64{1527, 1524} {
+		size, err := adapter.LeiosCommitteeSize(epoch)
+		require.NoError(t, err)
+		assert.Equal(t, uint16(600), size)
+		tau, err := adapter.LeiosQuorumThreshold(epoch)
+		require.NoError(t, err)
+		assert.Zero(t, tau.Cmp(big.NewRat(3, 4)))
+		header, vote, err := adapter.LeiosVotingParameters(epoch)
+		require.NoError(t, err)
+		assert.Equal(t, time.Second, header)
+		assert.Equal(t, 4*time.Second, vote)
+	}
 }
 
 func testLeiosPParamRat() cbor.Rat {
