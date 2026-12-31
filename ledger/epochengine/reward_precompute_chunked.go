@@ -769,9 +769,9 @@ func (e *Engine) stakeRewardPrecomputeChunk(ctx context.Context,
 		return 0, err
 	}
 
-	var poolOutputs []*models.RewardPoolOutput
+	poolOutputBuffer := newRewardPoolOutputBuffer(len(chunkPools))
 	var accountOutputs []*models.RewardAccountOutput
-	for _, input := range chunkPools {
+	for i, input := range chunkPools {
 		var poolID rewards.PoolID
 		copy(poolID[:], input.PoolKeyHash)
 		pool, err := rewardPoolFromInput(
@@ -816,10 +816,10 @@ func (e *Engine) stakeRewardPrecomputeChunk(ctx context.Context,
 			)
 		}
 		poolReward.Undistributed = poolReward.PoolReward - res.Accounted
-		poolOutputs = append(poolOutputs, rewardPoolOutputs(
-			round.Epochs.Snapshot, round.CapturedSlot, round.BoundarySlot,
-			[]rewards.PoolReward{poolReward},
-		)...)
+		poolOutputBuffer.set(
+			i, round.Epochs.Snapshot, round.CapturedSlot,
+			round.BoundarySlot, poolReward,
+		)
 		accountOutputs = append(accountOutputs, rewardAccountOutputs(
 			round.Epochs.Snapshot, round.CapturedSlot, round.BoundarySlot,
 			append(res.Rewards, zeroLeaderRewards(
@@ -881,7 +881,7 @@ func (e *Engine) stakeRewardPrecomputeChunk(ctx context.Context,
 			*total -= amount
 		}
 	}
-	if err := ldb.SaveRewardPoolOutputs(poolOutputs, txn); err != nil {
+	if err := ldb.SaveRewardPoolOutputs(poolOutputBuffer.outputs, txn); err != nil {
 		return 0, fmt.Errorf("save reward pool output chunk: %w", err)
 	}
 	if err := ldb.SaveRewardAccountOutputs(
