@@ -3372,7 +3372,7 @@ func (m *Mempool) AddTransaction(
 			// The validation slot is given up while waiting, so a client
 			// waiting for room never holds back validation of others.
 			release()
-			if err = m.waitForRoom(ctx, full); err != nil {
+			if err = m.waitForRoom(ctx, full, txHash); err != nil {
 				release = func() {}
 				return err
 			}
@@ -3520,16 +3520,21 @@ func (m *Mempool) prepareSubmittedTx(
 }
 
 // waitForRoom waits until the pool has room for the transaction full refused,
-// bounded only by ctx and the pool's lifetime. A transaction larger than the
+// or holds txHash, which another submission of it admitted, bounded only by
+// ctx and the pool's lifetime. A transaction larger than the
 // whole admission capacity can never fit, so full is returned at once:
 // cardano-node relies on the ledger's MaxTxSize to keep such a transaction
 // out, and would otherwise wait on it forever.
-func (m *Mempool) waitForRoom(ctx context.Context, full *MempoolFullError) error {
+func (m *Mempool) waitForRoom(
+	ctx context.Context,
+	full *MempoolFullError,
+	txHash string,
+) error {
 	need := int64(full.TxSize)
 	if need > m.MaxAdmissionHeadroomBytes() {
 		return full
 	}
-	if m.waitForAdmissionHeadroom(need, ctx.Done()) {
+	if m.waitForHeadroomOrTx(need, txHash, ctx.Done()) {
 		return nil
 	}
 	if err := ctx.Err(); err != nil {
@@ -4360,6 +4365,19 @@ func (m *Mempool) waitForAdmissionHeadroom(
 	minBytes int64,
 	done <-chan struct{},
 ) bool {
+	return m.waitForHeadroomOrTx(minBytes, "", done)
+}
+
+// waitForHeadroomOrTx is waitForAdmissionHeadroom that also ends, reporting
+// true, once the pool holds txHash, when txHash is not empty. Membership is
+// read under the same lock as the headroom: the submission that admits the
+// transaction takes room without announcing it, so a waiter that missed it
+// would wait for the next removal.
+func (m *Mempool) waitForHeadroomOrTx(
+	minBytes int64,
+	txHash string,
+	done <-chan struct{},
+) bool {
 	if minBytes < 0 || minBytes > m.MaxAdmissionHeadroomBytes() {
 		return false
 	}
@@ -4373,7 +4391,8 @@ func (m *Mempool) waitForAdmissionHeadroom(
 			m.RUnlock()
 			return false
 		}
-		if m.admissionHeadroomBytesLocked() >= minBytes {
+		if m.admissionHeadroomBytesLocked() >= minBytes ||
+			(txHash != "" && m.txByHash[txHash] != nil) {
 			m.RUnlock()
 			return true
 		}

@@ -289,3 +289,46 @@ func TestClientSubmissionHeldAcrossHardForkIsTranslated(t *testing.T) {
 		})
 	}
 }
+
+// Another submission of the same transaction can take the room a removal
+// frees before a waiting one looks. The waiting one then has its answer, the
+// pool holding the transaction, and does not wait for room it no longer needs.
+func TestClientSubmissionWaitEndsWhenTxEntersPool(t *testing.T) {
+	t.Parallel()
+	txBytes := getTestTxBytes(t)
+	size := retainedSize(t, txBytes)
+	tx, err := gledger.NewTransactionFromCbor(uint(conway.EraIdConway), txBytes)
+	require.NoError(t, err)
+	synctest.Test(t, func(t *testing.T) {
+		m := newFullTestMempool(t, newMockValidator(), 2*size, size/2)
+		result := make(chan error, 1)
+		go func() {
+			result <- m.AddTransaction(
+				WithClientSubmission(t.Context()),
+				uint(conway.EraIdConway),
+				txBytes,
+			)
+		}()
+		synctest.Wait()
+		require.Empty(t, result, "a full pool holds the submission")
+
+		m.Lock()
+		m.consumersMutex.Lock()
+		held := &MempoolTransaction{
+			Hash:     tx.Hash().String(),
+			Cbor:     txBytes,
+			Type:     uint(conway.EraIdConway),
+			LastSeen: time.Now(),
+		}
+		m.transactions = append(m.transactions, held)
+		m.txByHash[held.Hash] = held
+		m.currentSizeBytes += int64(len(txBytes))
+		m.consumersMutex.Unlock()
+		m.notifyHeadroomChangedLocked()
+		m.Unlock()
+
+		synctest.Wait()
+		require.Len(t, result, 1, "the held transaction ends the wait")
+		require.NoError(t, <-result)
+	})
+}

@@ -113,7 +113,8 @@
 // A client submission (WithAPISubmission or WithClientSubmission) that does
 // not fit waits for room, bounded only by its context, and is then validated,
 // as cardano-node holds a LocalTxSubmission reply; it gives up its validation
-// slot while it waits. A woken submission is translated again into the ledger's
+// slot while it waits. The wait also ends when another submission admits the
+// same transaction. A woken submission is translated again into the ledger's
 // current era, and waits afresh for a moving ledger to settle. Only a transaction larger than the whole admission
 // capacity is refused with MempoolFullError at once. Any other submission
 // above the watermark receives MempoolFullError.
