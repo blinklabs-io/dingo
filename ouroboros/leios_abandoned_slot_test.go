@@ -171,6 +171,9 @@ func TestLeiosBlockTxsAbandonedSlotFailsOverAndBecomesAvailable(t *testing.T) {
 	require.Empty(t, txs)
 	require.ErrorIs(t, err, leiosfetch.ErrRequestSlotAbandoned)
 
+	offerLeiosClosureForTest(
+		t, o, point, abandonedConn.Id(), healthyConn.Id(),
+	)
 	// Make the poisoned connection the first backfill candidate. Its bounded
 	// abandoned-slot error must cool it down (or retire the connection) and let
 	// the healthy peer complete.

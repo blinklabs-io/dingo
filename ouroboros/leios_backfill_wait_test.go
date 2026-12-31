@@ -65,6 +65,7 @@ func TestFetchEndorserBlockRequiredWaitsForBusyConnection(t *testing.T) {
 	o := newOuroboros(OuroborosConfig{ConnManager: cm})
 	point := ocommon.NewPoint(300, []byte{3, 0})
 	cacheCompleteLeiosEndorserBlock(o, point)
+	offerLeiosClosureForTest(t, o, point, peers[0].Id())
 	g := o.leiosFetchGuardFor(peers[0].Id())
 	g.mu.Lock()
 	// The holder releases the guard only once the fetch is waiting for it.
@@ -117,6 +118,7 @@ func TestFetchEndorserBlockBackgroundSkipsBusyConnection(t *testing.T) {
 	o := newOuroboros(OuroborosConfig{ConnManager: cm})
 	point := ocommon.NewPoint(301, []byte{3, 1})
 	cacheCompleteLeiosEndorserBlock(o, point)
+	offerLeiosClosureForTest(t, o, point, peers[0].Id())
 	g := o.leiosFetchGuardFor(peers[0].Id())
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -162,6 +164,7 @@ func TestFetchEndorserBlockRequiredWaitCancels(t *testing.T) {
 	o := newOuroboros(OuroborosConfig{ConnManager: cm})
 	point := ocommon.NewPoint(302, []byte{3, 2})
 	cacheCompleteLeiosEndorserBlock(o, point)
+	offerLeiosClosureForTest(t, o, point, peers[0].Id())
 	g := o.leiosFetchGuardFor(peers[0].Id())
 	released := make(chan struct{})
 	g.abandonedWaitReleased = func() { close(released) }

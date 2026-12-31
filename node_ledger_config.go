@@ -177,10 +177,10 @@ func (n *Node) ledgerStateConfigBase() ledger.LedgerStateConfig {
 			return o.EndorserBlockValidation(ebHash, ebSlot, basis)
 		},
 		// Actively fetches a referenced endorser block by point and caches
-		// it. Used during historical catch-up: the prototype relay serves
-		// any endorser block by point on demand, so a from-scratch sync can
-		// backfill older ranking blocks' endorser-resident outputs and build
-		// a complete UTxO set instead of trusting the chain.
+		// it. Used during historical catch-up: a node serves the endorser
+		// blocks its chain certifies however old they are, so a from-scratch
+		// sync can backfill older ranking blocks' endorser-resident outputs
+		// and build a complete UTxO set instead of trusting the chain.
 		EndorserBlockFetcher: func(
 			ctx context.Context,
 			ebSlot uint64,

@@ -1733,8 +1733,14 @@ func TestClassifyEndorserBlockFetchesKeepsDistinctSlotsOfSameHash(
 	parentX := leiosTestHash(0x11)
 	parentY := leiosTestHash(0x22)
 	infos := []leiosBlockInfo{
-		{prevHash: string(parentX), slot: 140, certifies: true},
-		{prevHash: string(parentY), slot: 240, certifies: true},
+		{
+			hash: "certX", prevHash: string(parentX),
+			slot: 140, certifies: true,
+		},
+		{
+			hash: "certY", prevHash: string(parentY),
+			slot: 240, certifies: true,
+		},
 	}
 	annByHash := map[string]leiosEbRef{
 		string(parentX): {slot: 100, hash: sameHash},
@@ -1749,8 +1755,8 @@ func TestClassifyEndorserBlockFetchesKeepsDistinctSlotsOfSameHash(
 	)
 	require.Empty(t, tipWait)
 	require.ElementsMatch(t, []leiosEbRef{
-		{slot: 100, hash: sameHash},
-		{slot: 200, hash: sameHash},
+		{slot: 100, hash: sameHash, certSlot: 140, certHash: "certX"},
+		{slot: 200, hash: sameHash, certSlot: 240, certHash: "certY"},
 	}, backfill)
 }
 
@@ -1863,8 +1869,14 @@ func TestRequiredCertifiedEndorserBlocksKeepsDistinctSlots(t *testing.T) {
 	sharedHash := lcommon.NewBlake2b256(leiosTestHash(0xC2))
 	required, err := requiredCertifiedEndorserBlocks(
 		[]leiosBlockInfo{
-			{prevHash: string(parentA), slot: 100, certifies: true},
-			{prevHash: string(parentB), slot: 200, certifies: true},
+			{
+				hash: "certA", prevHash: string(parentA),
+				slot: 120, certifies: true,
+			},
+			{
+				hash: "certB", prevHash: string(parentB),
+				slot: 220, certifies: true,
+			},
 		},
 		map[string]leiosEbRef{
 			string(parentA): {slot: 100, hash: sharedHash},
@@ -1873,8 +1885,8 @@ func TestRequiredCertifiedEndorserBlocksKeepsDistinctSlots(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.ElementsMatch(t, []leiosEbRef{
-		{slot: 100, hash: sharedHash},
-		{slot: 200, hash: sharedHash},
+		{slot: 100, hash: sharedHash, certSlot: 120, certHash: "certA"},
+		{slot: 200, hash: sharedHash, certSlot: 220, certHash: "certB"},
 	}, required)
 }
 
