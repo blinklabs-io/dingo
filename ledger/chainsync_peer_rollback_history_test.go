@@ -79,3 +79,44 @@ func TestPeerRollbackWithdrawsHeaderHistoryPastItsPoint(t *testing.T) {
 		})
 	}
 }
+
+// Headers buffered for replay were sent before the rollback too. A rollback
+// that applies nothing still moves the peer's cursor, so the buffered headers
+// past its point must not be replayed.
+func TestPeerRollbackWithdrawsBufferedHeadersPastItsPoint(t *testing.T) {
+	t.Parallel()
+
+	fixture := newChainsyncRollbackFixtureFromOrigin(t)
+	require.NoError(t, fixture.ls.chain.Rollback(
+		context.Background(), ocommon.NewPointOrigin(),
+	))
+	peerChain := originPeerChain(fixture, 3)
+	key := connIdKey(fixture.connId)
+	fixture.ls.bufferedHeaderEvents = map[string][]ChainsyncEvent{
+		key: append([]ChainsyncEvent(nil), peerChain...),
+	}
+
+	// Only the headers past the point are withdrawn.
+	var pending pendingPublishes
+	fixture.ls.withdrawPeerHeaders(ChainsyncEvent{
+		ConnectionId: fixture.connId,
+		Rollback:     true,
+		Point:        peerChain[0].Point,
+	}, &pending)
+	pending.flush()
+	requireEventPoints(
+		t, peerChain[:1], fixture.ls.bufferedHeaderEvents[key],
+	)
+
+	// A rollback to the current tip applies nothing, yet withdraws the rest.
+	pending = pendingPublishes{}
+	fixture.ls.chainsyncMutex.Lock()
+	fixture.ls.processChainsyncRollback(ChainsyncEvent{
+		ConnectionId: fixture.connId,
+		Rollback:     true,
+		Point:        ocommon.NewPointOrigin(),
+	}, &pending)
+	fixture.ls.chainsyncMutex.Unlock()
+	pending.flush()
+	assert.Empty(t, fixture.ls.bufferedHeaderEvents[key])
+}
