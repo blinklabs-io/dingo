@@ -51,12 +51,13 @@ func (d *transactionDAG) add(tx appliedTx) {
 		return
 	}
 	node := &dagNode{
-		parents:  make(map[string]struct{}),
-		children: make(map[string]struct{}),
 		produced: make([]utxoref.Key, 0, len(tx.created)),
 	}
 	for _, input := range tx.consumed {
 		if parentHash, ok := d.producerByUtxo[input]; ok {
+			if node.parents == nil {
+				node.parents = make(map[string]struct{})
+			}
 			node.parents[parentHash] = struct{}{}
 		}
 	}
@@ -70,6 +71,9 @@ func (d *transactionDAG) add(tx appliedTx) {
 	d.order = append(d.order, tx.hash)
 	for parentHash := range node.parents {
 		if parent := d.nodes[parentHash]; parent != nil {
+			if parent.children == nil {
+				parent.children = make(map[string]struct{})
+			}
 			parent.children[tx.hash] = struct{}{}
 		}
 	}

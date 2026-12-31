@@ -17,15 +17,53 @@ package mempool
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"math/big"
 	"runtime"
 	"strings"
 	"testing"
 
+	"github.com/blinklabs-io/dingo/utxoref"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 )
+
+func syntheticSelectionMetadata(count int, chain bool) []MempoolTransaction {
+	txs := make([]MempoolTransaction, count)
+	var previous utxoref.Key
+	for i := range txs {
+		var key utxoref.Key
+		binary.LittleEndian.PutUint64(key.TxId[:8], uint64(i))
+		metadata := &feeDensityMetadata{
+			fee:      big.NewInt(int64(i + 1)),
+			produced: []utxoref.Key{key},
+		}
+		if chain && i > 0 {
+			metadata.depends = []utxoref.Key{previous}
+		}
+		txs[i] = MempoolTransaction{Cbor: make([]byte, 256), selection: metadata}
+		previous = key
+	}
+	return txs
+}
+
+func BenchmarkFeeDensityMetadataShape(b *testing.B) {
+	for _, chain := range []bool{false, true} {
+		name := "independent"
+		if chain {
+			name = "chain"
+		}
+		b.Run(name, func(b *testing.B) {
+			txs := syntheticSelectionMetadata(1000, chain)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				benchmarkFeeDensityOrdered, benchmarkDecodedTransactions = orderByFeeDensity(txs, true, true)
+			}
+		})
+	}
+}
 
 var (
 	benchmarkFeeDensityLess      bool

@@ -129,7 +129,15 @@ func orderByFeeDensity(
 		return txs, nil
 	}
 	candidates := make([]feeDensityCandidate, len(txs))
-	producer := make(map[utxoref.Key]int)
+	producerCount := 0
+	if useMetadata {
+		for _, tx := range txs {
+			if tx.selection != nil {
+				producerCount += len(tx.selection.produced)
+			}
+		}
+	}
+	producer := make(map[utxoref.Key]int, producerCount)
 	decoded := make([]gledger.Transaction, len(txs))
 	for i, tx := range txs {
 		var fee *big.Int
@@ -197,7 +205,10 @@ func orderByFeeDensity(
 		}
 	}
 
-	ready := &feeDensityHeap{candidates: candidates}
+	ready := &feeDensityHeap{
+		candidates: candidates,
+		items:      make([]int, 0, len(txs)),
+	}
 	for i := range txs {
 		if pendingParents[i] == 0 {
 			heap.Push(ready, i)
