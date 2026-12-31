@@ -1329,6 +1329,9 @@ type txSubmissionRelayHarnessOpts struct {
 	claimsA *txsubmissionClaims
 	// pollTiersA installs poll tiers on node A.
 	pollTiersA *txsubmissionPollTiers
+	// decodeLimitsA fixes node A's peer decode limits, standing in for the
+	// MaxTxSize its ledger would report.
+	decodeLimitsA func(txType uint) peerDecodeLimits
 }
 
 func newTxSubmissionRelayHarnessWithOpts(
@@ -1424,6 +1427,7 @@ func newTxSubmissionRelayHarnessWithOpts(
 	nodeA.txsubmissionPeerScoreThreshold = opts.peerScoreThresholdA
 	nodeA.txsubmissionClaims = opts.claimsA
 	nodeA.txsubmissionTiers = opts.pollTiersA
+	nodeA.decodeLimits = opts.decodeLimitsA
 	nodeB := newOuroboros(OuroborosConfig{ConnManager: cmB, Logger: logger})
 	nodeBMempool := mempool.Service(mB)
 	if opts.corruptOfferHash != "" || opts.omitOfferHash != "" ||

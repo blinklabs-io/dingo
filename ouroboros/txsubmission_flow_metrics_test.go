@@ -26,9 +26,11 @@ import (
 
 	"github.com/blinklabs-io/dingo/connmanager"
 	"github.com/blinklabs-io/dingo/event"
+	"github.com/blinklabs-io/dingo/internal/txsize"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
+	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 	"github.com/blinklabs-io/gouroboros/muxer"
 	"github.com/blinklabs-io/gouroboros/protocol"
 	"github.com/blinklabs-io/gouroboros/protocol/txsubmission"
@@ -857,4 +859,126 @@ func TestTxsubmissionRequestTxsRejection(t *testing.T) {
 			require.Equal(t, tc.want, got)
 		})
 	}
+}
+
+// largestTxsubmissionFixture returns the index of the fixture with the
+// largest ledger size and a MaxTxSize only that fixture exceeds.
+func largestTxsubmissionFixture(
+	t *testing.T,
+	fixtures []txsubmissionTestFixture,
+) (int, uint) {
+	t.Helper()
+	largest := 0
+	sizes := make([]uint, len(fixtures))
+	for i, fixture := range fixtures {
+		sizes[i] = uint(txsize.FromCBOR(txsubmissionRelayTestEraId, fixture.body))
+		if sizes[i] > sizes[largest] {
+			largest = i
+		}
+	}
+	limit := sizes[largest] - 1
+	for i, size := range sizes {
+		if i != largest {
+			require.LessOrEqual(t, size, limit)
+		}
+	}
+	return largest, limit
+}
+
+// A well-formed transaction over MaxTxSize is the ledger's MaxTxSizeUTxO
+// rejection of that transaction, as cardano-node's mempool gives it, not a
+// protocol violation: the other transactions of the reply are admitted, the
+// reply is not counted as rejected, and the pull loop keeps going.
+func TestTxSubmissionOversizedTxRejectedAloneFromReply(t *testing.T) {
+	t.Parallel()
+
+	fixtures := txsubmissionTestFixtures(t)
+	oversized, limit := largestTxsubmissionFixture(t, fixtures)
+	h := newTxSubmissionRelayHarnessWithOpts(t, txSubmissionRelayHarnessOpts{
+		promRegistryA:  prometheus.NewRegistry(),
+		batchRequestsA: true,
+		decodeLimitsA: func(uint) peerDecodeLimits {
+			return peerDecodeLimits{maxTxSize: limit}
+		},
+	})
+	defer h.close(t)
+	addTxSubmissionTestFixtures(t, h.mB, fixtures...)
+	require.NoError(t, h.nodeB.txsubmissionClientStart(h.connB.Id()))
+
+	m := h.nodeA.protocolMetrics
+	requireTxsubmissionCounterEventually(
+		t, m.txsubmissionAdmissions, txsubmissionAdmissionAccepted,
+		float64(len(fixtures)-1),
+	)
+	requireTxsubmissionCounterEventually(
+		t, m.txsubmissionAdmissions, txsubmissionAdmissionRejected, 1,
+	)
+	for i, fixture := range fixtures {
+		require.Equal(
+			t,
+			i != oversized,
+			h.mA.HasTransaction(fixture.hash),
+			"fixture %d",
+			i,
+		)
+	}
+	for _, reason := range txsubmissionRejectReasons {
+		require.Zero(
+			t,
+			txsubmissionCounter(m.txsubmissionRepliesRejected, reason),
+			reason,
+		)
+	}
+	require.Zero(t, txsubmissionCounter(
+		m.txsubmissionLoopExits,
+		txsubmissionLoopExitReplyMismatches,
+	))
+}
+
+// An oversized body still has to be the transaction the peer offered: its ID
+// is read from the body bytes without the full decode, and one that does not
+// match a requested ID is the protocol violation it always was.
+func TestValidateTxsubmissionReplyOversizedTxIdentity(t *testing.T) {
+	t.Parallel()
+
+	fixtures := txsubmissionTestFixtures(t)[:2]
+	o := withLimits(t, peerDecodeLimits{maxTxSize: 1})
+	body := txsubmission.TxBody{
+		EraId:  fixtures[0].txId.EraId,
+		TxBody: fixtures[0].body,
+	}
+	size := uint32(len(fixtures[0].body)) // #nosec G115 -- real fixture
+
+	validated, err := validateTxsubmissionReply(
+		[]txsubmission.TxIdAndSize{{TxId: fixtures[0].txId, Size: size}},
+		[]txsubmission.TxBody{body},
+		o.decodeTxsubmissionTx,
+	)
+	require.NoError(t, err)
+	require.Len(t, validated, 1)
+	require.Equal(t, fixtures[0].hash, validated[0].hash.String())
+	var sizeErr shelley.MaxTxSizeUtxoError
+	require.ErrorAs(t, validated[0].rejection, &sizeErr)
+
+	_, err = validateTxsubmissionReply(
+		[]txsubmission.TxIdAndSize{{TxId: fixtures[1].txId, Size: size}},
+		[]txsubmission.TxBody{body},
+		o.decodeTxsubmissionTx,
+	)
+	require.Equal(
+		t,
+		txsubmissionRejectHashMismatch,
+		txsubmissionReplyRejectionReason(err),
+	)
+
+	_, err = validateTxsubmissionReply(
+		[]txsubmission.TxIdAndSize{{TxId: fixtures[0].txId, Size: 3}},
+		[]txsubmission.TxBody{{EraId: body.EraId, TxBody: []byte{0x83, 0x01, 0x02}}},
+		o.decodeTxsubmissionTx,
+	)
+	require.Equal(
+		t,
+		txsubmissionRejectDecode,
+		txsubmissionReplyRejectionReason(err),
+	)
 }

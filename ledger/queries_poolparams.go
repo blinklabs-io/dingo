@@ -71,7 +71,9 @@ func (ls *LedgerState) poolParamsEncodingAt(
 // before it; the margin is a tag-30 rational at every version, an absent
 // metadata is null, and empty owner and relay lists are empty arrays rather
 // than null. A non-nil BlsKey is spliced in as the third element, making a
-// ten-element array; it is set only from protocol version 12.
+// ten-element array; it is set only from protocol version 12, and only for
+// parameters the ledger holds as a registration certificate (future
+// parameters), never for ones converted back from the stored pool state.
 type stakePoolParams struct {
 	Operator      lcommon.Blake2b224
 	VrfKeyHash    lcommon.Blake2b256
@@ -202,7 +204,8 @@ func stakePoolParamsFromRegistration(
 }
 
 // queryShelleyStakePoolParams answers GetStakePoolParams: the parameters in
-// effect for each requested pool that is currently registered. A
+// effect for each requested pool that is currently registered, as the
+// nine-element record in every era, without a registered BLS key. A
 // re-registration made during the current epoch is the ledger's future
 // parameters until the next epoch boundary, so it is not reported yet. Pools
 // that are not registered are omitted, and an empty request yields an empty
@@ -236,8 +239,11 @@ func (ls *LedgerState) stakePoolParams(
 	if len(poolIds) == 0 {
 		return []any{result}, nil
 	}
-	// The era is the one the dispatcher checked the query in.
-	tagSets, includeBlsKey, err := ls.poolParamsEncodingAt(ctx, at, txn)
+	// The era is the one the dispatcher checked the query in. The ledger
+	// answers by converting the stored pool state back to parameters, and the
+	// state keeps no proof of possession, so the BLS key is never included
+	// (cardano-ledger stakePoolStateToStakePoolParams).
+	tagSets, _, err := ls.poolParamsEncodingAt(ctx, at, txn)
 	if err != nil {
 		return nil, err
 	}
@@ -286,7 +292,7 @@ func (ls *LedgerState) stakePoolParams(
 			reg,
 			networkID,
 			tagSets,
-			includeBlsKey,
+			false,
 		)
 		if err != nil {
 			return nil, err

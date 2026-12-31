@@ -15,6 +15,7 @@
 package rewards
 
 import (
+	"bytes"
 	"fmt"
 	"math/big"
 	"slices"
@@ -246,15 +247,21 @@ func CalculateBaseRewards(
 		return totals, nil, nil
 	}
 
-	pools := append([]Pool(nil), poolSummaries...)
-	sortPoolsByID(pools)
+	poolOrder := make([]int, len(poolSummaries))
+	for i := range poolOrder {
+		poolOrder[i] = i
+	}
+	slices.SortFunc(poolOrder, func(a, b int) int {
+		return bytes.Compare(poolSummaries[a].ID[:], poolSummaries[b].ID[:])
+	})
 	factors := prepareOptimalPoolRewardFactors(
 		availableRewards, params.OptimalPoolCount, params.PledgeInfluence,
 		totalCirculation,
 	)
-	poolRewards := make([]PoolReward, len(pools))
-	baseTotals := make([]uint64, len(pools))
-	for i, pool := range pools {
+	poolRewards := make([]PoolReward, len(poolOrder))
+	baseTotals := make([]uint64, len(poolOrder))
+	for i, index := range poolOrder {
+		pool := poolSummaries[index]
 		poolReward, err := calculatePoolRewardsWithFactors(
 			pool,
 			availableRewards,
@@ -282,18 +289,19 @@ func CalculateBaseRewards(
 				continue
 			}
 			poolRewards[i].PoolReward = scaled[i]
+			pool := poolSummaries[poolOrder[i]]
 			leader, err := leaderRewardCheckedWithWorkspace(
 				scaled[i],
-				params.effectiveCost(pools[i].Cost),
-				params.effectiveMargin(pools[i].Margin),
-				pools[i].OwnerStake,
-				pools[i].DelegatedStake,
+				params.effectiveCost(pool.Cost),
+				params.effectiveMargin(pool.Margin),
+				pool.OwnerStake,
+				pool.DelegatedStake,
 				&leaderWork,
 			)
 			if err != nil {
 				return RoundTotals{}, nil, fmt.Errorf(
 					"calculate leader reward for pool %s: %w",
-					pools[i].ID.String(),
+					pool.ID.String(),
 					err,
 				)
 			}

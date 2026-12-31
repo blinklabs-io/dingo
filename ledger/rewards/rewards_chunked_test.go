@@ -480,6 +480,13 @@ func TestChunkedRewardSplitMatchesCalculate(t *testing.T) {
 			refRewards := rewardsToMap(reference.AccountRewards)
 			refPoolRewards := poolRewardsToMap(reference.PoolRewards)
 
+			// genChunkedSnapshot emits pools in ID order. Shuffle them
+			// (seeded, so deterministic) so the chunked path is proven
+			// independent of input order, including its by-index lookups.
+			rng.Shuffle(len(pools), func(i, j int) {
+				pools[i], pools[j] = pools[j], pools[i]
+			})
+
 			for _, batchSize := range []int{0, 1, 3, len(pools)} {
 				t.Run(
 					fmt.Sprintf("batch_%d", batchSize),

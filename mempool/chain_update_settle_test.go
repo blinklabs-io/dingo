@@ -194,14 +194,18 @@ func TestAPISubmissionWaitsForLedgerToSettle(t *testing.T) {
 	require.Len(t, m.Transactions(), 1)
 }
 
-// Only an API submission waits for the ledger, and only for apiSettleWait.
+// Only a client submission waits for the ledger, and only for
+// clientSettleWait.
 func TestSubmissionWaitForLedgerIsBounded(t *testing.T) {
 	t.Parallel()
 	for name, tc := range map[string]struct {
 		mark func(context.Context) context.Context
 		wait time.Duration
 	}{
-		"api":  {mark: WithAPISubmission, wait: apiSettleWait},
+		"api": {mark: WithAPISubmission, wait: clientSettleWait},
+		"node-to-client": {
+			mark: WithClientSubmission, wait: clientSettleWait,
+		},
 		"peer": {mark: WithPeerSubmission},
 		"local": {mark: func(ctx context.Context) context.Context {
 			return ctx
@@ -357,7 +361,7 @@ func TestAPISubmissionStopsRetryingAtSettleLimit(t *testing.T) {
 				v.inTransition.Store(true)
 				v.afterSession = func(n int64) {
 					if n == slow {
-						<-time.After(apiSettleWait)
+						<-time.After(clientSettleWait)
 					}
 					if n == 1 {
 						v.endTransition()

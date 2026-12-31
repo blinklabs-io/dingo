@@ -623,3 +623,71 @@ func TestQueryPoolState_PinnedPointIgnoresClosureAppliedLater(t *testing.T) {
 	require.Empty(t, params(poolStateAt(130)))
 	require.Contains(t, params(QueryPoint{}), gledger.PoolId(id))
 }
+
+// GetPoolState converts the stored state of the pools in effect back to
+// parameters, which keeps no proof of possession and so no BLS key, while
+// the future parameters are the registration certificate as stored, BLS key
+// included from protocol version 12 (cardano-ledger mkQueryPoolStateResult).
+func TestQueryPoolState_BlsKeyOnlyInFutureParams(t *testing.T) {
+	t.Parallel()
+	ls := newStakePoolStateLedger(t)
+	placeStakePoolStateTip(t, ls, 160)
+	pool := poolStateDevnetBytes(t, poolStateDevnetPoolHex)
+	for _, reg := range []struct {
+		slot  uint64
+		key   byte
+		proof byte
+	}{{5, 0x66, 0x77}, {150, 0x88, 0x99}} {
+		require.NoError(t, fxImportPool(t, ls.db, t.Context(), nil, &models.Pool{
+			PoolKeyHash:   pool,
+			VrfKeyHash:    repeatedBytes(32, 0xAA),
+			RewardAccount: repeatedBytes(28, 0x22),
+		}, &models.PoolRegistration{
+			PoolKeyHash:             pool,
+			VrfKeyHash:              repeatedBytes(32, 0xAA),
+			RewardAccount:           repeatedBytes(28, 0x22),
+			DepositAmount:           dbtypes.Uint64(poolStateDevnetDeposit),
+			LeiosKeyPublic:          repeatedBytes(96, reg.key),
+			LeiosKeyPossessionProof: repeatedBytes(48, reg.proof),
+			AddedSlot:               reg.slot,
+		}))
+		fxPoolDeposit(t, ls.db, pool, reg.slot, poolStateDevnetDeposit)
+	}
+	setLedgerEra(ls, eras.DijkstraEraDesc, nil)
+
+	got, err := ls.Query(
+		t.Context(),
+		inEra(poolStateQuery([][]byte{pool}), eras.DijkstraEraDesc),
+		QueryPoint{},
+	)
+	require.NoError(t, err)
+	wire, err := cbor.Encode(got)
+	require.NoError(t, err)
+	var reply [][]cbor.RawMessage
+	_, err = cbor.Decode(wire, &reply)
+	require.NoError(t, err)
+	require.Len(t, reply, 1)
+	require.Len(t, reply[0], 4)
+	var currentMap, futureMap map[cbor.ByteString]cbor.RawMessage
+	_, err = cbor.Decode(reply[0][0], &currentMap)
+	require.NoError(t, err)
+	_, err = cbor.Decode(reply[0][1], &futureMap)
+	require.NoError(t, err)
+	poolKey := cbor.NewByteString(pool)
+	require.Contains(t, currentMap, poolKey, "%x", wire)
+	require.Contains(t, futureMap, poolKey, "%x", wire)
+	current := currentMap[poolKey]
+	future := futureMap[poolKey]
+	require.Equal(t, byte(0x89), current[0])
+	require.NotContains(
+		t,
+		hex.EncodeToString(current),
+		strings.Repeat("66", 96),
+	)
+	require.Equal(t, byte(0x8a), future[0])
+	require.Contains(
+		t,
+		hex.EncodeToString(future),
+		"5860"+strings.Repeat("88", 96)+"5830"+strings.Repeat("99", 48),
+	)
+}
