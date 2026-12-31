@@ -349,6 +349,11 @@ var flagSpecs = []flagSpec{
 		"api-tls-key-file-path",
 		"shared API TLS private key file path",
 	),
+	boolPtrFlag(
+		"OffchainMetadata.Enabled",
+		"offchain-metadata-enabled",
+		`run the off-chain metadata fetcher when storageMode is "api" (default true)`,
+	),
 	durationFlag(
 		"OffchainMetadata.Interval",
 		"offchain-metadata-interval",
