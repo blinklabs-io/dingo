@@ -16,12 +16,7 @@
 
 package diskspace
 
-import (
-	"errors"
-	"math"
-
-	"golang.org/x/sys/unix"
-)
+import "golang.org/x/sys/unix"
 
 // Available returns the bytes a non-root user can still write to the
 // filesystem holding path.
@@ -30,15 +25,5 @@ func Available(path string) (uint64, error) {
 	if err := unix.Statfs(path, &stat); err != nil {
 		return 0, err
 	}
-	if stat.Bsize <= 0 {
-		return 0, errors.New("filesystem reported an invalid block size")
-	}
-	if stat.Bavail < 0 {
-		return 0, errors.New("filesystem reported a negative available block count")
-	}
-	blocks := uint64(stat.Bavail)
-	if blocks > math.MaxUint64/uint64(stat.Bsize) {
-		return math.MaxUint64, nil
-	}
-	return blocks * uint64(stat.Bsize), nil
+	return blockBytes(stat.Bavail, stat.Bsize)
 }

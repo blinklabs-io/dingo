@@ -189,17 +189,19 @@ func (t *badgerTxn) Commit() error {
 		t.finished = true
 		return nil
 	}
+	// Reclaim blocks badger's write path for a moment, and a commit that
+	// reaches it then fails with ErrBlockedWrites. The gate keeps commits
+	// out of that window. The free space is checked once the gate is held,
+	// since a reclaim the commit waited on may have written meanwhile.
+	t.store.commitGate.RLock()
 	if t.stagedEntries.Load() > badgerTxnBaseEntries {
 		if err := t.store.checkDiskSpace(); err != nil {
+			t.store.commitGate.RUnlock()
 			t.tx.Discard()
 			t.finished = true
 			return err
 		}
 	}
-	// Reclaim blocks badger's write path for a moment, and a commit that
-	// reaches it then fails with ErrBlockedWrites. The gate keeps commits
-	// out of that window.
-	t.store.commitGate.RLock()
 	err := t.tx.Commit()
 	t.store.commitGate.RUnlock()
 	if err != nil {
@@ -640,15 +642,13 @@ func (d *BlobStoreBadger) blobGc(
 				return
 			default:
 			}
-			// A value-log rewrite writes before it frees anything.
-			if d.checkDiskSpace() != nil {
-				continue
-			}
 			if d.gcMetrics != nil {
 				d.gcMetrics.consecutive.Set(0)
 				d.gcMetrics.reclaimedBytes.Set(0)
 			}
-			for {
+			// A value-log rewrite writes before it frees anything, so each
+			// one needs the reserve free.
+			for d.checkDiskSpace() == nil {
 				var beforeSize int64
 				sizeKnown := false
 				if d.gcMetrics != nil {

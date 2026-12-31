@@ -36,3 +36,19 @@ func TestApplyRefusedBelowDiskReserve(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, found, "a refused batch writes nothing")
 }
+
+// A write through a snapshot is refused as read-only whatever the free space.
+func TestSnapshotApplyReadOnlyBelowDiskReserve(t *testing.T) {
+	t.Parallel()
+	store, err := Open(t.TempDir(), WithMemTableSize(8<<20))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	snap, err := store.Snapshot()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, snap.Close()) })
+	snap.availableBytes = func(string) (uint64, error) { return 0, nil }
+
+	tip := ocommon.Point{Slot: 1, Hash: make([]byte, 32)}
+	_, err = snap.ApplyBatch(&tip, []Change{{Point: tip}})
+	require.ErrorIs(t, err, ErrSnapshotReadOnly)
+}

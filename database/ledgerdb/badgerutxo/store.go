@@ -653,6 +653,10 @@ func (s *Store) ApplyLedgerBatch(
 			)
 		}
 	}
+	// A snapshot refuses every write, so it says so whatever the free space.
+	if s.snap != nil {
+		return ApplyResult{}, ErrSnapshotReadOnly
+	}
 	opts := s.db.Opts()
 	if err := diskspace.Check(
 		s.availableBytes, opts.Dir, diskspace.Reserve(opts.MemTableSize),
