@@ -3317,63 +3317,16 @@ func (m *Mempool) AddTransaction(
 		admissionHash = tmpTx.Hash().String()
 		admission.SetHash(admissionHash)
 	}
-	if translator, ok := m.validator.(SubmittedTxTranslator); ok {
-		originalHash := tmpTx.Hash()
-		originalType := txType
-		tmpTx, err = translator.TranslateSubmittedTx(tmpTx)
-		if err != nil && isAPISubmission(ctx) {
-			// txType is our decoder's guess, which tries the newest eras
-			// first. A ledger before that era judges the bytes in its own.
-			if older, ok := safedecode.InLedgerEra(err, txBytes); ok {
-				tmpTx, err = older, nil
-			}
-		}
-		if err != nil {
-			var eraError interface{ SubmissionEra() uint }
-			invalidSubmission = errors.As(err, &eraError)
-			if _, ok := errors.AsType[*gledger.EraMismatch](err); ok {
-				invalidSubmission = true
-			}
-			return fmt.Errorf("translate transaction: %w", err)
-		}
-		if tmpTx == nil {
-			return errors.New("translate transaction: translator returned nil")
-		}
-		if tmpTx.Type() < 0 {
-			return fmt.Errorf(
-				"translate transaction: invalid transaction type %d",
-				tmpTx.Type(),
-			)
-		}
-		if tmpTx.Hash() != originalHash {
-			return errors.New(
-				"translate transaction: transaction ID changed",
-			)
-		}
-		txType = uint(tmpTx.Type()) // #nosec G115 -- checked non-negative above
-		txBytes = tmpTx.Cbor()
-		if len(txBytes) == 0 {
-			return errors.New(
-				"translate transaction: empty transaction encoding",
-			)
-		}
-		if txType != originalType {
-			if err := m.rejectOversizedTx(txType, txBytes); err != nil {
-				invalidSubmission = true
-				return &submittedTxValidationError{era: txType, err: err}
-			}
-		}
-	}
-	if checker, ok := m.validator.(TxExUnitsLimitChecker); ok {
-		if err := guardValidation(func() error {
-			return checker.CheckTxExUnits(txType, tmpTx)
-		}); err != nil {
-			invalidSubmission = true
-			return fmt.Errorf(
-				"validate transaction: %w",
-				&submittedTxValidationError{era: txType, err: err},
-			)
-		}
+	// A wait for room can outlast a hard fork, so the decoded transaction is
+	// kept to prepare again for the era the ledger reaches.
+	decodedTx, decodedType, decodedBytes := tmpTx, txType, txBytes
+	var invalid bool
+	tmpTx, txType, txBytes, invalid, err = m.prepareSubmittedTx(
+		ctx, decodedTx, decodedType, decodedBytes,
+	)
+	if err != nil {
+		invalidSubmission = invalid
+		return err
 	}
 	txHashRaw := tmpTx.Hash()
 	ctx, span = tracing.StartTx(
@@ -3426,6 +3379,13 @@ func (m *Mempool) AddTransaction(
 			release, err = m.waitSubmissionSlot(ctx, slots)
 			if err != nil {
 				release = func() {}
+				return err
+			}
+			tmpTx, txType, txBytes, invalid, err = m.prepareSubmittedTx(
+				ctx, decodedTx, decodedType, decodedBytes,
+			)
+			if err != nil {
+				invalidSubmission = invalid
 				return err
 			}
 			// Room is freed when a block confirms transactions, which can
@@ -3483,6 +3443,80 @@ func (m *Mempool) AddTransaction(
 		}
 	}
 	return nil
+}
+
+// prepareSubmittedTx brings a decoded submission into the ledger's current era
+// and checks the limits judged in that era. It returns the transaction, era
+// and bytes to admit, and whether an error is a verdict on the transaction.
+func (m *Mempool) prepareSubmittedTx(
+	ctx context.Context,
+	tx gledger.Transaction,
+	txType uint,
+	txBytes []byte,
+) (gledger.Transaction, uint, []byte, bool, error) {
+	var err error
+	if translator, ok := m.validator.(SubmittedTxTranslator); ok {
+		originalHash := tx.Hash()
+		originalType := txType
+		tx, err = translator.TranslateSubmittedTx(tx)
+		if err != nil && isAPISubmission(ctx) {
+			// txType is our decoder's guess, which tries the newest eras
+			// first. A ledger before that era judges the bytes in its own.
+			if older, ok := safedecode.InLedgerEra(err, txBytes); ok {
+				tx, err = older, nil
+			}
+		}
+		if err != nil {
+			var eraError interface{ SubmissionEra() uint }
+			invalid := errors.As(err, &eraError)
+			if _, ok := errors.AsType[*gledger.EraMismatch](err); ok {
+				invalid = true
+			}
+			return nil, 0, nil, invalid, fmt.Errorf(
+				"translate transaction: %w", err,
+			)
+		}
+		if tx == nil {
+			return nil, 0, nil, false, errors.New(
+				"translate transaction: translator returned nil",
+			)
+		}
+		if tx.Type() < 0 {
+			return nil, 0, nil, false, fmt.Errorf(
+				"translate transaction: invalid transaction type %d",
+				tx.Type(),
+			)
+		}
+		if tx.Hash() != originalHash {
+			return nil, 0, nil, false, errors.New(
+				"translate transaction: transaction ID changed",
+			)
+		}
+		txType = uint(tx.Type()) // #nosec G115 -- checked non-negative above
+		txBytes = tx.Cbor()
+		if len(txBytes) == 0 {
+			return nil, 0, nil, false, errors.New(
+				"translate transaction: empty transaction encoding",
+			)
+		}
+		if txType != originalType {
+			if err := m.rejectOversizedTx(txType, txBytes); err != nil {
+				return nil, 0, nil, true,
+					&submittedTxValidationError{era: txType, err: err}
+			}
+		}
+	}
+	if checker, ok := m.validator.(TxExUnitsLimitChecker); ok {
+		if err := guardValidation(func() error {
+			return checker.CheckTxExUnits(txType, tx)
+		}); err != nil {
+			return nil, 0, nil, true, fmt.Errorf(
+				"validate transaction: %w",
+				&submittedTxValidationError{era: txType, err: err},
+			)
+		}
+	}
+	return tx, txType, txBytes, false, nil
 }
 
 // waitForRoom waits until the pool has room for the transaction full refused,

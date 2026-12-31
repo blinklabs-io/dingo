@@ -18,11 +18,17 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/event"
+	"github.com/blinklabs-io/dingo/utxoref"
+	"github.com/blinklabs-io/gouroboros/cbor"
+	gledger "github.com/blinklabs-io/gouroboros/ledger"
+	"github.com/blinklabs-io/gouroboros/ledger/babbage"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
@@ -206,6 +212,79 @@ func TestClientSubmissionWaitsForLedgerAfterRoom(t *testing.T) {
 				v.endTransition()
 				require.NoError(t, <-result)
 				require.Len(t, m.Transactions(), 1)
+			})
+		})
+	}
+}
+
+// hardForkValidator stands in for a ledger crossing from Babbage to Conway.
+// Like ledger.TranslateSubmittedTx, it brings a submission into the era it is
+// in, and it validates only a transaction of that era.
+type hardForkValidator struct {
+	conway atomic.Bool
+}
+
+func (v *hardForkValidator) TranslateSubmittedTx(
+	tx gledger.Transaction,
+) (gledger.Transaction, error) {
+	if !v.conway.Load() {
+		return tx, nil
+	}
+	return (&submissionTranslatorValidator{}).TranslateSubmittedTx(tx)
+}
+
+func (v *hardForkValidator) ValidateTx(tx gledger.Transaction) error {
+	era := babbage.EraIdBabbage
+	if v.conway.Load() {
+		era = conway.EraIdConway
+	}
+	if tx.Type() != era {
+		return errUntranslatedSubmission
+	}
+	return nil
+}
+
+func (v *hardForkValidator) ValidateTxWithOverlay(
+	tx gledger.Transaction,
+	_ map[utxoref.Key]struct{},
+	_ map[utxoref.Key]lcommon.Utxo,
+	_ *utxoref.StateOverlay,
+) error {
+	return v.ValidateTx(tx)
+}
+
+// A submission held for room across a hard fork is judged in the era the
+// ledger has reached, as the same bytes submitted afresh would be.
+func TestClientSubmissionHeldAcrossHardForkIsTranslated(t *testing.T) {
+	t.Parallel()
+	raw, err := cbor.Encode([]any{
+		map[uint]any{0: []any{}, 1: []any{}, 2: uint64(0)},
+		map[uint]any{}, true, nil,
+	})
+	require.NoError(t, err)
+	previous, err := babbage.NewBabbageTransactionFromCbor(raw)
+	require.NoError(t, err)
+	for name, mark := range clientSubmissionMarks {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				v := &hardForkValidator{}
+				m := newFullTestMempool(t, v, 1000, 1)
+				result := make(chan error, 1)
+				go func() {
+					result <- m.AddTransaction(
+						mark(t.Context()), uint(babbage.EraIdBabbage), raw,
+					)
+				}()
+				synctest.Wait()
+				require.Empty(t, result, "a full pool holds the submission")
+
+				v.conway.Store(true)
+				m.RemoveTransaction("tx-sized-0")
+				require.NoError(t, <-result)
+				stored, ok := m.GetTransaction(previous.Hash().String())
+				require.True(t, ok)
+				require.Equal(t, uint(conway.EraIdConway), stored.Type)
 			})
 		})
 	}
