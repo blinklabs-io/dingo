@@ -389,14 +389,15 @@ func TestOutboundV16RetryRegistersOnlySuccessfulAttempt(t *testing.T) {
 								"failed attempt must not be registered",
 							)
 							if attempts == 1 {
-								select {
-								case err := <-wires[0].(*ouroboros_mock.Connection).ErrorChan():
-									require.NoError(t, err)
-								default:
-									t.Fatal(
+								require.NoError(
+									t,
+									testutil.RequireReceive(
+										t,
+										wires[0].(*ouroboros_mock.Connection).ErrorChan(),
+										testutil.AsyncWait,
 										"failed socket must close before the second dial",
-									)
-								}
+									),
+								)
 							}
 							wire := wires[attempts]
 							attempts++
@@ -535,12 +536,15 @@ func TestOutboundV16RetryBoundAndCancellation(t *testing.T) {
 				require.Equal(t, 2, attempts)
 			}
 			for _, wire := range wires {
-				select {
-				case err := <-wire.(*ouroboros_mock.Connection).ErrorChan():
-					require.NoError(t, err)
-				default:
-					t.Fatal("failed socket was not closed")
-				}
+				require.NoError(
+					t,
+					testutil.RequireReceive(
+						t,
+						wire.(*ouroboros_mock.Connection).ErrorChan(),
+						testutil.AsyncWait,
+						"failed socket was not closed",
+					),
+				)
 			}
 		})
 	}
