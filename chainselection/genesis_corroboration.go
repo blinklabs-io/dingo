@@ -255,7 +255,9 @@ func (cs *ChainSelector) corroboratingPeersIncludingCandidatesLocked(
 		if _, exists := seen[connId]; exists {
 			continue
 		}
-		seen[connId] = struct{}{}
+		if seen != nil {
+			seen[connId] = struct{}{}
+		}
 		peerTip := cs.latestCorroborationWitnessLocked(connId)
 		countWitness(connId, peerTip)
 	}
