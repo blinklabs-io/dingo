@@ -8943,9 +8943,10 @@ Pending schema migrations, deferred index builds, and retained index repairs
 use file-backed temporary storage on their pinned SQLite writer connection.
 They request a page cache of at most 16 MiB, temporarily disable memory
 mapping, and limit sorter helpers to one less than Go's `GOMAXPROCS`, at most
-four (none when the process may use one CPU). `GOMAXPROCS` follows a
-container's CPU limit. Each helper's sort buffer is sized from the capped cache,
-so sort memory stays bounded by roughly (threads+1) times the cache size.
+four (none when the process may use one CPU). Unless set explicitly,
+`GOMAXPROCS` defaults to a container's CPU limit. Each helper's sort buffer is
+sized from the capped cache, so sort memory stays bounded by roughly (threads+1)
+times the cache size, with at most four helpers.
 SQLite can then spill sorted runs to disk as the index grows. SQLite chooses its
 temp directory using `SQLITE_TMPDIR`, `TMPDIR`, and platform defaults. On
 memory-constrained deployments that directory needs disk-backed space for the

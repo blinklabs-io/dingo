@@ -48,9 +48,10 @@ type pragma struct {
 // on the connection cache size. Disabling mmap limits the other mappings held
 // while the table is scanned. Sorter workers are limited to one less than
 // runtime.GOMAXPROCS and at most maxWorkerThreads, so a process limited to one
-// CPU sorts on the calling thread alone. GOMAXPROCS follows a container's CPU
-// limit, where the host CPU count does not. The caller must start any
-// transactions inside run and finish them before returning.
+// CPU sorts on the calling thread alone. Unless set explicitly, GOMAXPROCS
+// defaults to a container's CPU limit, where the host CPU count does not. The
+// caller must start any transactions inside run and finish them before
+// returning.
 //
 // Normal write connections use an in-memory statement journal. Restore their
 // settings before releasing the connection, even if the bulk work was
