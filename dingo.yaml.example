@@ -137,7 +137,8 @@
         # cgroup limit if smaller), from 256 to 2048; 256 where memory cannot
         # be detected. Each read connection has its own cache (default 32),
         # so the read total scales with the pool size. The datum_index
-        # profile store has one read connection unless maxConnections is set.
+        # profile store has one read connection unless maxConnections is set
+        # (file-backed stores only).
         # The memory map is shared by every connection through the OS page
         # cache and defaults to 1024 in API storage mode, and 256 otherwise
         # and for the datum_index profile store.

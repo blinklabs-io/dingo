@@ -35,8 +35,8 @@ type Config struct {
 	// write pool and SQLite's database-wide writer lock for the whole rewrite.
 	VacuumIntervalSeconds uint64 `yaml:"vacuumIntervalSeconds"`
 	// MaxConnections is the connection pool size. Zero selects the node's
-	// database worker count, or one read connection for a partial IndexerDB
-	// profile store.
+	// database worker count, or one read connection for a file-backed partial
+	// IndexerDB profile store.
 	MaxConnections int `yaml:"maxConnections"`
 	// WriteCacheSizeMb is the write connection's page cache in MiB. Zero
 	// selects 128 in core storage mode and for a partial IndexerDB profile
