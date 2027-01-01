@@ -72,6 +72,22 @@ func (n *Node) storageFeatureEnabled(feature plugin.StorageFeature) bool {
 	return slices.Contains(n.config.storageFeatures, feature)
 }
 
+// offchainMetadataSettingEnabled reports the operator's
+// offchainMetadata.enabled setting. API storage mode enables every declared
+// storage feature, so the storage feature alone does not decide whether the
+// fetcher runs.
+func (n *Node) offchainMetadataSettingEnabled() bool {
+	return n.config.cfg == nil ||
+		n.config.cfg.OffchainMetadata.FetcherEnabled()
+}
+
+// offchainMetadataFetcherEnabled reports whether Run and
+// reinitializeAPIServers start the off-chain metadata fetcher.
+func (n *Node) offchainMetadataFetcherEnabled() bool {
+	return n.storageFeatureEnabled(plugin.StorageFeatureOffchainMetadata) &&
+		n.offchainMetadataSettingEnabled()
+}
+
 // apiProviderEnabled reports whether the selected provider of an API
 // capability starts: the same decision enabledStorageConsumers feeds the
 // storage plan, so an external provider that declares a different feature
@@ -173,7 +189,8 @@ func (n *Node) enabledStorageConsumers() ([]storageConsumer, error) {
 	consumers[2].enabled = n.config.midnight.ServerEnabled &&
 		n.config.midnight.Port > 0
 	consumers[3].enabled = n.config.tokenRegistry.Enabled
-	consumers[4].enabled = n.apiStorageMode().IsAPI()
+	consumers[4].enabled = n.apiStorageMode().IsAPI() &&
+		n.offchainMetadataSettingEnabled()
 
 	apiCapabilities := []plugin.Capability{
 		plugin.CapabilityAPIBlockfrost,

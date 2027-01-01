@@ -914,3 +914,22 @@ func TestObserveTipsReportsWithoutIndexing(t *testing.T) {
 	defer idx.mu.Unlock()
 	require.Empty(t, idx.indexed, "observing must not index a block")
 }
+
+// A persisted tip the ledger abandoned says nothing about how far behind the
+// IndexerDB is, so it must not be reported against the new chain.
+func TestObserveTipsRefusesATipOffTheCanonicalChain(t *testing.T) {
+	t.Parallel()
+	store := newTestStore(t)
+	chain := newFakeChain(3, "a")
+	var observed int
+	w := NewWriter(store, chain, &syncRowIndexer{}, nil, 10).
+		WithObserve(func(indexerdb.Tip, ochainsync.Tip) { observed++ })
+	require.NoError(t, w.CatchUp(t.Context()))
+	observed = 0
+	require.NoError(t, w.ObserveTips(t.Context()))
+	require.Equal(t, 1, observed)
+
+	chain.extend(1, 3, "b")
+	require.Error(t, w.ObserveTips(t.Context()))
+	require.Equal(t, 1, observed)
+}

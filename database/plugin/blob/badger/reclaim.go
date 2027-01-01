@@ -17,7 +17,9 @@ package badger
 import (
 	"bytes"
 	"fmt"
+	"path/filepath"
 
+	"github.com/blinklabs-io/dingo/internal/diskspace"
 	badger "github.com/dgraph-io/badger/v4"
 )
 
@@ -70,6 +72,11 @@ var _ interface{ ReclaimSpace() error } = (*BlobStoreBadger)(nil)
 // still reach it. A store with no baseline, as after opening, is measured
 // from its first version. The baseline advances only past a measurement that
 // is kept or a Flatten that succeeded, so a failed Flatten is retried.
+//
+// Both steps write tables outside a commit. The flush runs only while the
+// disk holds the reserve a commit needs, and a Flatten only while it also
+// holds a copy of every table; a Flatten skipped for want of room is retried
+// like a failed one.
 func (d *BlobStoreBadger) ReclaimSpace() error {
 	db := d.DB()
 	if db == nil || d.dataDir == "" {
@@ -79,6 +86,12 @@ func (d *BlobStoreBadger) ReclaimSpace() error {
 	defer d.reclaimMu.Unlock()
 	sentinel := []byte(reclaimSentinelPrefix)
 	d.commitGate.Lock()
+	// The flush writes a table outside any commit, so it needs the reserve
+	// that a commit does.
+	if err := d.checkDiskSpace(); err != nil {
+		d.commitGate.Unlock()
+		return err
+	}
 	err := db.Update(func(txn *badger.Txn) error {
 		return txn.Set(sentinel, []byte{1})
 	})
@@ -105,6 +118,9 @@ func (d *BlobStoreBadger) ReclaimSpace() error {
 		backlog = superseded
 	}
 	if backlog > 0 && backlog*flattenShare >= lsm {
+		if err := d.checkRewriteSpace(); err != nil {
+			return err
+		}
 		if err := db.Flatten(1); err != nil {
 			return fmt.Errorf("compact: %w", err)
 		}
@@ -113,6 +129,32 @@ func (d *BlobStoreBadger) ReclaimSpace() error {
 	d.reclaimCarried = backlog
 	d.reclaimSince.Store(readTs)
 	return nil
+}
+
+// checkRewriteSpace refuses a Flatten unless the filesystem holds a copy of
+// every table on top of the reserve: Flatten writes the rewritten tables
+// before it deletes the ones they replace. A refusal leaves the store
+// writing, and the next ReclaimSpace measures the backlog again.
+func (d *BlobStoreBadger) checkRewriteSpace() error {
+	if err := d.checkDiskSpace(); err != nil {
+		return err
+	}
+	tables, _, err := d.onDiskSize()
+	if err != nil {
+		return fmt.Errorf("measure tables: %w", err)
+	}
+	dir := filepath.Join(d.dataDir, d.storeSubdir())
+	reserve := diskspace.Reserve(d.memTableSize)
+	need := reserve + uint64(max(tables, 0)) // #nosec G115 -- clamped to non-negative.
+	free, err := d.availableBytes(dir)
+	if err != nil || free >= need {
+		return nil //nolint:nilerr // an unreadable filesystem is not a full one
+	}
+	return fmt.Errorf(
+		"skip compaction: %d bytes free in %s, below the %d bytes a rewrite "+
+			"of the tables and the reserve need",
+		free, dir, need,
+	)
 }
 
 // supersededSince sums the bytes of the versions that a write after since

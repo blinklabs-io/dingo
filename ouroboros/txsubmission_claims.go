@@ -15,6 +15,7 @@
 package ouroboros
 
 import (
+	"container/list"
 	"encoding/hex"
 	"sync"
 	"time"
@@ -85,6 +86,10 @@ const (
 )
 
 type txsubmissionClaimEntry struct {
+	id [32]byte
+	// elem is the entry's place in the registry's inFlight list while done is
+	// set, and in its retained list afterwards.
+	elem  *list.Element
 	owner ouroboros.ConnectionId
 	// expiry is the lease end while the claim is in flight and the end of
 	// the retention once it is settled.
@@ -102,6 +107,11 @@ type txsubmissionClaimEntry struct {
 type txsubmissionClaims struct {
 	mu      sync.Mutex
 	entries map[[32]byte]*txsubmissionClaimEntry
+	// inFlight and retained order the entries by expiry, so making room never
+	// scans the map. Each is appended to under mu with a fixed duration added
+	// to the current time, which keeps the earliest expiry at the front.
+	inFlight list.List
+	retained list.List
 
 	lease      time.Duration
 	retention  time.Duration
@@ -162,19 +172,54 @@ func (c *txsubmissionClaims) claim(
 			close(entry.done)
 			c.emit(txsubmissionClaimExpired, 1)
 		}
-		delete(c.entries, id)
+		c.removeLocked(entry)
 	}
 	if len(c.entries) >= c.maxEntries && !c.makeRoomLocked(now) {
 		c.emit(txsubmissionClaimUntracked, 1)
 		return txsubmissionClaimStateGranted, nil, 0
 	}
-	c.entries[id] = &txsubmissionClaimEntry{
+	c.addLocked(id, conn, now)
+	c.emit(txsubmissionClaimGranted, 1)
+	return txsubmissionClaimStateGranted, nil, 0
+}
+
+// addLocked records conn's in-flight claim on id, which must not be tracked
+// already. Must be called with c.mu held.
+func (c *txsubmissionClaims) addLocked(
+	id [32]byte,
+	conn ouroboros.ConnectionId,
+	now time.Time,
+) {
+	entry := &txsubmissionClaimEntry{
+		id:     id,
 		owner:  conn,
 		expiry: now.Add(c.lease),
 		done:   make(chan struct{}),
 	}
-	c.emit(txsubmissionClaimGranted, 1)
-	return txsubmissionClaimStateGranted, nil, 0
+	entry.elem = c.inFlight.PushBack(entry)
+	c.entries[id] = entry
+}
+
+// removeLocked forgets entry. It does not close done. Must be called with c.mu
+// held.
+func (c *txsubmissionClaims) removeLocked(entry *txsubmissionClaimEntry) {
+	if entry.done == nil {
+		c.retained.Remove(entry.elem)
+	} else {
+		c.inFlight.Remove(entry.elem)
+	}
+	delete(c.entries, entry.id)
+}
+
+// oldestLocked returns the entry at the front of order, or nil when it is
+// empty. Must be called with c.mu held.
+func oldestLocked(order *list.List) *txsubmissionClaimEntry {
+	front := order.Front()
+	if front == nil {
+		return nil
+	}
+	entry, _ := front.Value.(*txsubmissionClaimEntry)
+	return entry
 }
 
 // makeRoomLocked frees at least one entry and reports whether it did. Expired
@@ -182,30 +227,23 @@ func (c *txsubmissionClaims) claim(
 // claims are never evicted, so a registry full of them frees nothing. Must be
 // called with c.mu held.
 func (c *txsubmissionClaims) makeRoomLocked(now time.Time) bool {
-	var oldest [32]byte
-	var oldestExpiry time.Time
-	haveOldest := false
 	freed := false
-	for id, entry := range c.entries {
-		if !now.Before(entry.expiry) {
+	for _, order := range []*list.List{&c.inFlight, &c.retained} {
+		for entry := oldestLocked(order); entry != nil &&
+			!now.Before(entry.expiry); entry = oldestLocked(order) {
 			if entry.done != nil {
 				close(entry.done)
 				c.emit(txsubmissionClaimExpired, 1)
 			}
-			delete(c.entries, id)
+			c.removeLocked(entry)
 			freed = true
-			continue
-		}
-		if entry.done == nil &&
-			(!haveOldest || entry.expiry.Before(oldestExpiry)) {
-			oldest, oldestExpiry, haveOldest = id, entry.expiry, true
 		}
 	}
 	if freed {
 		return true
 	}
-	if haveOldest {
-		delete(c.entries, oldest)
+	if oldest := oldestLocked(&c.retained); oldest != nil {
+		c.removeLocked(oldest)
 		c.emit(txsubmissionClaimEvicted, 1)
 		return true
 	}
@@ -239,17 +277,13 @@ func (c *txsubmissionClaims) take(
 				c.emit(txsubmissionClaimForced, 1)
 			}
 		}
-		delete(c.entries, id)
+		c.removeLocked(entry)
 	}
 	if len(c.entries) >= c.maxEntries && !c.makeRoomLocked(c.now()) {
 		c.emit(txsubmissionClaimUntracked, 1)
 		return
 	}
-	c.entries[id] = &txsubmissionClaimEntry{
-		owner:  conn,
-		expiry: c.now().Add(c.lease),
-		done:   make(chan struct{}),
-	}
+	c.addLocked(id, conn, c.now())
 }
 
 // settle records that conn, which held the claim, got the transaction
@@ -271,7 +305,9 @@ func (c *txsubmissionClaims) settle(
 	}
 	entry.expiry = c.now().Add(c.retention)
 	close(entry.done)
+	c.inFlight.Remove(entry.elem)
 	entry.done = nil
+	entry.elem = c.retained.PushBack(entry)
 }
 
 // release drops conn's in-flight claims on ids without recording an outcome,
@@ -292,7 +328,7 @@ func (c *txsubmissionClaims) release(
 			continue
 		}
 		close(entry.done)
-		delete(c.entries, id)
+		c.removeLocked(entry)
 		released++
 	}
 	c.emit(txsubmissionClaimReleased, released)
@@ -307,12 +343,12 @@ func (c *txsubmissionClaims) releaseConn(conn ouroboros.ConnectionId) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var released int
-	for id, entry := range c.entries {
+	for _, entry := range c.entries {
 		if entry.done == nil || entry.owner != conn {
 			continue
 		}
 		close(entry.done)
-		delete(c.entries, id)
+		c.removeLocked(entry)
 		released++
 	}
 	c.emit(txsubmissionClaimReleased, released)

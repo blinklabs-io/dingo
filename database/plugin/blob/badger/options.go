@@ -46,6 +46,14 @@ func WithDataDir(dataDir string) BlobStoreBadgerOptionFunc {
 	}
 }
 
+// WithOnDiskFull sets fn to be called once when the store stops writing
+// because its filesystem is nearly full. fn must not block.
+func WithOnDiskFull(fn func(error)) BlobStoreBadgerOptionFunc {
+	return func(b *BlobStoreBadger) {
+		b.onDiskFull = fn
+	}
+}
+
 // WithSubdir selects the directory under the data directory that holds the
 // badger files. The default is "blob"; a second store in the same data
 // directory, such as the Leios store, names its own.

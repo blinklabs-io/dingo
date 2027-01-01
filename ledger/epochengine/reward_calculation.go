@@ -2481,12 +2481,10 @@ func PrecomputedRewardOutputsComplete(
 	actualByPool := make(map[[rewards.CredentialHashSize]byte]uint64, len(expectedByPool))
 	actualLeaderByPool := make(map[[rewards.CredentialHashSize]byte]uint64, len(expectedLeaderByPool))
 	actualMemberByPool := make(map[[rewards.CredentialHashSize]byte]uint64, len(expectedMemberByPool))
-	seenAccountOutputs := make(
-		map[[2*rewards.CredentialHashSize + 2]byte]struct{},
-		len(accountOutputs),
-	)
+	var seenAccountOutputs map[[2*rewards.CredentialHashSize + 2]byte]struct{}
+	var previousIdentity [2*rewards.CredentialHashSize + 2]byte
 	var actual uint64
-	for _, output := range accountOutputs {
+	for i, output := range accountOutputs {
 		if output == nil {
 			return false, nil
 		}
@@ -2494,10 +2492,32 @@ func PrecomputedRewardOutputsComplete(
 			return false, nil
 		}
 		identityKey := rewardAccountOutputIdentityKey(output)
-		if _, ok := seenAccountOutputs[identityKey]; ok {
-			return false, nil
+		if seenAccountOutputs == nil {
+			if i > 0 {
+				cmp := bytes.Compare(previousIdentity[:], identityKey[:])
+				if cmp == 0 {
+					return false, nil
+				}
+				if cmp > 0 {
+					// Stored outputs use identity order; out-of-order callers
+					// still need the map for non-adjacent duplicates.
+					seenAccountOutputs = make(
+						map[[2*rewards.CredentialHashSize + 2]byte]struct{},
+						len(accountOutputs),
+					)
+					for _, earlier := range accountOutputs[:i] {
+						seenAccountOutputs[rewardAccountOutputIdentityKey(earlier)] = struct{}{}
+					}
+				}
+			}
+			previousIdentity = identityKey
 		}
-		seenAccountOutputs[identityKey] = struct{}{}
+		if seenAccountOutputs != nil {
+			if _, ok := seenAccountOutputs[identityKey]; ok {
+				return false, nil
+			}
+			seenAccountOutputs[identityKey] = struct{}{}
+		}
 		if emptyRoundZeroLeader(output, len(poolOutputs)) {
 			continue
 		}
@@ -4969,27 +4989,54 @@ func rewardPoolOutputs(
 	boundarySlot uint64,
 	poolRewards []rewards.PoolReward,
 ) []*models.RewardPoolOutput {
-	ret := make([]*models.RewardPoolOutput, 0, len(poolRewards))
-	for _, reward := range poolRewards {
-		poolKeyHash := make([]byte, rewards.CredentialHashSize)
-		copy(poolKeyHash, reward.PoolID[:])
-		ret = append(ret, &models.RewardPoolOutput{
-			Epoch:               epoch,
-			PoolKeyHash:         poolKeyHash,
-			ApparentPerformance: rewardRat(reward.ApparentPerformance),
-			OptimalReward:       types.Uint64(reward.OptimalReward),
-			TotalReward:         types.Uint64(reward.PoolReward),
-			LeaderReward:        types.Uint64(reward.LeaderReward),
-			LeaderRewardDeficit: types.Uint64(reward.LeaderRewardDeficit),
-			MemberRewardTotal:   types.Uint64(reward.MemberRewardTotal),
-			OwnerStake:          types.Uint64(reward.OwnerStake),
-			Undistributed:       types.Uint64(reward.Undistributed),
-			Unspendable:         types.Uint64(reward.Unspendable),
-			CapturedSlot:        capturedSlot,
-			BoundarySlot:        boundarySlot,
-		})
+	buffer := newRewardPoolOutputBuffer(len(poolRewards))
+	for i, reward := range poolRewards {
+		buffer.set(i, epoch, capturedSlot, boundarySlot, reward)
 	}
-	return ret
+	return buffer.outputs
+}
+
+type rewardPoolOutputBuffer struct {
+	outputs []*models.RewardPoolOutput
+	rows    []models.RewardPoolOutput
+	keys    []byte
+}
+
+func newRewardPoolOutputBuffer(count int) rewardPoolOutputBuffer {
+	return rewardPoolOutputBuffer{
+		outputs: make([]*models.RewardPoolOutput, count),
+		rows:    make([]models.RewardPoolOutput, count),
+		keys:    make([]byte, count*rewards.CredentialHashSize),
+	}
+}
+
+func (b *rewardPoolOutputBuffer) set(
+	i int,
+	epoch uint64,
+	capturedSlot uint64,
+	boundarySlot uint64,
+	reward rewards.PoolReward,
+) {
+	start := i * rewards.CredentialHashSize
+	// Bound capacity so appending to one key cannot overwrite its neighbor.
+	poolKeyHash := b.keys[start : start+rewards.CredentialHashSize : start+rewards.CredentialHashSize]
+	copy(poolKeyHash, reward.PoolID[:])
+	b.rows[i] = models.RewardPoolOutput{
+		Epoch:               epoch,
+		PoolKeyHash:         poolKeyHash,
+		ApparentPerformance: rewardRat(reward.ApparentPerformance),
+		OptimalReward:       types.Uint64(reward.OptimalReward),
+		TotalReward:         types.Uint64(reward.PoolReward),
+		LeaderReward:        types.Uint64(reward.LeaderReward),
+		LeaderRewardDeficit: types.Uint64(reward.LeaderRewardDeficit),
+		MemberRewardTotal:   types.Uint64(reward.MemberRewardTotal),
+		OwnerStake:          types.Uint64(reward.OwnerStake),
+		Undistributed:       types.Uint64(reward.Undistributed),
+		Unspendable:         types.Uint64(reward.Unspendable),
+		CapturedSlot:        capturedSlot,
+		BoundarySlot:        boundarySlot,
+	}
+	b.outputs[i] = &b.rows[i]
 }
 
 func rewardAccountOutputs(
