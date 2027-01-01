@@ -16,6 +16,7 @@ package sqlstore
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"strings"
 	"testing"
@@ -238,4 +239,42 @@ func TestUnfoldedEpochsDroppedWithTransaction(t *testing.T) {
 	// An implicit write transaction drops its entry too.
 	require.Equal(t, []uint64{5, 6}, claimAccount1(t, store, nil))
 	require.Empty(t, store.unfoldedEpochs.txns)
+}
+
+func TestUnfoldedEpochsOpenedOnlyForSQLite(t *testing.T) {
+	t.Parallel()
+	tx := &sql.Tx{}
+	for _, tc := range []struct {
+		name    string
+		dialect Dialect
+		opened  bool
+	}{
+		{"sqlite", SQLiteDialect(), true},
+		{"postgres", PostgresDialect(), false},
+		{"mysql", MySQLDialect(), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			store := &Store{dialect: tc.dialect}
+			store.keepUnfoldedEpochs(tx)
+			if tc.opened {
+				require.Contains(t, store.unfoldedEpochs.txns, tx)
+			} else {
+				require.Empty(t, store.unfoldedEpochs.txns)
+			}
+		})
+	}
+}
+
+// An implicit write transaction keeps its listing, so the fold probes the
+// epochs once for each of its reads of them, not once for each statement.
+func TestUnfoldedEpochsKeptInImplicitWrite(t *testing.T) {
+	t.Parallel()
+	store, recorder := newRecordingSQLiteStore(t)
+	seedClaimDRep(t, store)
+	mark := len(recorder.executions())
+	require.NoError(t, store.FoldPendingRewardAccountOutputs(
+		0, powerKey(1), nil,
+	))
+	require.Equal(t, 4, countEpochProbes(recorder, mark))
 }
