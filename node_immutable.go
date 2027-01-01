@@ -25,8 +25,8 @@ import (
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/internal/blockpromote"
+	"github.com/blinklabs-io/dingo/internal/diskspace"
 	"github.com/blinklabs-io/dingo/internal/nodestorage"
-	"github.com/blinklabs-io/dingo/internal/utxoset"
 	"github.com/blinklabs-io/dingo/ledger"
 )
 
@@ -147,7 +147,7 @@ func (n *Node) immutableSpaceCheck(
 	}
 	available := n.availableDiskBytes
 	if available == nil {
-		available = utxoset.AvailableDiskBytes
+		available = diskspace.Available
 	}
 	free, err := available(n.config.dataDir)
 	if err != nil {

@@ -442,8 +442,9 @@ func (w *Writer) CatchUp(ctx context.Context) error {
 }
 
 // ObserveTips reports the persisted tip against the ledger's to the observer
-// without indexing anything, so work that runs before the first pass shows
-// the lag the pass will close.
+// without indexing anything. It may run beside Run, so the lag stays current
+// while a pass is busy or blocked. It fails, reporting nothing, when either
+// tip cannot be read or the persisted tip has left the canonical chain.
 func (w *Writer) ObserveTips(ctx context.Context) error {
 	if w.observe == nil {
 		return nil
@@ -451,6 +452,15 @@ func (w *Writer) ObserveTips(ctx context.Context) error {
 	tip, err := w.store.Tip(nil)
 	if err != nil {
 		return fmt.Errorf("read indexer tip: %w", err)
+	}
+	if !tip.IsZero() {
+		canonical, err := w.src.IsCanonical(ctx, tip.Hash)
+		if err != nil {
+			return fmt.Errorf("check indexer tip: %w", err)
+		}
+		if !canonical {
+			return errors.New("indexer tip is not on the canonical chain")
+		}
 	}
 	target, err := w.src.LedgerTip(ctx)
 	if err != nil {

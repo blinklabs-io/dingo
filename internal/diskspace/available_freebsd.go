@@ -14,31 +14,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package utxoset
+package diskspace
 
-import (
-	"errors"
-	"math"
+import "golang.org/x/sys/unix"
 
-	"golang.org/x/sys/unix"
-)
-
-// AvailableDiskBytes returns the bytes a non-root user can still write to the
+// Available returns the bytes a non-root user can still write to the
 // filesystem holding path.
-func AvailableDiskBytes(path string) (uint64, error) {
+func Available(path string) (uint64, error) {
 	var stat unix.Statfs_t
 	if err := unix.Statfs(path, &stat); err != nil {
 		return 0, err
 	}
-	if stat.Bsize <= 0 {
-		return 0, errors.New("filesystem reported an invalid block size")
-	}
-	if stat.Bavail < 0 {
-		return 0, errors.New("filesystem reported a negative available block count")
-	}
-	blocks := uint64(stat.Bavail)
-	if blocks > math.MaxUint64/uint64(stat.Bsize) {
-		return math.MaxUint64, nil
-	}
-	return blocks * uint64(stat.Bsize), nil
+	return blockBytes(stat.Bavail, stat.Bsize)
 }

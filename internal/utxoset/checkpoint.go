@@ -28,6 +28,7 @@ import (
 	"strings"
 
 	"github.com/blinklabs-io/dingo/database/ledgerdb/badgerutxo"
+	"github.com/blinklabs-io/dingo/internal/diskspace"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 )
 
@@ -215,7 +216,7 @@ func (s *Set) checkpointSpace(dir string) error {
 		need = max(need, cps[0].Bytes)
 	}
 	need += need / 10
-	free, err := AvailableDiskBytes(dir)
+	free, err := diskspace.Available(dir)
 	if err != nil {
 		// An unreadable free-space figure is not a reason to write no
 		// checkpoint.

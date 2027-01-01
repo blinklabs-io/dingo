@@ -322,6 +322,9 @@ Rollback brings the indexer's view back to the surviving lineage. Historical
 API reads use the IndexerDB, while consensus reads continue to use the
 LedgerDB. Query readiness and a pinned point must reflect the store that
 actually serves the query; a lagging indexer cannot claim a newer ledger view.
+Lag reporting does not depend on the writer making progress, and an API node
+that does not produce blocks is ready only while the IndexerDB can serve current
+data.
 
 Core mode keeps the data needed to validate, forge and serve the chain. API
 mode additionally maintains the IndexerDB. Archive retention and history
@@ -605,6 +608,11 @@ mempool, then starts enabled client services against ready dependencies.
 Failures unwind acquired resources. Normal shutdown stops consumers before
 the dependencies they use, and the host tears down providers in reverse
 start order.
+
+A nearly full disk is a fatal condition. Badger writes through memory maps,
+where an unallocatable page kills the process, so a local Badger blob store
+stops committing while free space remains and the node shuts down with an
+error.
 
 A provider may also run as a separate executable that serves its capability
 over gRPC on a private Unix socket. The host resolves it to the same typed

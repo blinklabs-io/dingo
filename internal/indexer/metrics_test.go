@@ -16,6 +16,7 @@ package indexer
 
 import (
 	"errors"
+	"math"
 	"testing"
 	"time"
 
@@ -109,6 +110,24 @@ func TestMetricsRegisterOnceOnASharedRegistry(t *testing.T) {
 		ochainsync.Tip{Point: ocommon.Point{Slot: 5}},
 	)
 	require.InDelta(t, 5, promtestutil.ToFloat64(second.tipSlot), 0)
+}
+
+// Until the tips are read, and whenever they cannot be, the lag is unknown and
+// must not read as caught up.
+func TestMetricsLagIsNeverZeroWhileUnknown(t *testing.T) {
+	t.Parallel()
+	m, err := NewMetrics(prometheus.NewRegistry(), nil)
+	require.NoError(t, err)
+	require.True(t, math.IsInf(promtestutil.ToFloat64(m.lagBlocks), 1))
+	require.True(t, math.IsInf(promtestutil.ToFloat64(m.lagSeconds), 1))
+
+	tip := ochainsync.Tip{Point: ocommon.Point{Slot: 5}}
+	m.Observe(indexerdb.Tip{Slot: 5}, tip)
+	require.Zero(t, promtestutil.ToFloat64(m.lagBlocks))
+
+	m.Unknown()
+	require.True(t, math.IsInf(promtestutil.ToFloat64(m.lagBlocks), 1))
+	require.True(t, math.IsInf(promtestutil.ToFloat64(m.lagSeconds), 1))
 }
 
 func TestMetricsCountLostRollbackAncestors(t *testing.T) {

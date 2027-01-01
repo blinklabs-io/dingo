@@ -28,4 +28,7 @@ type ProviderDependencies struct {
 	StorageMode  string
 	Logger       *slog.Logger
 	PromRegistry prometheus.Registerer
+	// OnDiskFull, when set, is told that a local store has stopped writing
+	// because its filesystem is nearly full.
+	OnDiskFull func(error)
 }
