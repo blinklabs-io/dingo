@@ -96,9 +96,9 @@ func TestNodeHealthChecksSplitLivenessFromReadiness(t *testing.T) {
 			ready++
 		}
 	}
-	if live != 1 || ready != 3 {
+	if live != 1 || ready != 4 {
 		t.Fatalf(
-			"got %d liveness and %d readiness checks, want 1 and 3",
+			"got %d liveness and %d readiness checks, want 1 and 4",
 			live,
 			ready,
 		)
