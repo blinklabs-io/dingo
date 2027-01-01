@@ -16,7 +16,6 @@ package ouroboros
 
 import (
 	"errors"
-	"io"
 	"strings"
 	"sync"
 	"syscall"
@@ -97,6 +96,13 @@ func (p *leiosV16Peers) noteClose(
 		p.unsupported = make(map[string]time.Time)
 	}
 	p.unsupported[remote] = now
+	// A peer that never returns would otherwise stay for the life of the
+	// process, so drop every expired entry whenever one is added.
+	for addr, marked := range p.unsupported {
+		if now.Sub(marked) > leiosUnsupportedTTL {
+			delete(p.unsupported, addr)
+		}
+	}
 	return true
 }
 
@@ -112,16 +118,16 @@ func (p *leiosV16Peers) rejected(remote string, now time.Time) bool {
 	return ok
 }
 
-// leiosPeerRejection reports whether err is the peer itself ending the
-// connection, as opposed to a local decision or a protocol fault of ours.
+// leiosPeerRejection reports whether err is the peer resetting the
+// connection, which is how a peer without the Leios mini-protocols answers
+// the first request. An orderly close (EOF) is not a rejection: a healthy peer
+// may hang up, and it stays eligible.
 func leiosPeerRejection(err error) bool {
 	if err == nil {
 		return false
 	}
 	return errors.Is(err, syscall.ECONNRESET) ||
-		errors.Is(err, io.EOF) ||
-		strings.Contains(err.Error(), "connection reset by peer") ||
-		strings.Contains(err.Error(), "EOF")
+		strings.Contains(err.Error(), "connection reset by peer")
 }
 
 // leiosPeerSpeaks reports whether Leios requests may be sent to conn.
@@ -153,6 +159,11 @@ func leiosRemoteAddr(connId ouroboros.ConnectionId) string {
 // soon after leios-notify started on it, so the next connection to it runs no
 // Leios protocol and the peer keeps serving chain-sync.
 func (o *Ouroboros) noteLeiosConnClosed(e connmanager.ConnectionClosedEvent) {
+	// A close that arrives after a replacement took the same ConnectionId
+	// describes the old connection and must not touch the replacement's record.
+	if o.connManager.IsStaleClose(e) {
+		return
+	}
 	if e.Connection == nil || e.LocalCloseReason != "" {
 		o.leiosV16Peers.forget(e.ConnectionId)
 		return
@@ -168,6 +179,7 @@ func (o *Ouroboros) noteLeiosConnClosed(e connmanager.ConnectionClosedEvent) {
 		"peer on node-to-node version 16 closed the connection after a Leios request; sending it no more for a while",
 		"component", "ouroboros",
 		"remote_address", remote,
+		"error", e.Error,
 		"retry_after", leiosUnsupportedTTL.String(),
 	)
 }

@@ -17,6 +17,7 @@ package ouroboros
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -358,6 +359,7 @@ func TestLeiosV16PeerMemoryIgnoresOtherCloses(t *testing.T) {
 		version uint16
 	}{
 		"clean close":     {nil, time.Second, 16},
+		"orderly hang-up": {fmt.Errorf("muxer: %w", io.EOF), time.Second, 16},
 		"local fault":     {errors.New("protocol error: bad message"), time.Second, 16},
 		"closed too late": {errPeerReset, leiosResetWindow + time.Second, 16},
 		"newer version":   {errPeerReset, time.Second, 17},
@@ -393,4 +395,83 @@ func TestLeiosV16PeerMemoryIgnoresOtherCloses(t *testing.T) {
 			connId, remote, 16, errPeerReset, now.Add(time.Second),
 		))
 	})
+
+	t.Run("expired entries are dropped when one is added", func(t *testing.T) {
+		var p leiosV16Peers
+		p.noteStart(connId, now)
+		require.True(t, p.noteClose(
+			connId, remote, 16, errPeerReset, now.Add(time.Second),
+		))
+		later := now.Add(leiosUnsupportedTTL + time.Minute)
+		other := gouroboros.ConnectionId{
+			LocalAddr:  connId.LocalAddr,
+			RemoteAddr: &net.TCPAddr{IP: net.IPv4(192, 0, 2, 3), Port: 3001},
+		}
+		p.noteStart(other, later)
+		require.True(t, p.noteClose(
+			other, leiosRemoteAddr(other), 16, errPeerReset,
+			later.Add(time.Second),
+		))
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		require.Len(t, p.unsupported, 1)
+		require.Contains(t, p.unsupported, leiosRemoteAddr(other))
+	})
+}
+
+// A close the node asked for leaves the peer eligible even if a reset raced it.
+func TestLeiosLocalCloseLeavesV16PeerEligible(t *testing.T) {
+	t.Parallel()
+
+	o, conn := newNegotiatedLeiosConnAt(
+		t, &gdijkstra.DijkstraProtocolParameters{}, 16,
+	)
+	require.NoError(t, o.leiosnotifyClientStart(conn.Id()))
+	o.noteLeiosConnClosed(connmanager.ConnectionClosedEvent{
+		ConnectionId:     conn.Id(),
+		Connection:       conn,
+		Error:            errPeerReset,
+		LocalCloseReason: "chainsync recycle",
+	})
+	require.True(t, o.leiosPeerSpeaks(conn))
+}
+
+// A peer that hangs up in an orderly way stays eligible.
+func TestLeiosOrderlyHangUpLeavesV16PeerEligible(t *testing.T) {
+	t.Parallel()
+
+	o, conn := newNegotiatedLeiosConnAt(
+		t, &gdijkstra.DijkstraProtocolParameters{}, 16,
+	)
+	require.NoError(t, o.leiosnotifyClientStart(conn.Id()))
+	o.noteLeiosConnClosed(connmanager.ConnectionClosedEvent{
+		ConnectionId: conn.Id(),
+		Connection:   conn,
+		Error:        fmt.Errorf("muxer: %w", io.EOF),
+	})
+	require.True(t, o.leiosPeerSpeaks(conn))
+}
+
+// The close of a connection that a newer one has replaced leaves the
+// replacement's record alone.
+func TestLeiosStaleCloseKeepsReplacementRecord(t *testing.T) {
+	t.Parallel()
+
+	o, conn := newNegotiatedLeiosConnAt(
+		t, &gdijkstra.DijkstraProtocolParameters{}, 16,
+	)
+	_, previous := newNegotiatedLeiosConnAt(
+		t, &gdijkstra.DijkstraProtocolParameters{}, 16,
+	)
+	require.NoError(t, o.leiosnotifyClientStart(conn.Id()))
+	o.noteLeiosConnClosed(connmanager.ConnectionClosedEvent{
+		ConnectionId: conn.Id(),
+		Connection:   previous,
+		Error:        errPeerReset,
+	})
+	require.True(t, o.leiosPeerSpeaks(conn))
+	o.leiosV16Peers.mu.Lock()
+	_, kept := o.leiosV16Peers.startedAt[conn.Id()]
+	o.leiosV16Peers.mu.Unlock()
+	require.True(t, kept, "the replacement's start time was dropped")
 }
