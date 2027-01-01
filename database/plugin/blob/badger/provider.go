@@ -156,6 +156,7 @@ func RegisterProvider(host *hostplugin.Host) error {
 				WithCompressionLevel(
 					int(min(cfg.CompressionLevel, uint64(math.MaxInt))),
 				),
+				WithOnDiskFull(deps.OnDiskFull),
 				WithDeferOpen(),
 			)
 			if err != nil {

@@ -1426,7 +1426,7 @@ func (t *sqlTxn) Rollback() error {
 	if t.tx == nil {
 		return nil
 	}
-	return t.tx.Rollback()
+	return rollbackTx(t.tx)
 }
 
 func (t *sqlTxn) releaseConnection() {

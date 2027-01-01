@@ -838,6 +838,18 @@ the currently installed store without a pin, for callers that only need to
 identify, wrap, or ask a whole-store question of it; it must be used within the
 call that obtained it.
 
+An on-disk Badger store keeps twice its memtable size free on its filesystem,
+the size of the file Badger maps for one memtable's write-ahead log (256 MiB at
+the default memtable, 2 GiB under the core-mode sync profile). Below that, the
+blob store refuses commits that write until the process restarts, starts no
+value-log GC rewrite and no reclaim flush, and reports the condition to the
+node, which shuts down with an error. A reclaim's full-tree compaction also
+needs room for a copy of every table on top of the reserve; without it the
+compaction is skipped and retried at the next reclaim, and the store keeps
+writing. The store also checks once a second, so a disk filled by another
+writer stops the node. The LedgerDB refuses block batches below the same
+multiple of its own memtable size. There is no setting for the reserve.
+
 The Badger provider threads the host's stop context through its close path.
 On-disk Badger configuration rejects compression with a zero-byte block cache
 before the store opens, because Badger requires a block cache for compressed
