@@ -3563,6 +3563,26 @@ func (o *Ouroboros) chainsyncClientRollForwardLocked(
 					)
 				}
 			}
+			reject := func(recover bool) {
+				o.acceptedHeaderMu.Lock()
+				if bytes.Equal(o.acceptedHeaderTips[ctx.ConnectionId], blockHash) {
+					delete(o.acceptedHeaderTips, ctx.ConnectionId)
+				}
+				o.acceptedHeaderMu.Unlock()
+				// A re-intersect has replaced this header's cursor and
+				// replays it, so there is nothing left to recover.
+				if recover && o.ledgerState != nil &&
+					o.chainsyncCursorEpoch(ctx.ConnectionId) == cursorEpoch {
+					o.markDeferredHeaderRecovery(
+						ctx.ConnectionId,
+						o.ledgerTip(),
+						point,
+						tip,
+						true,
+					)
+				}
+				resolvePeerTip(false)
+			}
 			chainsyncEvent.PeerTipAdmission = func(admitted bool) {
 				if admitted {
 					if o.chainsyncState != nil {
@@ -3575,24 +3595,12 @@ func (o *Ouroboros) chainsyncClientRollForwardLocked(
 					resolvePeerTip(true)
 					return
 				}
-				o.acceptedHeaderMu.Lock()
-				if bytes.Equal(o.acceptedHeaderTips[ctx.ConnectionId], blockHash) {
-					delete(o.acceptedHeaderTips, ctx.ConnectionId)
-				}
-				o.acceptedHeaderMu.Unlock()
-				// A re-intersect has replaced this header's cursor and
-				// replays it, so there is nothing left to recover.
-				if o.ledgerState != nil &&
-					o.chainsyncCursorEpoch(ctx.ConnectionId) == cursorEpoch {
-					o.markDeferredHeaderRecovery(
-						ctx.ConnectionId,
-						o.ledgerTip(),
-						point,
-						tip,
-						true,
-					)
-				}
-				resolvePeerTip(false)
+				reject(true)
+			}
+			// A rollback moved the peer's cursor past this header, which the
+			// peer no longer owes, so nothing is recovered for it.
+			chainsyncEvent.PeerHeaderWithdrawn = func() {
+				reject(false)
 			}
 		}
 		if ingressEligible && extendsLocalChain {

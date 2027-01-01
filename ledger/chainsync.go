@@ -2620,7 +2620,7 @@ func headerPastRollbackPoint(
 // after the local rollback would rebuild that chain. Whatever the peer still
 // holds past the point, it sends again. It runs wherever a rollback is
 // received, including paths that apply none: a no-op rollback and one deferred
-// to the peer's next header.
+// to the peer's next header. The headers are reported withdrawn, not rejected.
 func (ls *LedgerState) withdrawPeerHeaders(
 	e ChainsyncEvent,
 	pending *pendingPublishes,
@@ -2649,7 +2649,15 @@ func (ls *LedgerState) withdrawPeerHeaders(
 		}
 	}
 	ls.bufferedHeaderMutex.Unlock()
-	ls.rejectBufferedHeaderEvents(withdrawn, pending)
+	// The peer's cursor is already past these headers, so the ingress owner
+	// is told they are withdrawn: rejecting them would park a recovery that
+	// re-intersects a healthy peer, and invalidating their history would erase
+	// what a header rebuilt at the same point has recorded since.
+	for _, e := range withdrawn {
+		if e.PeerHeaderWithdrawn != nil {
+			pending.addAfterUnlock(e.PeerHeaderWithdrawn)
+		}
+	}
 }
 
 // withdrawPeerHeaderHistory drops the retained headers past a peer's rollback

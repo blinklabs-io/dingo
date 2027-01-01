@@ -16,6 +16,7 @@ package ledger
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 
 	ouroboros "github.com/blinklabs-io/gouroboros"
@@ -119,4 +120,92 @@ func TestPeerRollbackWithdrawsBufferedHeadersPastItsPoint(t *testing.T) {
 	fixture.ls.chainsyncMutex.Unlock()
 	pending.flush()
 	assert.Empty(t, fixture.ls.bufferedHeaderEvents[key])
+}
+
+// headerCallbackCounts counts what the ingress owner is told about a header.
+type headerCallbackCounts struct {
+	rejected    atomic.Int32
+	withdrawn   atomic.Int32
+	invalidated atomic.Int32
+}
+
+func (c *headerCallbackCounts) attach(e *ChainsyncEvent) {
+	e.PeerTipAdmission = func(admitted bool) {
+		if !admitted {
+			c.rejected.Add(1)
+		}
+	}
+	e.PeerHeaderWithdrawn = func() { c.withdrawn.Add(1) }
+	e.InvalidatePeerHeaderHistory = func() { c.invalidated.Add(1) }
+}
+
+// A header the peer's rollback took off its chain is withdrawn, not rejected:
+// the peer's cursor is already past it, so the ingress owner must not recover
+// it, and must not invalidate history a header rebuilt at the same point may
+// already have recorded.
+func TestPeerRollbackWithdrawsBufferedHeadersWithoutRejection(t *testing.T) {
+	t.Parallel()
+
+	t.Run("no-op rollback", func(t *testing.T) {
+		t.Parallel()
+
+		fixture := newChainsyncRollbackFixtureFromOrigin(t)
+		require.NoError(t, fixture.ls.chain.Rollback(
+			context.Background(), ocommon.NewPointOrigin(),
+		))
+		peerChain := originPeerChain(fixture, 2)
+		var counts headerCallbackCounts
+		counts.attach(&peerChain[0])
+		fixture.ls.bufferedHeaderEvents = map[string][]ChainsyncEvent{
+			connIdKey(fixture.connId): peerChain[:1],
+		}
+
+		var pending pendingPublishes
+		fixture.ls.chainsyncMutex.Lock()
+		fixture.ls.processChainsyncRollback(ChainsyncEvent{
+			ConnectionId: fixture.connId,
+			Rollback:     true,
+			Point:        ocommon.NewPointOrigin(),
+		}, &pending)
+		fixture.ls.chainsyncMutex.Unlock()
+		pending.flush()
+
+		assert.EqualValues(t, 1, counts.withdrawn.Load())
+		assert.Zero(t, counts.rejected.Load(),
+			"a withdrawn header must not report a rejection")
+		assert.Zero(t, counts.invalidated.Load(),
+			"a withdrawn header must not invalidate peer history")
+	})
+
+	t.Run("deferred opening rollback", func(t *testing.T) {
+		t.Parallel()
+
+		f := newBehindPeerFixture(t)
+		point := f.pointAtDepth(3)
+		var counts headerCallbackCounts
+		buffered := ChainsyncEvent{
+			ConnectionId: f.connId,
+			Point: ocommon.NewPoint(
+				point.Slot+10, testHashBytes("abandoned-buffered"),
+			),
+		}
+		counts.attach(&buffered)
+		// The reopen rejects what the old cursor buffered, so the header is
+		// buffered once the new session is open.
+		f.sendChainsync(ChainsyncEvent{SessionReopened: true})
+		f.ls.bufferedHeaderMutex.Lock()
+		f.ls.bufferedHeaderEvents = map[string][]ChainsyncEvent{
+			connIdKey(f.connId): {buffered},
+		}
+		f.ls.bufferedHeaderMutex.Unlock()
+		f.sendOpeningRollback(3)
+		require.Len(t, f.ls.chainsyncOpeningRollbacks, 1,
+			"the rollback is deferred")
+
+		assert.EqualValues(t, 1, counts.withdrawn.Load())
+		assert.Zero(t, counts.rejected.Load(),
+			"a withdrawn header must not report a rejection")
+		assert.Zero(t, counts.invalidated.Load(),
+			"a withdrawn header must not invalidate peer history")
+	})
 }
