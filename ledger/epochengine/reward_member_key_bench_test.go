@@ -70,11 +70,15 @@ func TestRewardMemberStakeKeysAllocationBound(t *testing.T) {
 	if allocs > 20 {
 		t.Fatalf("reward member map allocated %.0f times, want at most 20", allocs)
 	}
+	// The zero-padded 27-byte hash aliases poolKey, so it must be skipped
+	// rather than overwrite the stake of the referenced member.
 	stakeInputs[999].PoolKeyHash = poolKey[:27]
+	stakeInputs[999].StakingKey = stakeInputs[0].StakingKey
+	stakeInputs[999].Stake = 500
 	if !PrecomputedRewardAccountAmountsMatchInputs(
 		poolInputs, poolOutputs, stakeInputs, accountOutputs, params,
 	) {
-		t.Fatal("unreferenced malformed pool stake changed the member amount")
+		t.Fatal("malformed pool hash stake changed the member amount")
 	}
 }
 
