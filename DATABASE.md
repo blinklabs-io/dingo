@@ -5154,11 +5154,14 @@ memtable write-ahead file into an arena sized from the setting and ends the
 process when the replayed entries do not fit; an entry takes more arena than
 its record takes file. A clean shutdown flushes the memtable and leaves no
 file. After an unclean shutdown, when the largest file holds more than half
-the memtable size in data, the store (and the blob store) first opens with the
-memtable at twice that data, replaying and flushing the files, and then opens
-at its own size. That start takes longer by the replay, and while it
-runs each replayed file and the new memtable allocate an arena of about 2.6
-times the largest file's data. Dingo sets no Go memory limit; `GOMEMLIMIT`
+the memtable size in data, the store first opens with the memtable at twice
+that data, replaying and flushing the files, and then opens at its own size.
+The set's store does this with a non-zero setting or a default memtable that
+`GOMEMLIMIT` reduced; at Badger's unreduced default it opens directly. The
+blob store, whose memtable also changes with the run mode, always checks.
+That start takes longer by the replay, and while it runs each replayed file
+and the new memtable allocate an arena of about 2.6 times the largest file's
+data. Dingo sets no Go memory limit; `GOMEMLIMIT`
 sets a soft limit on the Go runtime's memory.
 
 Disk: each checkpoint is about the size of the set's Badger data, so

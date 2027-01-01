@@ -19,9 +19,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime/debug"
+	"strings"
 	"testing"
 	"time"
 
@@ -42,6 +46,9 @@ const (
 
 	phaseWrite  = "write"
 	phaseReopen = "reopen"
+	// phaseReopenUnlimited and phaseReopenLimited reopen without a size.
+	phaseReopenUnlimited = "reopen-unlimited"
+	phaseReopenLimited   = "reopen-limited"
 )
 
 // rowSet is a deterministic set of rows, written in batches of perBatch.
@@ -251,4 +258,91 @@ func TestOpenShrinksMemTableAfterCleanClose(t *testing.T) {
 	small := openAt(t, dir, minMemTableSize)
 	inlineRows.require(t, small)
 	require.NoError(t, small.Close())
+}
+
+// largeInlineRows fill more than half of Badger's default memtable, so a
+// recovery gated on the data alone would run at the default size.
+var largeInlineRows = rowSet{
+	count:    45,
+	perBatch: 1,
+	key:      inlineRows.key,
+	value:    inlineRows.value,
+}
+
+// defaultCrashChild is crashChild for a store written at Badger's default
+// memtable. The reopen phases open it without a size, with no Go memory
+// limit or under one that shrinks the memtable, and report whether the open
+// replayed the write-ahead files first.
+func defaultCrashChild(t *testing.T) bool {
+	dir := os.Getenv(memTableCrashDirEnv)
+	if dir == "" {
+		return false
+	}
+	debug.SetMemoryLimit(math.MaxInt64)
+	phase := os.Getenv(memTableCrashPhaseEnv)
+	if phase == phaseWrite {
+		s, err := badgerutxo.Open(dir)
+		require.NoError(t, err)
+		largeInlineRows.write(t, s)
+		os.Exit(memTableCrashExitCode)
+	}
+	wantRecovery := false
+	switch phase {
+	case phaseReopenUnlimited:
+	case phaseReopenLimited:
+		debug.SetMemoryLimit(256 << 20)
+		wantRecovery = true
+	default:
+		t.Fatalf("unknown phase %q", phase)
+	}
+	var logs bytes.Buffer
+	s, err := badgerutxo.Open(
+		dir, badgerutxo.WithLogger(slog.New(slog.NewTextHandler(&logs, nil))),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	largeInlineRows.require(t, s)
+	require.Equal(
+		t, wantRecovery,
+		strings.Contains(logs.String(), "replaying memtable write-ahead files"),
+		"%s", logs.String(),
+	)
+	return true
+}
+
+// defaultCrashThenReopen writes largeInlineRows at the default memtable in a
+// child that exits without closing the store and reopens it in phase.
+func defaultCrashThenReopen(t *testing.T, test, phase string) {
+	t.Helper()
+	dir := t.TempDir()
+	out, code := runCrashChild(t, test, dir, phaseWrite)
+	require.Equal(t, memTableCrashExitCode, code, "%s", out)
+	require.NotEmpty(t, memFiles(t, dir))
+	out, code = runCrashChild(t, test, dir, phase)
+	require.Zero(t, code, "%s", out)
+}
+
+// Without a Go memory limit or a configured size, the store opens at Badger's
+// default memtable as it always has: Badger replays its own files.
+func TestOpenSkipsRecoveryAtDefaultMemTable(t *testing.T) {
+	if defaultCrashChild(t) {
+		return
+	}
+	t.Parallel()
+	defaultCrashThenReopen(
+		t, "TestOpenSkipsRecoveryAtDefaultMemTable", phaseReopenUnlimited,
+	)
+}
+
+// A Go memory limit that shrinks the default memtable below the files a
+// crash left recovers them first, as a configured smaller size does.
+func TestOpenRecoversWALWhenMemoryLimitShrinksMemTable(t *testing.T) {
+	if defaultCrashChild(t) {
+		return
+	}
+	t.Parallel()
+	defaultCrashThenReopen(
+		t, "TestOpenRecoversWALWhenMemoryLimitShrinksMemTable",
+		phaseReopenLimited,
+	)
 }

@@ -33,10 +33,10 @@ func TestOpenSizesStoreFromGoMemoryLimit(t *testing.T) {
 
 	s, err := badgerutxo.Open(t.TempDir())
 	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
 	require.EqualValues(t, limit/16, s.BadgerOptionsForTest().MemTableSize)
 	require.EqualValues(t, limit/8, s.BadgerOptionsForTest().BlockCacheSize)
 	require.Equal(t, options.None, s.BadgerOptionsForTest().Compression)
-	require.NoError(t, s.Close())
 
 	explicit, err := badgerutxo.Open(
 		t.TempDir(),
@@ -44,20 +44,20 @@ func TestOpenSizesStoreFromGoMemoryLimit(t *testing.T) {
 		badgerutxo.WithBlockCacheSize(64<<20),
 	)
 	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, explicit.Close()) })
 	require.EqualValues(t, 32<<20, explicit.BadgerOptionsForTest().MemTableSize)
 	require.EqualValues(
 		t,
 		64<<20,
 		explicit.BadgerOptionsForTest().BlockCacheSize,
 	)
-	require.NoError(t, explicit.Close())
 
 	// A limit that leaves Badger's memtable alone leaves compression too.
 	debug.SetMemoryLimit(64 << 30)
 	roomy, err := badgerutxo.Open(t.TempDir())
 	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, roomy.Close()) })
 	require.Equal(t, options.Snappy, roomy.BadgerOptionsForTest().Compression)
-	require.NoError(t, roomy.Close())
 }
 
 // A store written with compressed tables opens and reads under a memory limit
@@ -65,15 +65,24 @@ func TestOpenSizesStoreFromGoMemoryLimit(t *testing.T) {
 func TestOpenReadsCompressedStoreUnderGoMemoryLimit(t *testing.T) {
 	// Not t.Parallel: sets the process-wide Go memory limit.
 	dir := t.TempDir()
-	s, err := badgerutxo.Open(dir)
+	writer, err := badgerutxo.Open(dir)
 	require.NoError(t, err)
-	inlineRows.write(t, s)
-	require.NoError(t, s.Close())
+	// The reopen needs the directory, so the writer closes before it; the
+	// cleanup closes it only when a failed write stopped the test first.
+	writerOpen := true
+	t.Cleanup(func() {
+		if writerOpen {
+			require.NoError(t, writer.Close())
+		}
+	})
+	inlineRows.write(t, writer)
+	writerOpen = false
+	require.NoError(t, writer.Close())
 
 	previous := debug.SetMemoryLimit(256 << 20)
 	t.Cleanup(func() { debug.SetMemoryLimit(previous) })
-	s, err = badgerutxo.Open(dir)
+	s, err := badgerutxo.Open(dir)
 	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
 	inlineRows.require(t, s)
-	require.NoError(t, s.Close())
 }

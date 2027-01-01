@@ -163,8 +163,10 @@ func Open(dir string, options ...Option) (*Store, error) {
 	// is set. A limit small enough to shrink the memtable also writes tables
 	// uncompressed: compressing holds a second copy of each table being
 	// built, and Badger keeps those buffers for reuse.
+	shrunk := false
 	if size := badgermem.MemTableSize(opts.MemTableSize); size < opts.MemTableSize {
 		opts = opts.WithMemTableSize(size).WithCompression(bopt.None)
+		shrunk = true
 	}
 	opts = opts.WithBlockCacheSize(
 		badgermem.BlockCacheSize(opts.BlockCacheSize),
@@ -175,8 +177,14 @@ func Open(dir string, options ...Option) (*Store, error) {
 	if s.blockCacheSize > 0 {
 		opts = opts.WithBlockCacheSize(s.blockCacheSize)
 	}
-	if err := badgermem.RecoverMemTables(opts, s.retryNotify, s.logger()); err != nil {
-		return nil, fmt.Errorf("badgerutxo: open %s: %w", dir, err)
+	// At Badger's own default the store opens as it always has, and Badger
+	// replays its files itself.
+	if shrunk || s.memTableSize > 0 {
+		if err := badgermem.RecoverMemTables(
+			opts, s.retryNotify, s.logger(),
+		); err != nil {
+			return nil, fmt.Errorf("badgerutxo: open %s: %w", dir, err)
+		}
 	}
 	db, _, err := badgermem.OpenNotify(opts, s.retryNotify)
 	if err != nil {

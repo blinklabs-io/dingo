@@ -65,7 +65,8 @@ func resolvedMemTableSize(
 	}
 	if deps.StorageMode == "core" && deps.RunMode == "sync" {
 		// The bulk-import memtable alone would exceed a small Go memory
-		// limit, so it is bounded by one when set.
+		// limit, so when one is set it is capped at the larger of a
+		// sixteenth of the limit and 8 MiB.
 		// #nosec G115 -- the result is between zero and the default.
 		return uint64(badgermem.MemTableSize(DefaultCoreSyncMemTableSize))
 	}

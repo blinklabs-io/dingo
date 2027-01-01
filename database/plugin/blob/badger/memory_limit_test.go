@@ -19,6 +19,7 @@ import (
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/plugin/blob"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -31,16 +32,21 @@ func TestProviderMemTableFollowsGoMemoryLimit(t *testing.T) {
 	t.Cleanup(func() { debug.SetMemoryLimit(previous) })
 	coreSync := blob.ProviderDependencies{StorageMode: "core", RunMode: "sync"}
 
-	store := resolveBadgerProvider(t, nil, coreSync)
+	bounded := map[string]any{
+		"valueLogFileSize": testutil.TestBadgerValueLogFileSize,
+	}
+
+	store := resolveBadgerProvider(t, bounded, coreSync)
 	require.EqualValues(t, limit/16, store.memTableSize)
 
-	explicit := resolveBadgerProvider(
-		t, map[string]any{"memTableSize": 64 << 20}, coreSync,
-	)
+	explicit := resolveBadgerProvider(t, map[string]any{
+		"memTableSize":     64 << 20,
+		"valueLogFileSize": testutil.TestBadgerValueLogFileSize,
+	}, coreSync)
 	require.EqualValues(t, 64<<20, explicit.memTableSize)
 
 	// Only the bulk-import default is bounded.
-	serve := resolveBadgerProvider(t, nil, blob.ProviderDependencies{
+	serve := resolveBadgerProvider(t, bounded, blob.ProviderDependencies{
 		StorageMode: "core", RunMode: "serve",
 	})
 	require.EqualValues(t, DefaultMemTableSize, serve.memTableSize)

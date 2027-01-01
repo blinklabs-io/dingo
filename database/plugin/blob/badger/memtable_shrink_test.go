@@ -24,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	badgerdb "github.com/dgraph-io/badger/v4"
 	"github.com/stretchr/testify/require"
 )
@@ -50,6 +51,7 @@ func shrinkChild(t *testing.T) bool {
 	store, err := New(
 		WithDataDir(dir),
 		WithMemTableSize(memTable),
+		WithValueLogFileSize(testutil.TestBadgerValueLogFileSize),
 		WithGc(false),
 	)
 	require.NoError(t, err)
