@@ -2481,12 +2481,10 @@ func PrecomputedRewardOutputsComplete(
 	actualByPool := make(map[[rewards.CredentialHashSize]byte]uint64, len(expectedByPool))
 	actualLeaderByPool := make(map[[rewards.CredentialHashSize]byte]uint64, len(expectedLeaderByPool))
 	actualMemberByPool := make(map[[rewards.CredentialHashSize]byte]uint64, len(expectedMemberByPool))
-	seenAccountOutputs := make(
-		map[[2*rewards.CredentialHashSize + 2]byte]struct{},
-		len(accountOutputs),
-	)
+	var seenAccountOutputs map[[2*rewards.CredentialHashSize + 2]byte]struct{}
+	var previousIdentity [2*rewards.CredentialHashSize + 2]byte
 	var actual uint64
-	for _, output := range accountOutputs {
+	for i, output := range accountOutputs {
 		if output == nil {
 			return false, nil
 		}
@@ -2494,10 +2492,32 @@ func PrecomputedRewardOutputsComplete(
 			return false, nil
 		}
 		identityKey := rewardAccountOutputIdentityKey(output)
-		if _, ok := seenAccountOutputs[identityKey]; ok {
-			return false, nil
+		if seenAccountOutputs == nil {
+			if i > 0 {
+				cmp := bytes.Compare(previousIdentity[:], identityKey[:])
+				if cmp == 0 {
+					return false, nil
+				}
+				if cmp > 0 {
+					// Stored outputs use identity order; out-of-order callers
+					// still need the map for non-adjacent duplicates.
+					seenAccountOutputs = make(
+						map[[2*rewards.CredentialHashSize + 2]byte]struct{},
+						len(accountOutputs),
+					)
+					for _, earlier := range accountOutputs[:i] {
+						seenAccountOutputs[rewardAccountOutputIdentityKey(earlier)] = struct{}{}
+					}
+				}
+			}
+			previousIdentity = identityKey
 		}
-		seenAccountOutputs[identityKey] = struct{}{}
+		if seenAccountOutputs != nil {
+			if _, ok := seenAccountOutputs[identityKey]; ok {
+				return false, nil
+			}
+			seenAccountOutputs[identityKey] = struct{}{}
+		}
 		if emptyRoundZeroLeader(output, len(poolOutputs)) {
 			continue
 		}
