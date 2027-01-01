@@ -26,7 +26,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"maps"
 	"math"
 	"math/big"
 	"math/bits"
@@ -1020,8 +1019,16 @@ func validatePoolRewardParameters(params Parameters) error {
 
 func validateSnapshot(snapshot Snapshot) error {
 	seenPools := make(map[PoolID]struct{}, len(snapshot.Pools))
-	seenCredentials := make(map[Credential]snapshotCredentialState)
-	mapsSized := false
+	// Every pool contributes its reward account plus its delegators, so the
+	// total bounds the map size and it never needs to grow.
+	expectedCredentials := len(snapshot.Pools)
+	for i := range snapshot.Pools {
+		expectedCredentials += len(snapshot.Pools[i].Delegators)
+	}
+	seenCredentials := make(
+		map[Credential]snapshotCredentialState,
+		expectedCredentials,
+	)
 	var totalDelegated uint64
 	for _, pool := range snapshot.Pools {
 		if _, ok := seenPools[pool.ID]; ok {
@@ -1109,17 +1116,6 @@ func validateSnapshot(snapshot Snapshot) error {
 				computedOwnerStake,
 				pool.OwnerStake,
 			)
-		}
-		if !mapsSized && len(pool.Delegators) >= 64 {
-			// A validated pool with many delegators gives a useful size hint
-			// without reserving a large map for an early invalid snapshot.
-			resized := make(
-				map[Credential]snapshotCredentialState,
-				len(seenCredentials)+len(pool.Delegators),
-			)
-			maps.Copy(resized, seenCredentials)
-			seenCredentials = resized
-			mapsSized = true
 		}
 		for _, delegator := range pool.Delegators {
 			key := delegator.Credential
