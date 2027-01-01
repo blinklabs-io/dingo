@@ -1064,14 +1064,6 @@ func writeRatFingerprint(h io.Writer, r *big.Rat) {
 	_, _ = io.WriteString(h, r.RatString()+";")
 }
 
-func writeTypesRatFingerprint(h io.Writer, r *types.Rat) {
-	if r == nil || r.Rat == nil {
-		_, _ = io.WriteString(h, "nil;")
-		return
-	}
-	writeRatFingerprint(h, r.Rat)
-}
-
 func writeOptionalUint64Fingerprint(h io.Writer, v *types.Uint64) {
 	if v == nil {
 		_, _ = io.WriteString(h, "nil;")
