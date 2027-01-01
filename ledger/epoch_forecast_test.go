@@ -333,9 +333,9 @@ func fillRats(v reflect.Value) {
 		}
 		fillRats(v.Elem())
 	case v.Kind() == reflect.Struct:
-		for i := range v.NumField() {
-			if v.Field(i).CanSet() {
-				fillRats(v.Field(i))
+		for _, field := range v.Fields() {
+			if field.CanSet() {
+				fillRats(field)
 			}
 		}
 	}
