@@ -5141,21 +5141,22 @@ otherwise concurrent with commits; a commit that lands after the transaction
 is opened is not in it.
 
 `ledgerUtxoBlockCacheSize` and `ledgerUtxoMemTableSize` (bytes; default 0,
-Badger's 256 MiB block cache and 64 MiB memtable) size the set's Badger store
+Badger's 256 MiB block cache and 64 MiB memtable, each bounded by `GOMEMLIMIT`
+as above) size the set's Badger store
 wherever it is opened: by the node, `dingo load`, a Mithril sync, a v0.94.2
 migration, a database truncate, snapshot, SCLS export or restore, a Bark
 snapshot verification, and the scratch stores of a checkpoint restore check
 and a re-import.
-Badger holds up to five memtables in memory. A non-zero memtable below 6990507
+Badger holds up to six memtables in memory. A non-zero memtable below 6990507
 bytes is refused, because Badger caps a transaction at 15% of the memtable and the
 store's value threshold is 1 MiB; a negative size is refused. Badger replays a
 memtable write-ahead file into an arena sized from the setting and ends the
 process when the replayed entries do not fit; an entry takes more arena than
 its record takes file. A clean shutdown flushes the memtable and leaves no
-file. After an unclean shutdown with a non-zero setting, when the largest file
-holds more than half the setting in data, the store first opens with the
+file. After an unclean shutdown, when the largest file holds more than half
+the memtable size in data, the store (and the blob store) first opens with the
 memtable at twice that data, replaying and flushing the files, and then opens
-at the configured size. That start takes longer by the replay, and while it
+at its own size. That start takes longer by the replay, and while it
 runs each replayed file and the new memtable allocate an arena of about 2.6
 times the largest file's data. Dingo sets no Go memory limit; `GOMEMLIMIT`
 sets a soft limit on the Go runtime's memory.
@@ -8772,6 +8773,20 @@ the store `serve` opened, keep the serve default.
 Core sync mode uses a 1 GiB Badger memtable by default to improve bulk-import
 throughput. Other storage modes and run modes retain the 128 MiB default. The
 blob provider's `memTableSize` setting overrides the selected default.
+
+When a Go soft memory limit is set (`GOMEMLIMIT`), the Core sync default of the
+blob store and the unconfigured sizes of the live UTxO set's store are bounded
+by it: a memtable is at most a sixteenth of the limit, with an 8 MiB floor, and
+the set's block cache at most an eighth of it. A store holds up to six
+memtables, each an arena larger than the setting, so a bulk import keeps what
+it writes resident up to that size. With no limit set, the defaults above
+apply. A limit below 1 GiB, small enough to shrink the live UTxO set's default
+memtable, also writes that store's new tables uncompressed, even when its
+memtable size is configured, because compressing holds a second
+copy of each table being built and Badger keeps the buffers for reuse; a
+Preview Core import's set took about half again as much disk. Tables already
+written compressed stay readable. Configured sizes are used as given
+(`database/internal/badgermem`).
 
 ### Badger Close and the Directory Lock
 

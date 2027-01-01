@@ -492,6 +492,15 @@ func (db *BlobStoreBadger) open() error {
 			WithValueThreshold(db.valueThreshold).
 			WithCompression(db.badgerCompression()).
 			WithZSTDCompressionLevel(db.compressionLevel)
+		recoverLog := db.logger
+		if recoverLog == nil {
+			recoverLog = slog.New(slog.DiscardHandler)
+		}
+		if err := badgermem.RecoverMemTables(
+			badgerOpts, badgermem.Notify{}, recoverLog,
+		); err != nil {
+			return fmt.Errorf("badger open on-disk: %w", err)
+		}
 		var retried bool
 		blobDb, retried, err = badgermem.Open(badgerOpts)
 		if err != nil {

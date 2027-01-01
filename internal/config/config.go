@@ -1450,11 +1450,11 @@ type Config struct {
 	// LedgerUtxoCheckpointKeep is how many checkpoints are retained.
 	LedgerUtxoCheckpointKeep int `yaml:"ledgerUtxoCheckpointKeep"      envconfig:"DINGO_LEDGER_UTXO_CHECKPOINT_KEEP"`
 	// LedgerUtxoBlockCacheSize is the live UTxO set Badger store's block cache
-	// in bytes. Zero keeps Badger's default of 256 MiB.
+	// in bytes. Zero keeps Badger's default of 256 MiB, bounded by GOMEMLIMIT.
 	LedgerUtxoBlockCacheSize int64 `yaml:"ledgerUtxoBlockCacheSize"      envconfig:"DINGO_LEDGER_UTXO_BLOCK_CACHE_SIZE"`
 	// LedgerUtxoMemTableSize is the live UTxO set Badger store's memtable
-	// size in bytes. Zero keeps Badger's default of 64 MiB; Badger holds up
-	// to five memtables in memory.
+	// size in bytes. Zero keeps Badger's default of 64 MiB, bounded by
+	// GOMEMLIMIT; Badger holds up to six memtables in memory.
 	LedgerUtxoMemTableSize int64 `yaml:"ledgerUtxoMemTableSize"        envconfig:"DINGO_LEDGER_UTXO_MEM_TABLE_SIZE"`
 	// LedgerValidateAheadEnabled verifies the witness signatures of the
 	// validated blocks of a block-apply chunk on worker goroutines while

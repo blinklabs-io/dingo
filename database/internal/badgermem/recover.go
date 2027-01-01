@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package badgerutxo
+package badgermem
 
 import (
 	"errors"
@@ -24,7 +24,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/blinklabs-io/dingo/database/internal/badgermem"
+	"github.com/blinklabs-io/dingo/database/internal/dirlock"
 	"github.com/dgraph-io/badger/v4"
 )
 
@@ -88,7 +88,7 @@ func largestWALData(dir string) (int64, error) {
 	return largest, nil
 }
 
-// recoverMemTables replays and flushes the memtable write-ahead files a
+// RecoverMemTables replays and flushes the memtable write-ahead files a
 // shutdown that was not clean left in dir, when opts sets a memtable too
 // small to replay them.
 //
@@ -102,9 +102,9 @@ func largestWALData(dir string) (int64, error) {
 // opened once with the memtable at twice the largest file's data and closed,
 // which flushes the replayed memtables and deletes the files; the caller then
 // opens it at opts.
-func recoverMemTables(
+func RecoverMemTables(
 	opts badger.Options,
-	notify badgermem.Notify,
+	notify Notify,
 	log *slog.Logger,
 ) error {
 	data, err := largestWALData(opts.Dir)
@@ -122,11 +122,19 @@ func recoverMemTables(
 		"recovery_memtable_bytes", size,
 		"memtable_bytes", opts.MemTableSize,
 	)
-	db, _, err := badgermem.OpenNotify(opts.WithMemTableSize(size), notify)
+	db, _, err := OpenNotify(opts.WithMemTableSize(size), notify)
 	if err != nil {
 		return fmt.Errorf("recover write-ahead files: %w", err)
 	}
-	if err := closeDB(db, log); err != nil {
+	err = db.Close()
+	if !dirlock.WaitRelease(opts.Dir, dirlock.ReleaseTimeout) {
+		log.Warn(
+			"badger directory lock still held after close",
+			"dir", opts.Dir,
+			"waited", dirlock.ReleaseTimeout,
+		)
+	}
+	if err != nil {
 		return fmt.Errorf("recover write-ahead files: %w", err)
 	}
 	return nil
