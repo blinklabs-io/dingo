@@ -13,7 +13,10 @@
 // limitations under the License.
 
 // Package sqlitebulk bounds SQLite's incremental memory during storage work
-// that may process an entire table in one statement.
+// that may process an entire table in one statement. A small page cache bounds
+// each sorter, and a bounded number of sorter worker threads shortens large
+// index builds. Each worker's sort buffer is sized from the capped cache, so
+// sort memory stays bounded by roughly (threads+1) times the cache size.
 package sqlitebulk
 
 import (
@@ -22,6 +25,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"runtime"
 	"slices"
 	"time"
 )
@@ -29,6 +33,7 @@ import (
 const (
 	maxCacheKiB          = 16 * 1024
 	fileTempStore        = 1
+	maxWorkerThreads     = 4
 	pragmaRestoreTimeout = 5 * time.Second
 )
 
@@ -40,9 +45,12 @@ type pragma struct {
 
 // Run gives run a disk-backed temporary store and a small page cache on a
 // pinned SQLite connection. A CREATE INDEX sorter bases its spill threshold
-// on the connection cache size. Disabling mmap and sorter workers limits the
-// other mappings and buffers held while the table is scanned. The caller
-// must start any transactions inside run and finish them before returning.
+// on the connection cache size. Disabling mmap limits the other mappings held
+// while the table is scanned. Sorter workers are limited to one less than
+// runtime.GOMAXPROCS and at most maxWorkerThreads, so a process limited to one
+// CPU sorts on the calling thread alone. GOMAXPROCS follows a container's CPU
+// limit, where the host CPU count does not. The caller must start any
+// transactions inside run and finish them before returning.
 //
 // Normal write connections use an in-memory statement journal. Restore their
 // settings before releasing the connection, even if the bulk work was
@@ -95,7 +103,7 @@ func connectionPragmas(ctx context.Context, conn *sql.Conn) ([]pragma, error) {
 		{name: "temp_store", bounded: fileTempStore},
 		{name: "cache_size", bounded: -maxCacheKiB},
 		{name: "mmap_size", bounded: 0},
-		{name: "threads", bounded: 0},
+		{name: "threads", bounded: workerThreads(runtime.GOMAXPROCS(0))},
 	}
 	for i := range settings {
 		p := &settings[i]
@@ -134,6 +142,12 @@ func connectionPragmas(ctx context.Context, conn *sql.Conn) ([]pragma, error) {
 		cache.bounded = cache.previous
 	}
 	return settings, nil
+}
+
+// workerThreads is the sorter worker limit for a process that may use cpus
+// CPUs, leaving one for the thread running the statement.
+func workerThreads(cpus int) int64 {
+	return int64(max(0, min(maxWorkerThreads, cpus-1)))
 }
 
 func preserveExistingTempObjects(

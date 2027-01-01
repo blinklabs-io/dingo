@@ -18,6 +18,7 @@ import (
 	"context"
 	"database/sql"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -36,7 +37,7 @@ func TestRunRestoresSQLitePragmasAfterCancellation(t *testing.T) {
 		"PRAGMA temp_store = MEMORY",
 		"PRAGMA cache_size = -262144",
 		"PRAGMA mmap_size = 1073741824",
-		"PRAGMA threads = 4",
+		"PRAGMA threads = 7",
 	} {
 		_, err := conn.ExecContext(t.Context(), settings)
 		require.NoError(t, err)
@@ -56,12 +57,56 @@ func TestRunRestoresSQLitePragmasAfterCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	err = Run(ctx, conn, func() error {
-		require.Equal(t, [4]int64{1, -16 * 1024, 0, 0}, pragmas(ctx))
+		require.Equal(
+			t,
+			[4]int64{1, -16 * 1024, 0, workerThreads(runtime.GOMAXPROCS(0))},
+			pragmas(ctx),
+		)
 		cancel()
 		return ctx.Err()
 	})
 	require.ErrorIs(t, err, context.Canceled)
 	require.Equal(t, configured, pragmas(t.Context()))
+}
+
+// TestRunSizesSorterWorkersFromGOMAXPROCS is not parallel because it sets
+// the process-wide GOMAXPROCS, which reflects a container CPU limit where
+// the host CPU count does not.
+func TestRunSizesSorterWorkersFromGOMAXPROCS(t *testing.T) {
+	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "metadata.sqlite"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	conn, err := db.Conn(t.Context())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, conn.Close()) })
+	threads := func() int64 {
+		t.Helper()
+		var value int64
+		require.NoError(t, conn.QueryRowContext(
+			t.Context(), "PRAGMA threads",
+		).Scan(&value))
+		return value
+	}
+	require.Zero(t, threads())
+	previous := runtime.GOMAXPROCS(3)
+	t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
+
+	var during int64
+	require.NoError(t, Run(t.Context(), conn, func() error {
+		during = threads()
+		return nil
+	}))
+	require.Equal(t, int64(2), during, "sorter workers during bulk work")
+	require.Zero(t, threads(), "sorter workers after bulk work")
+}
+
+func TestWorkerThreadsLeavesOneCPUAndIsCapped(t *testing.T) {
+	t.Parallel()
+	for cpus, want := range map[int]int64{
+		0: 0, 1: 0, 2: 1, 4: 3, 5: 4, 128: 4,
+	} {
+		require.Equal(t, want, workerThreads(cpus), "%d CPUs", cpus)
+	}
 }
 
 func TestRunReportsAFailedRestore(t *testing.T) {

@@ -209,8 +209,8 @@ func vacuumWith(
 // Badger-behind-metadata race the Cross-Store Durability Contract documents.
 //
 // threads(4) lets SQLite use sorter helpers for large sorts in steady-state
-// queries. Schema upgrades and deferred index builds disable helpers on
-// their pinned connection for the duration of the bulk operation.
+// queries. Schema upgrades and deferred index builds lower the limit on
+// their pinned connection when GOMAXPROCS is four or less (sqlitebulk).
 //
 // cache_size and mmap_size are absent for the same reason as
 // wal_autocheckpoint: each pool's DSN carries its own sizes once, from
