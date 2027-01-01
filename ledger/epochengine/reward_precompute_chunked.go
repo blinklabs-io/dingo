@@ -1080,6 +1080,33 @@ func writeOptionalUint64Fingerprint(h io.Writer, v *types.Uint64) {
 	fmt.Fprintf(h, "%d;", uint64(*v))
 }
 
+func appendRewardFingerprintUint(dst []byte, value uint64) []byte {
+	dst = strconv.AppendUint(dst, value, 10)
+	return append(dst, ';')
+}
+
+func appendRewardFingerprintRat(dst []byte, r *big.Rat) []byte {
+	if r == nil {
+		return append(dst, "nil;"...)
+	}
+	num := r.Num()
+	if num.IsInt64() {
+		dst = strconv.AppendInt(dst, num.Int64(), 10)
+	} else {
+		dst = num.Append(dst, 10)
+	}
+	if !r.IsInt() {
+		dst = append(dst, '/')
+		denom := r.Denom()
+		if denom.IsInt64() {
+			dst = strconv.AppendInt(dst, denom.Int64(), 10)
+		} else {
+			dst = denom.Append(dst, 10)
+		}
+	}
+	return append(dst, ';')
+}
+
 // rewardPrecomputeInputFingerprint identifies every input Pass 1 and Pass 2
 // read for round: the ADA pots, reward snapshot, pool inputs, reward
 // parameters and operator reward settings, block counts, and prefilter slot.
@@ -1111,16 +1138,29 @@ func (e *Engine) rewardPrecomputeInputFingerprint(
 		snap.Authoritative, snap.CalculationVersion,
 	)
 	writeOptionalUint64Fingerprint(h, snap.ExcludedActiveStake)
+	// A cursor persists this digest, so field order and separators must stay
+	// byte-identical.
+	buf := make([]byte, 0, 512)
 	for _, input := range round.PoolInputs {
-		fmt.Fprintf(
-			h, "pool;%x;%x;%d;%d;%d;%d;%d;%d;%d;%d;",
-			input.PoolKeyHash, input.RewardAccount,
-			input.RewardAccountCredentialTag, uint64(input.Pledge),
+		buf = append(buf[:0], "pool;"...)
+		buf = hex.AppendEncode(buf, input.PoolKeyHash)
+		buf = append(buf, ';')
+		buf = hex.AppendEncode(buf, input.RewardAccount)
+		buf = append(buf, ';')
+		for _, value := range [...]uint64{
+			uint64(input.RewardAccountCredentialTag), uint64(input.Pledge),
 			uint64(input.Cost), uint64(input.DelegatedStake),
 			uint64(input.OwnerStake), input.DelegatorCount,
 			input.CapturedSlot, input.BoundarySlot,
-		)
-		writeTypesRatFingerprint(h, input.Margin)
+		} {
+			buf = appendRewardFingerprintUint(buf, value)
+		}
+		if input.Margin == nil {
+			buf = append(buf, "nil;"...)
+		} else {
+			buf = appendRewardFingerprintRat(buf, input.Margin.Rat)
+		}
+		_, _ = h.Write(buf)
 	}
 	params := round.Params
 	for _, r := range []*big.Rat{
@@ -1145,7 +1185,10 @@ func (e *Engine) rewardPrecomputeInputFingerprint(
 	slices.Sort(pools)
 	fmt.Fprintf(h, "blocks;%d;", round.TotalBlocks)
 	for _, pool := range pools {
-		fmt.Fprintf(h, "%x=%d;", pool, round.BlockCounts[pool])
+		buf = hex.AppendEncode(buf[:0], []byte(pool))
+		buf = append(buf, '=')
+		buf = appendRewardFingerprintUint(buf, round.BlockCounts[pool])
+		_, _ = h.Write(buf)
 	}
 	fmt.Fprintf(
 		h, "prefilter;%d;%t;",
