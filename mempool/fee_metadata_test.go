@@ -48,3 +48,33 @@ func TestFeeDensityMetadataReservesOutputCapacity(t *testing.T) {
 		}
 	}
 }
+
+func TestFeeDensityMetadataReservesDependencyCapacity(t *testing.T) {
+	t.Parallel()
+	inputs := make([]shelley.ShelleyTransactionInput, 4)
+	for i := range inputs {
+		inputs[i] = selectionTestInput(t, byte(i))
+	}
+	references := []shelley.ShelleyTransactionInput{
+		selectionTestInput(t, 8),
+	}
+	collateral := []shelley.ShelleyTransactionInput{
+		selectionTestInput(t, 9),
+	}
+	tx := newSelectionTx(t, selectionTxSpec{
+		fee: 200_000, outputs: 1, inputs: inputs,
+		references: references, collateral: collateral,
+	})
+	decoded, err := gledger.NewTransactionFromCbor(tx.Type, tx.Cbor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	metadata := newFeeDensityMetadata(decoded)
+	// Grown by append alone, six keys would end at capacity 8.
+	if len(metadata.depends) != 6 || cap(metadata.depends) != 6 {
+		t.Fatalf(
+			"dependencies: len %d, cap %d, want 6 and 6",
+			len(metadata.depends), cap(metadata.depends),
+		)
+	}
+}
