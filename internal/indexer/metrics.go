@@ -39,9 +39,9 @@ type Metrics struct {
 }
 
 // NewMetrics registers the indexer gauges on reg, which may be nil. The lag
-// gauges start unknown, as after Unknown. slotTime
-// converts a slot to wall-clock time for the lag in seconds; without it the
-// lag in seconds is the lag in slots, one second each.
+// gauges start unknown, as if Unknown had just been called. The slotTime
+// function converts a slot to wall-clock time for the lag in seconds; without
+// it the lag in seconds is the lag in slots, one second each.
 func NewMetrics(
 	reg prometheus.Registerer,
 	slotTime func(uint64) (time.Time, error),

@@ -199,9 +199,16 @@ func (s *IndexerService) Start(ctx context.Context) error {
 		defer close(s.done)
 		// The writer observes the tips only between batches, and not at all
 		// during the repair, which can run for minutes on an older IndexerDB.
+		// The observer ends with the writer, however the writer ends, and the
+		// lag is unknown from then on.
+		observeCtx, stopObserver := context.WithCancel(runCtx)
 		var observer sync.WaitGroup
-		observer.Go(func() { s.observeLag(runCtx) })
-		defer observer.Wait()
+		observer.Go(func() { s.observeLag(observeCtx) })
+		defer func() {
+			stopObserver()
+			observer.Wait()
+			s.metrics.Unknown()
+		}()
 		// A failed repair leaves the Byron epochs short of blocks but is
 		// retried at the next start; it must not keep the writer from
 		// indexing new blocks.
@@ -279,7 +286,6 @@ func (s *IndexerService) Stop(ctx context.Context) error {
 	case <-ctx.Done():
 		return fmt.Errorf("indexer writer did not stop: %w", ctx.Err())
 	}
-	s.metrics.Unknown()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.runErr

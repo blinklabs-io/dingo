@@ -18,6 +18,7 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"math"
 	"sync"
 	"testing"
 	"time"
@@ -109,10 +110,17 @@ func gaugeValue(t *testing.T, reg *prometheus.Registry, name string) float64 {
 	return 0
 }
 
-// The lag gauges must follow the ledger while one writer pass is held, and
-// return to zero once the pass is released and catches up.
-func TestIndexerLagAdvancesWhileAWriterPassIsHeld(t *testing.T) {
-	t.Parallel()
+// lagFixture is a ledger database loaded from preview blocks and an empty
+// IndexerDB beside it.
+type lagFixture struct {
+	consensus *database.Database
+	indexerDB *database.Database
+	nodeCfg   *cardano.CardanoNodeConfig
+	logger    *slog.Logger
+}
+
+func newLagFixture(t *testing.T) lagFixture {
+	t.Helper()
 	ctx := context.Background()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	dataDir := t.TempDir()
@@ -142,6 +150,45 @@ func TestIndexerLagAdvancesWhileAWriterPassIsHeld(t *testing.T) {
 		ctx, &config.Config{Network: "preview"}, logger,
 		copyImmutableChunkPrefix(t, 4), consensus,
 	))
+	indexerDB, err := internalplugins.OpenIndexerDatabase(
+		ctx, runtime.Host, consensus, dbConfig, selections, deps,
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, indexerDB.Close()) })
+	nodeCfg, err := cardano.LoadCardanoNodeConfigWithFallback(
+		cardano.EmbeddedConfigPath("preview"),
+		"preview",
+		cardano.EmbeddedConfigFS,
+	)
+	require.NoError(t, err)
+	return lagFixture{
+		consensus: consensus, indexerDB: indexerDB,
+		nodeCfg: nodeCfg, logger: logger,
+	}
+}
+
+func (f lagFixture) service(
+	t *testing.T,
+	src indexer.ChainSource,
+	reg *prometheus.Registry,
+) *IndexerService {
+	t.Helper()
+	svc, err := newIndexerService(dingo.IndexerWriterDeps{
+		Consensus: f.consensus, Indexer: f.indexerDB,
+		NodeConfig: f.nodeCfg, Logger: f.logger, MaxReadyLagBlocks: 10,
+		PromRegistry: reg,
+	}, src, indexer.DefaultBatchBlocks)
+	require.NoError(t, err)
+	return svc
+}
+
+// The lag gauges must follow the ledger while one writer pass is held, and
+// return to zero once the pass is released and catches up.
+func TestIndexerLagAdvancesWhileAWriterPassIsHeld(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	f := newLagFixture(t)
+	consensus := f.consensus
 	ledgerTip, err := consensus.GetTip(nil)
 	require.NoError(t, err)
 	blockAt := func(index uint64) models.Block {
@@ -155,26 +202,10 @@ func TestIndexerLagAdvancesWhileAWriterPassIsHeld(t *testing.T) {
 	require.NoError(t, err)
 	require.Greater(t, last.Number, second.Number+1)
 
-	indexerDB, err := internalplugins.OpenIndexerDatabase(
-		ctx, runtime.Host, consensus, dbConfig, selections, deps,
-	)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, indexerDB.Close()) })
-	nodeCfg, err := cardano.LoadCardanoNodeConfigWithFallback(
-		cardano.EmbeddedConfigPath("preview"),
-		"preview",
-		cardano.EmbeddedConfigFS,
-	)
-	require.NoError(t, err)
 	reg := prometheus.NewRegistry()
 	src := &heldSource{ChainSource: indexer.NewDatabaseSource(consensus)}
 	src.advance(first)
-	svc, err := newIndexerService(dingo.IndexerWriterDeps{
-		Consensus: consensus, Indexer: indexerDB,
-		NodeConfig: nodeCfg, Logger: logger, MaxReadyLagBlocks: 10,
-		PromRegistry: reg,
-	}, src, indexer.DefaultBatchBlocks)
-	require.NoError(t, err)
+	svc := f.service(t, src, reg)
 	require.NoError(t, svc.Start(ctx))
 	t.Cleanup(func() { require.NoError(t, svc.Stop(context.Background())) })
 
@@ -210,6 +241,59 @@ func TestIndexerLagAdvancesWhileAWriterPassIsHeld(t *testing.T) {
 
 	// A stopped writer no longer knows how far behind it is.
 	require.NoError(t, svc.Stop(ctx))
-	require.Greater(t, lagBlocks(), want)
-	require.Greater(t, lagSeconds(), want)
+	require.True(t, math.IsInf(lagBlocks(), 1), "lag in blocks after stop")
+	require.True(t, math.IsInf(lagSeconds(), 1), "lag in seconds after stop")
+}
+
+// afterGenesisSource serves the chain as if its stored history began after
+// block from, as a restore that kept only recent blocks leaves it.
+type afterGenesisSource struct {
+	indexer.ChainSource
+
+	from indexerdb.Tip
+}
+
+func (s afterGenesisSource) BlocksAfter(
+	ctx context.Context,
+	after indexerdb.Tip,
+	throughSlot uint64,
+	limit int,
+) ([]models.Block, error) {
+	if after.IsZero() {
+		after = s.from
+	}
+	return s.ChainSource.BlocksAfter(ctx, after, throughSlot, limit)
+}
+
+// A writer that ends on its own, without Stop, must stop the lag observer:
+// the service finishes and both lag gauges read unknown.
+func TestIndexerLagIsUnknownOnceTheWriterEnds(t *testing.T) {
+	t.Parallel()
+	f := newLagFixture(t)
+	from, err := f.consensus.BlockByIndex(10, nil)
+	require.NoError(t, err)
+	reg := prometheus.NewRegistry()
+	svc := f.service(t, afterGenesisSource{
+		ChainSource: indexer.NewDatabaseSource(f.consensus),
+		from: indexerdb.Tip{
+			Slot: from.Slot, BlockNumber: from.Number, Hash: from.Hash,
+		},
+	}, reg)
+	require.NoError(t, svc.Start(context.Background()))
+	t.Cleanup(func() { _ = svc.Stop(context.Background()) })
+
+	svc.mu.Lock()
+	done := svc.done
+	svc.mu.Unlock()
+	testutil.RequireReceive(t, done, 60*time.Second, "the service to end")
+	svc.mu.Lock()
+	runErr := svc.runErr
+	svc.mu.Unlock()
+	require.ErrorIs(t, runErr, indexer.ErrChainNotFromGenesis)
+	require.True(t, math.IsInf(
+		gaugeValue(t, reg, "dingo_indexer_lag_blocks"), 1,
+	), "lag in blocks after the writer ends")
+	require.True(t, math.IsInf(
+		gaugeValue(t, reg, "dingo_indexer_lag_seconds"), 1,
+	), "lag in seconds after the writer ends")
 }

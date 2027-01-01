@@ -250,7 +250,12 @@ func indexedViewCurrent(
 	db *database.Database,
 	ledgerTip ochainsync.Tip,
 ) error {
-	ready, err := store.Ready(indexerdb.KindCurrent, ledgerTip.BlockNumber)
+	// The lag bound and the chain check judge one tip read: a rollback
+	// between two reads could pair an in-bound lag with a canonical
+	// ancestor beyond the bound.
+	indexed, ready, err := store.ReadyTip(
+		indexerdb.KindCurrent, ledgerTip.BlockNumber,
+	)
 	if err != nil {
 		return fmt.Errorf("read indexer readiness: %w", err)
 	}
@@ -258,10 +263,6 @@ func indexedViewCurrent(
 		return errors.New(
 			"indexer is behind the ledger or rebuilding its indexes",
 		)
-	}
-	indexed, err := store.Tip(nil)
-	if err != nil {
-		return fmt.Errorf("read indexer tip: %w", err)
 	}
 	if indexed.IsZero() {
 		if len(ledgerTip.Point.Hash) > 0 {

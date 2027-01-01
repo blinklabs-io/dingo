@@ -5856,8 +5856,9 @@ and after the writer stops.
 
 On an API node that does not produce blocks, `/readyz` answers 503 while the
 IndexerDB cannot serve current data: it trails the ledger tip by more than
-`indexer.maxReadyLagBlocks`, a deferred-index cycle is open, it holds no block,
-or its tip is off the canonical chain.
+`indexer.maxReadyLagBlocks`, a deferred-index cycle is open, it holds no block
+while the ledger holds one, or its tip is off the canonical chain. The lag bound
+and the chain check judge the same tip read.
 
 The deriver uses the configured genesis, era history and reward/governance
 settings to advance the epoch engine over the IndexerDB's existing rows. It
