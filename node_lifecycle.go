@@ -1440,6 +1440,13 @@ func (n *Node) storageDependencies(
 		Logger:              n.config.logger,
 		TracingEnabled:      n.config.tracing,
 		GenesisStakingEmpty: genesisStakingEmpty,
+		OnDiskFull: func(err error) {
+			n.config.logger.Error(
+				"disk is full, initiating shutdown",
+				"error", err,
+			)
+			n.cancelForFatal(err)
+		},
 	}, nil
 }
 

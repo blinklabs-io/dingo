@@ -32,6 +32,7 @@ import (
 	"github.com/blinklabs-io/dingo/database/internal/badgermem"
 	"github.com/blinklabs-io/dingo/database/internal/dirlock"
 	"github.com/blinklabs-io/dingo/database/types"
+	"github.com/blinklabs-io/dingo/internal/diskspace"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	badger "github.com/dgraph-io/badger/v4"
@@ -190,8 +191,17 @@ func (t *badgerTxn) Commit() error {
 	}
 	// Reclaim blocks badger's write path for a moment, and a commit that
 	// reaches it then fails with ErrBlockedWrites. The gate keeps commits
-	// out of that window.
+	// out of that window. The free space is checked once the gate is held,
+	// since a reclaim the commit waited on may have written meanwhile.
 	t.store.commitGate.RLock()
+	if t.stagedEntries.Load() > badgerTxnBaseEntries {
+		if err := t.store.checkDiskSpace(); err != nil {
+			t.store.commitGate.RUnlock()
+			t.tx.Discard()
+			t.finished = true
+			return err
+		}
+	}
 	err := t.tx.Commit()
 	t.store.commitGate.RUnlock()
 	if err != nil {
@@ -355,6 +365,13 @@ type BlobStoreBadger struct {
 	memTableSize         int64
 	inMemoryMemTableSize int64
 	valueThreshold       int64
+	// availableBytes reports the free space of a directory, and onDiskFull,
+	// when set, is told once that the store has stopped writing because
+	// diskFull holds the reason.
+	availableBytes       func(string) (uint64, error)
+	onDiskFull           func(error)
+	diskFull             atomic.Pointer[error]
+	diskStopCh           chan struct{}
 	compactBlockMetadata bool
 	compressionEnabled   bool
 	compressionLevel     int
@@ -395,6 +412,7 @@ func New(opts ...BlobStoreBadgerOptionFunc) (*BlobStoreBadger, error) {
 		gcInterval:         DefaultGCInterval,
 		gcDiscardRatio:     DefaultGCDiscardRatio,
 		closeDone:          make(chan struct{}),
+		availableBytes:     diskspace.Available,
 	}
 	for _, opt := range opts {
 		opt(db)
@@ -551,7 +569,64 @@ func (d *BlobStoreBadger) init() error {
 		d.gcWg.Add(1)
 		go d.blobGc(d.gcTicker.C, d.gcStopCh)
 	}
+	// Commits check the free space themselves. The watch also stops a node
+	// whose disk another writer, such as the metadata store, has filled.
+	if d.onDiskFull != nil && d.dataDir != "" {
+		d.diskStopCh = make(chan struct{})
+		d.gcWg.Add(1)
+		go d.watchDiskSpace(d.diskStopCh)
+	}
 	return nil
+}
+
+// diskCheckInterval is how often an idle store checks its free space.
+const diskCheckInterval = time.Second
+
+func (d *BlobStoreBadger) watchDiskSpace(stop <-chan struct{}) {
+	defer d.gcWg.Done()
+	ticker := time.NewTicker(diskCheckInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			if d.checkDiskSpace() != nil {
+				return
+			}
+		}
+	}
+}
+
+// checkDiskSpace returns an error wrapping diskspace.ErrFull once the store's
+// filesystem has fallen below its reserve. The refusal is permanent: freed
+// space does not undo the shutdown the first one started.
+func (d *BlobStoreBadger) checkDiskSpace() error {
+	if d.dataDir == "" {
+		return nil
+	}
+	if full := d.diskFull.Load(); full != nil {
+		return *full
+	}
+	err := diskspace.Check(
+		d.availableBytes,
+		filepath.Join(d.dataDir, d.storeSubdir()),
+		diskspace.Reserve(d.memTableSize),
+	)
+	if err == nil {
+		return nil
+	}
+	if d.diskFull.CompareAndSwap(nil, &err) {
+		d.logger.Error(
+			"blob store stopped writing",
+			"component", "database",
+			"error", err,
+		)
+		if d.onDiskFull != nil {
+			d.onDiskFull(err)
+		}
+	}
+	return *d.diskFull.Load()
 }
 
 func (d *BlobStoreBadger) blobGc(
@@ -571,7 +646,9 @@ func (d *BlobStoreBadger) blobGc(
 				d.gcMetrics.consecutive.Set(0)
 				d.gcMetrics.reclaimedBytes.Set(0)
 			}
-			for {
+			// A value-log rewrite writes before it frees anything, so each
+			// one needs the reserve free.
+			for d.checkDiskSpace() == nil {
 				var beforeSize int64
 				sizeKnown := false
 				if d.gcMetrics != nil {
@@ -681,6 +758,9 @@ func (d *BlobStoreBadger) CloseContext(ctx context.Context) error {
 		}
 		if d.gcStopCh != nil {
 			close(d.gcStopCh)
+		}
+		if d.diskStopCh != nil {
+			close(d.diskStopCh)
 		}
 		go func() {
 			d.waitForGC()

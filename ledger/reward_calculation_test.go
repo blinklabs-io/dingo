@@ -3795,8 +3795,9 @@ func TestPrecomputedRewardOutputsRejectDuplicateAccountIdentities(
 	ok, err := epochengine.PrecomputedRewardOutputsComplete(
 		[]*models.RewardPoolOutput{
 			{
-				PoolKeyHash: poolA,
-				TotalReward: 90,
+				PoolKeyHash:       poolA,
+				TotalReward:       90,
+				MemberRewardTotal: 90,
 			},
 		},
 		[]*models.RewardAccountOutput{
