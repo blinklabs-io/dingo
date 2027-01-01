@@ -1388,8 +1388,8 @@ type EndorserBlockValidationFunc func(
 // EndorserBlockFetcherFunc actively fetches the endorser block identified by
 // (ebSlot, ebHash) over leios-fetch (manifest plus all transaction bodies) and
 // caches it so a subsequent EndorserBlockProviderFunc call returns it. It
-// returns an error when no fetch connection is available or the relay does not
-// serve the block; the former must wrap ErrEndorserBlockFetchNoPeer. The
+// returns an error when there is no peer to ask or the peers asked do not serve
+// the block; the former must wrap ErrEndorserBlockFetchNoPeer. The
 // endorser block shares the slot of the ranking block that references it (they
 // are co-produced), so ebSlot is the ranking block's slot.
 //
@@ -1402,6 +1402,10 @@ type EndorserBlockValidationFunc func(
 // marked with WithRequiredEndorserBlockFetch and every usable connection is
 // busy, the implementation instead waits for one to become free, bounded by
 // ctx, because the caller cannot make progress without the endorser block.
+//
+// A reference node disconnects a peer that requests an endorser block it does
+// not hold, so an implementation asks only peers known to hold it: those that
+// offered it, or whose chain has the block named by WithCertifyingBlock.
 type EndorserBlockFetcherFunc func(
 	ctx context.Context,
 	ebSlot uint64,
@@ -1409,7 +1413,8 @@ type EndorserBlockFetcherFunc func(
 ) error
 
 // ErrEndorserBlockFetchNoPeer reports that an EndorserBlockFetcherFunc had no
-// connection to ask. It says nothing about whether any peer holds the endorser
+// peer to ask: no leios-fetch connection, or none whose peer is known to hold
+// the endorser block. It says nothing about whether any peer holds the endorser
 // block, so the ledger pipeline does not count it toward its deterministic-halt
 // threshold.
 var ErrEndorserBlockFetchNoPeer = errors.New(
@@ -1431,6 +1436,26 @@ func WithRequiredEndorserBlockFetch(ctx context.Context) context.Context {
 func IsRequiredEndorserBlockFetch(ctx context.Context) bool {
 	required, _ := ctx.Value(requiredEndorserBlockFetchKey{}).(bool)
 	return required
+}
+
+type certifyingBlockKey struct{}
+
+// WithCertifyingBlock records on ctx the ranking block whose certificate makes
+// the endorser block being fetched part of the chain. A node selects that
+// block only once it holds the endorser block's closure, so a peer with the
+// ranking block on its chain can serve the endorser block.
+func WithCertifyingBlock(
+	ctx context.Context,
+	point ocommon.Point,
+) context.Context {
+	return context.WithValue(ctx, certifyingBlockKey{}, point)
+}
+
+// CertifyingBlock returns the block recorded by WithCertifyingBlock, and false
+// when ctx carries none.
+func CertifyingBlock(ctx context.Context) (ocommon.Point, bool) {
+	point, ok := ctx.Value(certifyingBlockKey{}).(ocommon.Point)
+	return point, ok
 }
 
 // BlockfetchRequestRangeFunc describes a callback function used to start a
@@ -8172,8 +8197,8 @@ func (ls *LedgerState) ledgerProcessBlocksWithAttempt(
 	var progress pipelineProgress
 	// noPeerWaits counts consecutive restarts held without feeding the halt
 	// threshold: an endorser block that could not be fetched because no peer
-	// was connected, or whose semantic validation is still pending. It paces
-	// those restarts.
+	// known to hold it was reachable, or whose semantic validation is still
+	// pending. It paces those restarts.
 	noPeerWaits := 0
 	for {
 		err := attempt(ctx)
@@ -8211,11 +8236,10 @@ func (ls *LedgerState) ledgerProcessBlocksWithAttempt(
 			// signal. Count it like any other failure to advance; the
 			// bespoke delay below still governs its pacing.
 			//
-			// The exception is a fetch that had no connection to ask: no
-			// peer has said it lacks the block, so the restart neither
-			// counts toward the halt nor resets the count, and a peer gap of
-			// any length waits for a connection instead of stopping the
-			// pipeline for good.
+			// The exception is a fetch that had no eligible peer to ask: no
+			// peer known to hold the block has failed to serve it, so the restart
+			// neither counts toward the halt nor resets the count, and a holder gap
+			// waits for an eligible peer instead of stopping the pipeline for good.
 			//
 			// A validation that is still pending is held the same way: the
 			// verdict is outstanding, not a failure to advance.

@@ -444,7 +444,12 @@ func (ls *LedgerState) pinLeiosEndorserBlock(
 		"eb_slot", ebSlot,
 		"certifier_slot", certifier.Slot,
 	)
-	ls.repairLeiosPin(ctx, store, ref, false)
+	ls.repairLeiosPin(
+		ctx,
+		store,
+		leiosdb.PendingPin{EB: ref, Certifier: certifier},
+		false,
+	)
 	return nil
 }
 
@@ -478,7 +483,7 @@ func (ls *LedgerState) repairPendingLeiosPins(
 		}
 		p := pending[(start+k)%len(pending)]
 		ls.leiosPinRepairCursor = p.EB
-		ls.repairLeiosPin(ctx, store, p.EB, true)
+		ls.repairLeiosPin(ctx, store, p, true)
 	}
 }
 
@@ -498,9 +503,10 @@ func leiosRefAfter(a, b leiosdb.Ref) bool {
 func (ls *LedgerState) repairLeiosPin(
 	ctx context.Context,
 	store leiosdb.Store,
-	ref leiosdb.Ref,
+	pin leiosdb.PendingPin,
 	allowFetch bool,
 ) {
+	ref := pin.EB
 	if ls.repairLeiosPinFromBacking(store, ref) {
 		return
 	}
@@ -511,7 +517,14 @@ func (ls *LedgerState) repairLeiosPin(
 	manifest, txs, ok := data(ref.Hash, ref.Slot)
 	if !ok && allowFetch && ls.config.EndorserBlockFetcher != nil {
 		fetchCtx, cancel := context.WithTimeout(ctx, leiosPinRepairTimeout)
-		err := ls.config.EndorserBlockFetcher(fetchCtx, ref.Slot, ref.Hash)
+		err := ls.config.EndorserBlockFetcher(
+			WithCertifyingBlock(
+				fetchCtx,
+				ocommon.NewPoint(pin.Certifier.Slot, pin.Certifier.Hash),
+			),
+			ref.Slot,
+			ref.Hash,
+		)
 		cancel()
 		if err == nil {
 			manifest, txs, ok = data(ref.Hash, ref.Slot)

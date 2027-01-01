@@ -606,6 +606,11 @@ Failures unwind acquired resources. Normal shutdown stops consumers before
 the dependencies they use, and the host tears down providers in reverse
 start order.
 
+A nearly full disk is a fatal condition. Badger writes through memory maps,
+where an unallocatable page kills the process, so a local Badger blob store
+stops committing while free space remains and the node shuts down with an
+error.
+
 A provider may also run as a separate executable that serves its capability
 over gRPC on a private Unix socket. The host resolves it to the same typed
 service a compiled-in provider returns, so consumers do not know where a

@@ -1321,7 +1321,7 @@ func (n *Node) reinitializeAPIServers() error {
 		return err
 	}
 
-	if n.storageFeatureEnabled(plugin.StorageFeatureOffchainMetadata) {
+	if n.offchainMetadataFetcherEnabled() {
 		fetcher, err := offchainmetadata.New(
 			n.offchainMetadataConfig(),
 		)
@@ -1332,16 +1332,17 @@ func (n *Node) reinitializeAPIServers() error {
 		if err := n.offchainMetadataFetcher.Start(n.ctx); err != nil { //nolint:contextcheck
 			return fmt.Errorf("restarting off-chain metadata fetcher: %w", err)
 		}
-		if n.storageFeatureEnabled(plugin.StorageFeatureCIP26) &&
-			n.config.tokenRegistry.Enabled {
-			sync, err := n.newTokenRegistrySync()
-			if err != nil {
-				return fmt.Errorf("recreate token registry sync: %w", err)
-			}
-			n.tokenRegistrySync = sync
-			if err := n.tokenRegistrySync.Start(n.ctx); err != nil { //nolint:contextcheck
-				return fmt.Errorf("restarting token registry sync: %w", err)
-			}
+	}
+
+	if n.storageFeatureEnabled(plugin.StorageFeatureCIP26) &&
+		n.config.tokenRegistry.Enabled {
+		sync, err := n.newTokenRegistrySync()
+		if err != nil {
+			return fmt.Errorf("recreate token registry sync: %w", err)
+		}
+		n.tokenRegistrySync = sync
+		if err := n.tokenRegistrySync.Start(n.ctx); err != nil { //nolint:contextcheck
+			return fmt.Errorf("restarting token registry sync: %w", err)
 		}
 	}
 
@@ -1439,6 +1440,13 @@ func (n *Node) storageDependencies(
 		Logger:              n.config.logger,
 		TracingEnabled:      n.config.tracing,
 		GenesisStakingEmpty: genesisStakingEmpty,
+		OnDiskFull: func(err error) {
+			n.config.logger.Error(
+				"disk is full, initiating shutdown",
+				"error", err,
+			)
+			n.cancelForFatal(err)
+		},
 	}, nil
 }
 

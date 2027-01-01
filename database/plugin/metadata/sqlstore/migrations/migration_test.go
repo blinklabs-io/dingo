@@ -90,6 +90,7 @@ func TestPinnedMigrationVersionsAcceptStableIDs(t *testing.T) {
 // perturbs an earlier version's rendering shows up here too.
 var releasedMigrationChecksums = map[string]map[int64]string{
 	"sqlite": {
+		7840376734341752169: "c1d5464d821913bb9d9d741d641eacaca5fcbc14095dc9375a346dcc2c8f8222",
 		1:                   "05bf00417fe33753f0fae9400ee2f203e4df53f29e630a8c51eed2e0857a6d85",
 		2:                   "5412f9074b168bb800a9991c101cebd11741ffe50743736c173adcdca4bfb6ad",
 		3:                   "e7bc6798c8e758fb510ea1eff98bcdd65f66319f497953692e1bfb554712aa53",
@@ -206,6 +207,7 @@ var releasedMigrationChecksums = map[string]map[int64]string{
 		5518764390004420196: "065e673759b49e9af69e4b0bbfe17408ab857a72dc763ca8b6608683d42879f7",
 	},
 	"postgres": {
+		7840376734341752169: "e55ebe670b6ec834a7724898174ebb8aedbce9c857fe90424b2b0b94d6ba3661",
 		1:                   "21d634f2dd7b1675438cded1804a9ff2808dda0f1d10517a93f2a0422a80e1b9",
 		2:                   "54d5474eff99f479555e70be37f9d4518eb05e66d52e41fffcdd8225a0a5791d",
 		3:                   "ed52880e4fa1d40f98254ff466ed402a73759453dc29f79751020c3de426bcc3",
@@ -322,6 +324,7 @@ var releasedMigrationChecksums = map[string]map[int64]string{
 		5518764390004420196: "2e70f56ecc80503fc9868984119a8effc236d39108becf31aec00972bd03184b",
 	},
 	"mysql": {
+		7840376734341752169: "9a21d57d460fc4b61d00e9b2ad804a70448a4437280eac7747c65e7a4473bc74",
 		1:                   "c7fcf43f66c587e3ce22212f7bc6c5464b270394fff2d80bf064471dc424370f",
 		2:                   "35778d01f42c944a6645726e96292fb2dba72ae4de934bde81c888c8e782c40e",
 		3:                   "45983ae63f0a6246b316610dadb701abd5399d1b6ba880d442b3c1136592f946",

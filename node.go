@@ -2292,7 +2292,7 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 		)
 	}
 
-	if n.storageFeatureEnabled(plugin.StorageFeatureOffchainMetadata) {
+	if n.offchainMetadataFetcherEnabled() {
 		fetcher, err := offchainmetadata.New(
 			n.offchainMetadataConfig(),
 		)
@@ -2312,26 +2312,27 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 				)
 			}
 		})
-		if n.storageFeatureEnabled(plugin.StorageFeatureCIP26) &&
-			n.config.tokenRegistry.Enabled {
-			sync, err := n.newTokenRegistrySync()
-			if err != nil {
-				return fmt.Errorf("creating token registry sync: %w", err)
-			}
-			n.tokenRegistrySync = sync
-			if err := n.tokenRegistrySync.Start(n.ctx); err != nil { //nolint:contextcheck
-				return fmt.Errorf("starting token registry sync: %w", err)
-			}
-			started = append(started, func() { //nolint:contextcheck
-				if err := n.tokenRegistrySync.Stop(context.Background()); err != nil {
-					n.config.logger.Error(
-						"failed to stop token registry sync during cleanup",
-						"error",
-						err,
-					)
-				}
-			})
+	}
+
+	if n.storageFeatureEnabled(plugin.StorageFeatureCIP26) &&
+		n.config.tokenRegistry.Enabled {
+		sync, err := n.newTokenRegistrySync()
+		if err != nil {
+			return fmt.Errorf("creating token registry sync: %w", err)
 		}
+		n.tokenRegistrySync = sync
+		if err := n.tokenRegistrySync.Start(n.ctx); err != nil { //nolint:contextcheck
+			return fmt.Errorf("starting token registry sync: %w", err)
+		}
+		started = append(started, func() { //nolint:contextcheck
+			if err := n.tokenRegistrySync.Stop(context.Background()); err != nil {
+				n.config.logger.Error(
+					"failed to stop token registry sync during cleanup",
+					"error",
+					err,
+				)
+			}
+		})
 	}
 
 	// Initialize block forger if production mode is enabled

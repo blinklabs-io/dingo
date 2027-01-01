@@ -109,6 +109,20 @@ func LeiosValidationReceiptFromContext(
 	return receipt
 }
 
+func preparedLeiosResultCapacity(count int, limits leiosSelectionLimits) int {
+	if limits.ranking != nil || limits.caps.maxRefs == 0 {
+		return count
+	}
+	remaining := limits.caps.maxRefs
+	for i := range count {
+		if remaining == 0 {
+			return i
+		}
+		remaining--
+	}
+	return count
+}
+
 func selectPreparedLeiosTransactions(
 	ctx context.Context,
 	txs []MempoolTransaction,
@@ -126,8 +140,9 @@ func selectPreparedLeiosTransactions(
 			basis,
 		)
 	}
-	chosen := make([]MempoolTransaction, 0, len(txs))
-	bodies := make([][]byte, 0, len(txs))
+	resultCap := preparedLeiosResultCapacity(len(txs), limits)
+	chosen := make([]MempoolTransaction, 0, resultCap)
+	bodies := make([][]byte, 0, resultCap)
 	rankingCount := 0
 	truncated := false
 	capacity := leiosEBCapacity{caps: limits.caps}
@@ -266,8 +281,9 @@ func selectParallelPreparedLeiosTransactions(
 	basis leiosSelectionBasis,
 ) ([]MempoolTransaction, []MempoolTransaction, bool, LeiosValidationReceipt, error) {
 	ctx = withClosureBinding(ctx, basis)
-	chosen := make([]MempoolTransaction, 0, len(txs))
-	bodies := make([][]byte, 0, len(txs))
+	resultCap := preparedLeiosResultCapacity(len(txs), limits)
+	chosen := make([]MempoolTransaction, 0, resultCap)
+	bodies := make([][]byte, 0, resultCap)
 	rankingCount := 0
 	truncated := false
 	capacity := leiosEBCapacity{caps: limits.caps}

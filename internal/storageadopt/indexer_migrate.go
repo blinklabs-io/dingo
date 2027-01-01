@@ -36,9 +36,9 @@ import (
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/internal/config"
+	"github.com/blinklabs-io/dingo/internal/diskspace"
 	internalplugins "github.com/blinklabs-io/dingo/internal/plugins"
 	"github.com/blinklabs-io/dingo/internal/settingsresolve"
-	"github.com/blinklabs-io/dingo/internal/utxoset"
 	"github.com/blinklabs-io/dingo/plugin"
 )
 
@@ -489,7 +489,7 @@ func (m *indexerMigration) checkSpace() error {
 	need := size + migrateSpaceMargin
 	available := m.availableBytes
 	if available == nil {
-		available = utxoset.AvailableDiskBytes
+		available = diskspace.Available
 	}
 	avail, err := available(m.cfg.DatabasePath)
 	if err != nil {

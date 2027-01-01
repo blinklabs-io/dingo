@@ -647,3 +647,43 @@ func TestRegistryBatchSizesBelongToTheirMigrations(t *testing.T) {
 	}
 	require.Equal(t, len(want), seen)
 }
+
+func TestPlutusDataCarrierIndexIsSQLiteOnly(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		dialect  string
+		registry func() ([]Migration, error)
+	}{{"sqlite", SQLiteRegistry}, {"postgres", PostgresRegistry}, {"mysql", MySQLRegistry}} {
+		t.Run(tc.dialect, func(t *testing.T) {
+			registry, err := tc.registry()
+			require.NoError(t, err)
+			for _, migration := range registry {
+				if migration.Name != "plutus-data-carrier-index" {
+					continue
+				}
+				statements := migration.SQL[tc.dialect].Expand
+				require.Len(t, statements, 1)
+				if tc.dialect == "sqlite" {
+					require.Contains(t, statements[0], "idx_plutus_data_carrier")
+					db, err := sql.Open("sqlite", ":memory:")
+					require.NoError(t, err)
+					t.Cleanup(func() { require.NoError(t, db.Close()) })
+					_, err = db.Exec(`CREATE TABLE plutus_data(data BLOB, transaction_id INTEGER);
+INSERT INTO plutus_data VALUES(x'01',1),(x'01',2)`)
+					require.NoError(t, err)
+					for range 2 {
+						_, err = db.Exec(statements[0])
+						require.NoError(t, err)
+					}
+					var retained int
+					require.NoError(t, db.QueryRow("SELECT count(*) FROM plutus_data").Scan(&retained))
+					require.Equal(t, 2, retained)
+				} else {
+					require.Equal(t, "SELECT 1", statements[0])
+				}
+				return
+			}
+			t.Fatal("carrier index migration missing")
+		})
+	}
+}

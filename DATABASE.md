@@ -838,6 +838,18 @@ the currently installed store without a pin, for callers that only need to
 identify, wrap, or ask a whole-store question of it; it must be used within the
 call that obtained it.
 
+An on-disk Badger store keeps twice its memtable size free on its filesystem,
+the size of the file Badger maps for one memtable's write-ahead log (256 MiB at
+the default memtable, 2 GiB under the core-mode sync profile). Below that, the
+blob store refuses commits that write until the process restarts, starts no
+value-log GC rewrite and no reclaim flush, and reports the condition to the
+node, which shuts down with an error. A reclaim's full-tree compaction also
+needs room for a copy of every table on top of the reserve; without it the
+compaction is skipped and retried at the next reclaim, and the store keeps
+writing. The store also checks once a second, so a disk filled by another
+writer stops the node. The LedgerDB refuses block batches below the same
+multiple of its own memtable size. There is no setting for the reserve.
+
 The Badger provider threads the host's stop context through its close path.
 On-disk Badger configuration rejects compression with a zero-byte block cache
 before the store opens, because Badger requires a block cache for compressed
@@ -6192,6 +6204,10 @@ same transaction.
 
 ## SQL Conventions
 
+- SQLite rollback stake-reference and address-restoration reads drive the
+  `utxo_spend.slot` range before looking up outputs and credentials. A `CROSS JOIN` fixes that loop
+  order even with stale planner statistics; other dialects retain their normal
+  join. Deduplication stays in Go so a SQL `DISTINCT` cannot force a full scan.
 - Table and column names are the snake_case names declared by versioned SQL DDL.
 - Byte columns store raw bytes, not hex strings. In Postgres use `encode(col,
   'hex')` and `decode($1, 'hex')`. In MySQL use `HEX(col)` and `UNHEX(?)`.
@@ -7343,7 +7359,9 @@ on-chain bytes.
 
 The API-mode off-chain metadata fetcher discovers pointers from
 `pool_registration.metadata_url`, DRep anchor rows, governance proposal/vote
-anchors, constitutions, and committee resignations. Each discovery pass reads
+anchors, constitutions, and committee resignations. With
+`offchainMetadata.enabled: false` it does not run: no pointers are discovered
+and only rows already cached are served. Each discovery pass reads
 each source table by its increasing `id` through two `sync_state` cursors, in
 pages of at most 64 rows, so memory stays bounded and restarts resume without
 loading the complete pointer history. `offchain-metadata-discovery-high-water:<source
@@ -13972,3 +13990,9 @@ Live restore preserves the current node's files in both the new data directory
 and the old directory retained for rollback. Replaying or truncating the ledger
 cannot lower a credential's signing floor. Old credentials retain their fixed
 record so reactivating a former key does not forget its signing decisions.
+
+SQLite rollback also retains a covering witness-data index on
+`plutus_data(data, transaction_id)`. Canonical datum carrier resolution must
+search that index rather than scan historical witness data. Upgrading an
+existing API database builds the index once; allow disk headroom for the key
+payloads and SQLite's index construction before upgrading large databases.
