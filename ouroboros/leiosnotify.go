@@ -2170,6 +2170,7 @@ func (o *Ouroboros) startLeiosnotify(connId ouroboros.ConnectionId) error {
 		)
 	}
 	o.leiosNotifyStarted[connId] = conn
+	o.leiosV16Peers.noteStart(connId, time.Now())
 	return nil
 }
 

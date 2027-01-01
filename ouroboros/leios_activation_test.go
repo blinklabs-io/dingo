@@ -16,6 +16,7 @@ package ouroboros
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -295,4 +296,101 @@ func TestLeiosNotifyStartsOnLedgerHardFork(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return leiosNotifyStarted(o, conn)
 	}, testutil.AsyncWait, 5*time.Millisecond)
+}
+
+var errPeerReset = errors.New(
+	"muxer error: read tcp 192.0.2.1:3001: read: connection reset by peer",
+)
+
+// A version 16 peer that closes the connection soon after leios-notify started
+// runs no Leios mini-protocols, so it is sent no more Leios requests.
+func TestLeiosRequestsSkipV16PeerThatRejectedOne(t *testing.T) {
+	t.Parallel()
+
+	o, conn := newNegotiatedLeiosConnAt(
+		t, &gdijkstra.DijkstraProtocolParameters{}, 16,
+	)
+	require.NoError(t, o.leiosnotifyClientStart(conn.Id()))
+	require.True(t, leiosNotifyStarted(o, conn))
+	require.True(t, o.leiosPeerSpeaks(conn))
+
+	o.noteLeiosConnClosed(connmanager.ConnectionClosedEvent{
+		ConnectionId: conn.Id(),
+		Connection:   conn,
+		Error:        errPeerReset,
+	})
+	require.False(t, o.leiosPeerSpeaks(conn))
+}
+
+// A peer on version 17 or later always runs the mini-protocols.
+func TestLeiosRejectionDoesNotAffectNewerVersions(t *testing.T) {
+	t.Parallel()
+
+	o, conn := newNegotiatedLeiosConn(
+		t, &gdijkstra.DijkstraProtocolParameters{},
+	)
+	version, _ := conn.ProtocolVersion()
+	require.Greater(t, version, uint16(leiosMinNodeToNodeVersion))
+	require.NoError(t, o.leiosnotifyClientStart(conn.Id()))
+	o.noteLeiosConnClosed(connmanager.ConnectionClosedEvent{
+		ConnectionId: conn.Id(),
+		Connection:   conn,
+		Error:        errPeerReset,
+	})
+	require.True(t, o.leiosPeerSpeaks(conn))
+}
+
+// A close that does not show the peer rejecting a request leaves the peer
+// eligible: a local close, a clean close, a fault that is not the peer ending
+// the connection, and a close long after leios-notify started.
+func TestLeiosV16PeerMemoryIgnoresOtherCloses(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now()
+	connId := gouroboros.ConnectionId{
+		LocalAddr:  &net.TCPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 1000},
+		RemoteAddr: &net.TCPAddr{IP: net.IPv4(192, 0, 2, 2), Port: 3001},
+	}
+	remote := leiosRemoteAddr(connId)
+	for name, tc := range map[string]struct {
+		err     error
+		after   time.Duration
+		version uint16
+	}{
+		"clean close":     {nil, time.Second, 16},
+		"local fault":     {errors.New("protocol error: bad message"), time.Second, 16},
+		"closed too late": {errPeerReset, leiosResetWindow + time.Second, 16},
+		"newer version":   {errPeerReset, time.Second, 17},
+		"older version":   {errPeerReset, time.Second, 15},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var p leiosV16Peers
+			p.noteStart(connId, now)
+			require.False(t, p.noteClose(
+				connId, remote, tc.version, tc.err, now.Add(tc.after),
+			))
+			require.False(t, p.rejected(remote, now.Add(tc.after)))
+		})
+	}
+
+	t.Run("rejection", func(t *testing.T) {
+		var p leiosV16Peers
+		p.noteStart(connId, now)
+		require.True(t, p.noteClose(
+			connId, remote, 16, errPeerReset, now.Add(time.Second),
+		))
+		require.True(t, p.rejected(remote, now.Add(time.Minute)))
+		require.False(t, p.rejected("192.0.2.3:3001", now.Add(time.Minute)))
+		// The peer is tried again once the memory expires.
+		require.False(t, p.rejected(
+			remote, now.Add(leiosUnsupportedTTL+2*time.Second),
+		))
+	})
+
+	t.Run("close without a start", func(t *testing.T) {
+		var p leiosV16Peers
+		require.False(t, p.noteClose(
+			connId, remote, 16, errPeerReset, now.Add(time.Second),
+		))
+	})
 }
