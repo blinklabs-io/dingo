@@ -141,11 +141,14 @@ func earliestArrival(t *testing.T, votes *fakeLeiosVoteHandler) time.Time {
 func TestLeiosAnnouncementDuplicateKeepsEarliestReception(t *testing.T) {
 	t.Parallel()
 	raw := testDijkstraAnnouncementHeaderRaw(t)
+	earlier := time.Now().Add(-2 * time.Second)
+	later := earlier.Add(time.Second)
 	freshLedger := func() *fakeLeiosAnnouncementLedger {
 		return &fakeLeiosAnnouncementLedger{
 			currentSlot: 10,
-			slotTime:    time.Now().Add(-time.Minute),
-			staleness:   ledger.LeiosAnnouncementFreshOCIN,
+			// Parallel scheduling must not move onset past the saved receptions.
+			slotTime:  earlier.Add(-time.Minute),
+			staleness: ledger.LeiosAnnouncementFreshOCIN,
 		}
 	}
 	newAcceptor := func(
@@ -161,8 +164,6 @@ func TestLeiosAnnouncementDuplicateKeepsEarliestReception(t *testing.T) {
 		require.NoError(t, o.SetLeiosVotes(votes))
 		return o, votes
 	}
-	earlier := time.Now().Add(-2 * time.Second)
-	later := earlier.Add(time.Second)
 
 	t.Run("after the other copy is recorded", func(t *testing.T) {
 		t.Parallel()

@@ -159,6 +159,8 @@ type KoiosParityConfig struct {
 // OffchainMetadataConfig controls API-mode off-chain metadata fetching.
 // Zero values use the internal fetcher defaults.
 type OffchainMetadataConfig struct {
+	// Enabled runs the fetcher in API mode. Nil means true.
+	Enabled               *bool
 	HTTPClient            *http.Client
 	Interval              time.Duration
 	RequestTimeout        time.Duration
@@ -2838,7 +2840,12 @@ func WithOffchainMetadataConfig(cfg OffchainMetadataConfig) ConfigOptionFunc {
 	return func(c *Config) {
 		// Preserve the programmatic runtime-only HTTPClient and full cfg
 		c.offchainMetadata = cfg
+		var enabled *bool
+		if cfg.Enabled != nil {
+			enabled = new(*cfg.Enabled)
+		}
 		c.cfg.OffchainMetadata = internalconfig.OffchainMetadataConfig{
+			Enabled:               enabled,
 			Interval:              cfg.Interval,
 			RequestTimeout:        cfg.RequestTimeout,
 			UserAgent:             cfg.UserAgent,

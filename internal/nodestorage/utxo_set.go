@@ -30,6 +30,7 @@ import (
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/ledgerdb/dbadapter"
 	"github.com/blinklabs-io/dingo/database/lifecycle"
+	"github.com/blinklabs-io/dingo/internal/diskspace"
 	"github.com/blinklabs-io/dingo/internal/utxoset"
 	"github.com/blinklabs-io/dingo/ledger"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
@@ -365,7 +366,7 @@ func MigrateUtxoRows(
 				return v != "", err
 			},
 			FreeBytes: func() (uint64, error) {
-				return utxoset.AvailableDiskBytes(dataDir)
+				return diskspace.Available(dataDir)
 			},
 			Logger: logger,
 		},

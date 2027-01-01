@@ -588,6 +588,182 @@ func TestValidateDijkstraPlutusV4ReferenceOverlapChecksSubtransactions(
 	require.ErrorContains(t, err, "plutus V4 reference input")
 }
 
+// v4OverlapSub is one sub-transaction of a TestDijkstraPlutusV4Overlap batch.
+type v4OverlapSub struct {
+	overlaps bool
+	runsV4   bool
+}
+
+// Only a top-level Plutus V4 guard script is given the sub-transactions, so it
+// is the only one an overlap in a scriptless sub-transaction fails. See
+// scriptPurposeToScriptInfo and transGuardingTopTxInfo in the reference
+// Dijkstra TxInfo.
+func TestDijkstraPlutusV4OverlapFollowsTranslatedSubtransactions(
+	t *testing.T,
+) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name       string
+		topPurpose lcommon.RedeemerTag
+		topRuns    bool
+		subs       []v4OverlapSub
+		wantErr    string
+	}{
+		{
+			name:       "top-level guard, overlapping sub without redeemers",
+			topPurpose: lcommon.RedeemerTagGuarding,
+			topRuns:    true,
+			subs:       []v4OverlapSub{{}, {overlaps: true}},
+			wantErr:    "sub-transaction 1: plutus V4 reference input",
+		},
+		{
+			name:       "top-level guard, no overlapping sub",
+			topPurpose: lcommon.RedeemerTagGuarding,
+			topRuns:    true,
+			subs:       []v4OverlapSub{{}, {}},
+		},
+		{
+			name:       "top-level guard without a redeemer",
+			topPurpose: lcommon.RedeemerTagGuarding,
+			subs:       []v4OverlapSub{{overlaps: true}},
+		},
+		{
+			name:       "top-level spend, overlapping sub without redeemers",
+			topPurpose: lcommon.RedeemerTagSpend,
+			topRuns:    true,
+			subs:       []v4OverlapSub{{overlaps: true}},
+		},
+		{
+			name: "sub guard, overlapping sibling",
+			subs: []v4OverlapSub{{runsV4: true}, {overlaps: true}},
+		},
+		{
+			name:    "sub guard, own overlap",
+			subs:    []v4OverlapSub{{}, {runsV4: true, overlaps: true}},
+			wantErr: "plutus V4 reference input",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tx, state := newDijkstraV4OverlapBatch(
+				t, tc.topPurpose, tc.topRuns, tc.subs,
+			)
+			err := validateDijkstraPlutusV4ReferenceInputOverlap(tx, state)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			var contextErr conway.ScriptContextConstructionError
+			require.ErrorAs(t, err, &contextErr)
+			require.ErrorContains(t, err, tc.wantErr)
+			require.ErrorContains(t, err, "is also a regular input")
+		})
+	}
+}
+
+// newDijkstraV4OverlapBatch builds a batch whose top level references a V4
+// script, and spends from it or names it as a guard according to topPurpose.
+// A sub-transaction that runs the script names it as its guard.
+func newDijkstraV4OverlapBatch(
+	t *testing.T,
+	topPurpose lcommon.RedeemerTag,
+	topRuns bool,
+	subs []v4OverlapSub,
+) (*gdijkstra.DijkstraTransaction, *mockLedgerState) {
+	t.Helper()
+	v4Script := dijkstraReferenceOverlapScript(
+		t,
+		lang.LanguageVersionV4,
+	).(lcommon.PlutusV4Script)
+	datum, datumHash := referenceOverlapDatum(t)
+	state := newMockLedgerState()
+	state.networkId = uint(lcommon.AddressNetworkTestnet)
+	addInput := func(
+		seed byte, index uint32, output lcommon.TransactionOutput,
+	) shelley.ShelleyTransactionInput {
+		input := shelley.ShelleyTransactionInput{
+			TxId:        lcommon.Blake2b256Hash([]byte{seed}),
+			OutputIndex: index,
+		}
+		state.addUtxo(input, output)
+		return input
+	}
+	keyOutput := testAddressOutput{
+		testOutput: newTestOutput(10_000_000),
+		addr:       newTestKeyAddress(t),
+	}
+	guards := &gdijkstra.DijkstraGuards{
+		Credentials: []lcommon.Credential{{
+			CredType:   lcommon.CredentialTypeScriptHash,
+			Credential: v4Script.Hash(),
+		}},
+	}
+	witnesses := func(
+		tag lcommon.RedeemerTag,
+	) gdijkstra.DijkstraTransactionWitnessSet {
+		return gdijkstra.DijkstraTransactionWitnessSet{
+			WsRedeemers: gdijkstra.DijkstraRedeemers{
+				Redeemers: map[lcommon.RedeemerKey]lcommon.RedeemerValue{
+					{Tag: tag, Index: 0}: {Data: datum},
+				},
+			},
+		}
+	}
+
+	scriptRefInput := addInput(0x01, 0, testAddressScriptOutput{
+		testOutput: newTestOutput(10_000_000),
+		addr:       newTestKeyAddress(t),
+		scriptRef:  v4Script,
+	})
+	tx := &gdijkstra.DijkstraTransaction{
+		Body: gdijkstra.DijkstraTransactionBody{
+			TxReferenceInputs: cbor.NewSetType(
+				[]shelley.ShelleyTransactionInput{scriptRefInput}, false,
+			),
+		},
+	}
+	var topOutput lcommon.TransactionOutput = keyOutput
+	switch topPurpose {
+	case lcommon.RedeemerTagSpend:
+		topOutput = referenceOverlapScriptOutput{
+			testAddressScriptOutput: testAddressScriptOutput{
+				testOutput: newTestOutput(10_000_000),
+				addr:       newTestScriptAddress(t, v4Script),
+			},
+			datumHash: &datumHash,
+		}
+	case lcommon.RedeemerTagGuarding:
+		tx.Body.TxGuards = guards
+	}
+	tx.Body.TxInputs = conway.NewConwayTransactionInputSet(
+		[]shelley.ShelleyTransactionInput{addInput(0x02, 0, topOutput)},
+	)
+	if topRuns {
+		tx.WitnessSet = witnesses(topPurpose)
+	}
+
+	subTransactions := make([]gdijkstra.DijkstraSubTransaction, len(subs))
+	for index, sub := range subs {
+		input := addInput(0x03, uint32(index), keyOutput) // #nosec G115 -- test table index
+		subTransactions[index].Body.TxInputs = conway.NewConwayTransactionInputSet(
+			[]shelley.ShelleyTransactionInput{input},
+		)
+		if sub.overlaps {
+			subTransactions[index].Body.TxReferenceInputs = cbor.NewSetType(
+				[]shelley.ShelleyTransactionInput{input}, false,
+			)
+		}
+		if sub.runsV4 {
+			subTransactions[index].Body.TxGuards = guards
+			subTransactions[index].WitnessSet = witnesses(
+				lcommon.RedeemerTagGuarding,
+			)
+		}
+	}
+	tx.Body.TxSubTransactions = cbor.NewSetType(subTransactions, false)
+	return tx, state
+}
+
 type referenceOverlapScriptOutput struct {
 	testAddressScriptOutput
 	datumHash *lcommon.Blake2b256

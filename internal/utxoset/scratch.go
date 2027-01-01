@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/blinklabs-io/dingo/internal/diskspace"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 )
 
@@ -213,11 +214,11 @@ func (s *Set) reimportSpace() error {
 	if err := os.MkdirAll(ckptDir, 0o750); err != nil {
 		return fmt.Errorf("utxoset: create checkpoint directory: %w", err)
 	}
-	scratchFree, err := AvailableDiskBytes(filepath.Dir(s.scratchDir()))
+	scratchFree, err := diskspace.Available(filepath.Dir(s.scratchDir()))
 	if err != nil {
 		return nil //nolint:nilerr // an unreadable figure is not a reason to refuse
 	}
-	ckptFree, err := AvailableDiskBytes(ckptDir)
+	ckptFree, err := diskspace.Available(ckptDir)
 	if err != nil {
 		return nil //nolint:nilerr
 	}

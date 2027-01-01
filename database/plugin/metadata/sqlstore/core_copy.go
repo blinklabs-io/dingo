@@ -539,7 +539,7 @@ func (s *Store) copyConsensusTableWhole(
 	}
 	defer func() {
 		if err != nil {
-			err = errors.Join(err, tx.Rollback())
+			err = errors.Join(err, rollbackTx(tx))
 		}
 	}()
 	if _, err := tx.ExecContext(
@@ -743,7 +743,7 @@ func (s *Store) writeCopyBatch(
 		return err
 	}()
 	if writeErr != nil {
-		return errors.Join(writeErr, tx.Rollback())
+		return errors.Join(writeErr, rollbackTx(tx))
 	}
 	return tx.Commit()
 }

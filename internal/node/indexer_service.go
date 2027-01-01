@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"time"
 
 	"github.com/blinklabs-io/dingo"
 	"github.com/blinklabs-io/dingo/database"
@@ -33,8 +34,9 @@ import (
 // ledger database, the Backfill row writer over the IndexerDB, the ledger
 // fact deriver, and the genesis seed.
 type IndexerService struct {
-	writer *indexer.Writer
-	store  *indexerdb.Store
+	writer  *indexer.Writer
+	store   *indexerdb.Store
+	metrics *indexer.Metrics
 	// repair runs once before the writer starts, so it never races the
 	// writer's own block_nonce rows.
 	repair func(context.Context) error
@@ -88,27 +90,39 @@ func NewIndexerService(
 			"credentials", healed,
 		)
 	}
-	w, store, err := newIndexerWriter(
+	s, err := newIndexerService(
 		deps, indexer.NewDatabaseSource(deps.Consensus),
 		indexer.DefaultBatchBlocks,
 	)
 	if err != nil {
 		return nil, err
 	}
-	w.WithSparseBatches()
+	s.writer.WithSparseBatches()
+	s.repair = func(ctx context.Context) error {
+		tip, err := s.store.Tip(nil)
+		if err != nil {
+			return fmt.Errorf("read indexer tip: %w", err)
+		}
+		return repairByronBlockNonces(
+			ctx, deps.Consensus, deps.Indexer, tip, deps.Logger,
+		)
+	}
+	return s, nil
+}
+
+// newIndexerService assembles the service over src. Tests substitute a source
+// that wraps the database source and a small batch.
+func newIndexerService(
+	deps dingo.IndexerWriterDeps,
+	src indexer.ChainSource,
+	batchBlocks int,
+) (*IndexerService, error) {
+	w, store, metrics, err := newIndexerWriter(deps, src, batchBlocks)
+	if err != nil {
+		return nil, err
+	}
 	return &IndexerService{
-		writer: w,
-		store:  store,
-		repair: func(ctx context.Context) error {
-			tip, err := store.Tip(nil)
-			if err != nil {
-				return fmt.Errorf("read indexer tip: %w", err)
-			}
-			return repairByronBlockNonces(
-				ctx, deps.Consensus, deps.Indexer, tip, deps.Logger,
-			)
-		},
-		logger: deps.Logger,
+		writer: w, store: store, metrics: metrics, logger: deps.Logger,
 	}, nil
 }
 
@@ -118,12 +132,12 @@ func newIndexerWriter(
 	deps dingo.IndexerWriterDeps,
 	src indexer.ChainSource,
 	batchBlocks int,
-) (*indexer.Writer, *indexerdb.Store, error) {
+) (*indexer.Writer, *indexerdb.Store, *indexer.Metrics, error) {
 	store, err := indexerdb.NewStore(
 		deps.Indexer, deps.Indexer, deps.MaxReadyLagBlocks,
 	)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	deriver, err := indexer.NewDeriver(deps.Indexer, indexer.DeriveConfig{
 		Logger:                     deps.Logger,
@@ -136,11 +150,11 @@ func newIndexerWriter(
 		DelegatorInactivity:        deps.DelegatorInactivity,
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	metrics, err := indexer.NewMetrics(deps.PromRegistry, deps.SlotTime)
 	if err != nil {
-		return nil, nil, fmt.Errorf("register indexer metrics: %w", err)
+		return nil, nil, nil, fmt.Errorf("register indexer metrics: %w", err)
 	}
 	bf := NewBackfill(deps.Indexer, deps.NodeConfig, deps.Logger)
 	bf.SetDelegatorInactivityEnabled(deps.DelegatorInactivityEnabled)
@@ -163,7 +177,7 @@ func newIndexerWriter(
 		WithRollbackAncestorLost(metrics.NoRollbackAncestor).
 		WithFailureReport(metrics.RepeatedFailures).
 		WithFatal(deps.Fatal)
-	return w, store, nil
+	return w, store, metrics, nil
 }
 
 // Store returns the IndexerDB's tip and readiness store.
@@ -183,16 +197,18 @@ func (s *IndexerService) Start(ctx context.Context) error {
 	s.done = make(chan struct{})
 	go func() {
 		defer close(s.done)
-		// The repair can run for minutes on an older IndexerDB, and the
-		// writer observes the tips only once it starts.
-		if err := s.writer.ObserveTips(runCtx); err != nil &&
-			runCtx.Err() == nil && s.logger != nil {
-			s.logger.Warn(
-				"observing indexer tips failed",
-				"component", "indexer",
-				"error", err,
-			)
-		}
+		// The writer observes the tips only between batches, and not at all
+		// during the repair, which can run for minutes on an older IndexerDB.
+		// The observer ends with the writer, however the writer ends, and the
+		// lag is unknown from then on.
+		observeCtx, stopObserver := context.WithCancel(runCtx)
+		var observer sync.WaitGroup
+		observer.Go(func() { s.observeLag(observeCtx) })
+		defer func() {
+			stopObserver()
+			observer.Wait()
+			s.metrics.Unknown()
+		}()
 		// A failed repair leaves the Byron epochs short of blocks but is
 		// retried at the next start; it must not keep the writer from
 		// indexing new blocks.
@@ -214,6 +230,34 @@ func (s *IndexerService) Start(ctx context.Context) error {
 		}
 	}()
 	return nil
+}
+
+// lagObserveInterval is how often the lag gauges are refreshed independently
+// of the writer.
+const lagObserveInterval = time.Second
+
+// observeLag keeps the lag gauges current until ctx ends, whatever the writer
+// is doing.
+func (s *IndexerService) observeLag(ctx context.Context) {
+	ticker := time.NewTicker(lagObserveInterval)
+	defer ticker.Stop()
+	for {
+		if err := s.writer.ObserveTips(ctx); err != nil && ctx.Err() == nil {
+			s.metrics.Unknown()
+			if s.logger != nil {
+				s.logger.Debug(
+					"indexer lag is unknown",
+					"component", "indexer",
+					"error", err,
+				)
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
 }
 
 // RollbackTo implements dingo.IndexerWriter.

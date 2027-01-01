@@ -769,9 +769,9 @@ func (e *Engine) stakeRewardPrecomputeChunk(ctx context.Context,
 		return 0, err
 	}
 
-	var poolOutputs []*models.RewardPoolOutput
+	poolOutputBuffer := newRewardPoolOutputBuffer(len(chunkPools))
 	var accountOutputs []*models.RewardAccountOutput
-	for _, input := range chunkPools {
+	for i, input := range chunkPools {
 		var poolID rewards.PoolID
 		copy(poolID[:], input.PoolKeyHash)
 		pool, err := rewardPoolFromInput(
@@ -816,10 +816,10 @@ func (e *Engine) stakeRewardPrecomputeChunk(ctx context.Context,
 			)
 		}
 		poolReward.Undistributed = poolReward.PoolReward - res.Accounted
-		poolOutputs = append(poolOutputs, rewardPoolOutputs(
-			round.Epochs.Snapshot, round.CapturedSlot, round.BoundarySlot,
-			[]rewards.PoolReward{poolReward},
-		)...)
+		poolOutputBuffer.set(
+			i, round.Epochs.Snapshot, round.CapturedSlot,
+			round.BoundarySlot, poolReward,
+		)
 		accountOutputs = append(accountOutputs, rewardAccountOutputs(
 			round.Epochs.Snapshot, round.CapturedSlot, round.BoundarySlot,
 			append(res.Rewards, zeroLeaderRewards(
@@ -881,7 +881,7 @@ func (e *Engine) stakeRewardPrecomputeChunk(ctx context.Context,
 			*total -= amount
 		}
 	}
-	if err := ldb.SaveRewardPoolOutputs(poolOutputs, txn); err != nil {
+	if err := ldb.SaveRewardPoolOutputs(poolOutputBuffer.outputs, txn); err != nil {
 		return 0, fmt.Errorf("save reward pool output chunk: %w", err)
 	}
 	if err := ldb.SaveRewardAccountOutputs(
@@ -1064,20 +1064,39 @@ func writeRatFingerprint(h io.Writer, r *big.Rat) {
 	_, _ = io.WriteString(h, r.RatString()+";")
 }
 
-func writeTypesRatFingerprint(h io.Writer, r *types.Rat) {
-	if r == nil || r.Rat == nil {
-		_, _ = io.WriteString(h, "nil;")
-		return
-	}
-	writeRatFingerprint(h, r.Rat)
-}
-
 func writeOptionalUint64Fingerprint(h io.Writer, v *types.Uint64) {
 	if v == nil {
 		_, _ = io.WriteString(h, "nil;")
 		return
 	}
 	fmt.Fprintf(h, "%d;", uint64(*v))
+}
+
+func appendRewardFingerprintUint(dst []byte, value uint64) []byte {
+	dst = strconv.AppendUint(dst, value, 10)
+	return append(dst, ';')
+}
+
+func appendRewardFingerprintRat(dst []byte, r *big.Rat) []byte {
+	if r == nil {
+		return append(dst, "nil;"...)
+	}
+	num := r.Num()
+	if num.IsInt64() {
+		dst = strconv.AppendInt(dst, num.Int64(), 10)
+	} else {
+		dst = num.Append(dst, 10)
+	}
+	if !r.IsInt() {
+		dst = append(dst, '/')
+		denom := r.Denom()
+		if denom.IsInt64() {
+			dst = strconv.AppendInt(dst, denom.Int64(), 10)
+		} else {
+			dst = denom.Append(dst, 10)
+		}
+	}
+	return append(dst, ';')
 }
 
 // rewardPrecomputeInputFingerprint identifies every input Pass 1 and Pass 2
@@ -1111,16 +1130,29 @@ func (e *Engine) rewardPrecomputeInputFingerprint(
 		snap.Authoritative, snap.CalculationVersion,
 	)
 	writeOptionalUint64Fingerprint(h, snap.ExcludedActiveStake)
+	// A cursor persists this digest, so field order and separators must stay
+	// byte-identical.
+	buf := make([]byte, 0, 512)
 	for _, input := range round.PoolInputs {
-		fmt.Fprintf(
-			h, "pool;%x;%x;%d;%d;%d;%d;%d;%d;%d;%d;",
-			input.PoolKeyHash, input.RewardAccount,
-			input.RewardAccountCredentialTag, uint64(input.Pledge),
+		buf = append(buf[:0], "pool;"...)
+		buf = hex.AppendEncode(buf, input.PoolKeyHash)
+		buf = append(buf, ';')
+		buf = hex.AppendEncode(buf, input.RewardAccount)
+		buf = append(buf, ';')
+		for _, value := range [...]uint64{
+			uint64(input.RewardAccountCredentialTag), uint64(input.Pledge),
 			uint64(input.Cost), uint64(input.DelegatedStake),
 			uint64(input.OwnerStake), input.DelegatorCount,
 			input.CapturedSlot, input.BoundarySlot,
-		)
-		writeTypesRatFingerprint(h, input.Margin)
+		} {
+			buf = appendRewardFingerprintUint(buf, value)
+		}
+		if input.Margin == nil {
+			buf = append(buf, "nil;"...)
+		} else {
+			buf = appendRewardFingerprintRat(buf, input.Margin.Rat)
+		}
+		_, _ = h.Write(buf)
 	}
 	params := round.Params
 	for _, r := range []*big.Rat{
@@ -1145,7 +1177,10 @@ func (e *Engine) rewardPrecomputeInputFingerprint(
 	slices.Sort(pools)
 	fmt.Fprintf(h, "blocks;%d;", round.TotalBlocks)
 	for _, pool := range pools {
-		fmt.Fprintf(h, "%x=%d;", pool, round.BlockCounts[pool])
+		buf = hex.AppendEncode(buf[:0], []byte(pool))
+		buf = append(buf, '=')
+		buf = appendRewardFingerprintUint(buf, round.BlockCounts[pool])
+		_, _ = h.Write(buf)
 	}
 	fmt.Fprintf(
 		h, "prefilter;%d;%t;",
@@ -1161,19 +1196,44 @@ func RewardPoolOutputFingerprint(outputs []*models.RewardPoolOutput) string {
 		return bytes.Compare(a.PoolKeyHash, b.PoolKeyHash)
 	})
 	h := sha256.New()
+	buf := make([]byte, 0, 512)
 	for _, output := range sorted {
 		if output == nil {
 			continue
 		}
-		fmt.Fprintf(
-			h, "%x;%d;%d;%d;%d;%d;%d;%d;%d;%d;%d;",
-			output.PoolKeyHash, output.Epoch, uint64(output.OptimalReward),
+		buf = hex.AppendEncode(buf[:0], output.PoolKeyHash)
+		buf = append(buf, ';')
+		for _, value := range [...]uint64{
+			output.Epoch, uint64(output.OptimalReward),
 			uint64(output.TotalReward), uint64(output.LeaderReward),
 			uint64(output.MemberRewardTotal), uint64(output.OwnerStake),
 			uint64(output.Undistributed), uint64(output.Unspendable),
 			output.CapturedSlot, output.BoundarySlot,
-		)
-		writeTypesRatFingerprint(h, output.ApparentPerformance)
+		} {
+			buf = strconv.AppendUint(buf, value, 10)
+			buf = append(buf, ';')
+		}
+		if r := output.ApparentPerformance; r == nil || r.Rat == nil {
+			buf = append(buf, "nil;"...)
+		} else {
+			num := r.Num()
+			if num.IsInt64() {
+				buf = strconv.AppendInt(buf, num.Int64(), 10)
+			} else {
+				buf = num.Append(buf, 10)
+			}
+			if !r.IsInt() {
+				buf = append(buf, '/')
+				denom := r.Denom()
+				if denom.IsInt64() {
+					buf = strconv.AppendInt(buf, denom.Int64(), 10)
+				} else {
+					buf = denom.Append(buf, 10)
+				}
+			}
+			buf = append(buf, ';')
+		}
+		_, _ = h.Write(buf)
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }

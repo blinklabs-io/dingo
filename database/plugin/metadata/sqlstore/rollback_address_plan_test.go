@@ -64,7 +64,9 @@ SELECT 20002, id FROM address WHERE address = x'01'`)
 	}
 	require.NoError(t, s.refreshReadPool(context.Background()))
 	query := spentUtxosMissingAddressAfterSlotSQL("sqlite")
-	legacy := strings.ReplaceAll(query, "+utxo.id", "utxo.id")
+	legacy := strings.Replace(query, spentUtxosFromSQL("sqlite"),
+		"FROM utxo"+utxoSpentJoin, 1)
+	legacy = strings.ReplaceAll(legacy, "+s.utxo_id", "utxo.id")
 	require.Contains(t, explainQueryPlan(t, s, legacy, 100, 0, 128), "SEARCH utxo USING INTEGER PRIMARY KEY", "fixture must reproduce the retained-history scan")
 	plan := explainQueryPlan(t, s, query, 100, 0, 128)
 	require.Contains(t, plan, "idx_utxo_spend_slot (slot>?)")
@@ -91,5 +93,26 @@ func TestRollbackAddressLookupKeepsNonSQLiteQueryShape(t *testing.T) {
 		require.Contains(t, q, "ORDER BY utxo.id LIMIT ?")
 		require.NotContains(t, q, "+utxo.id")
 		require.NotContains(t, q, "INDEXED BY")
+		require.NotContains(t, q, "CROSS JOIN")
 	}
+}
+
+func TestRollbackDatumCarrierLookupUsesPayloadIndex(t *testing.T) {
+	t.Parallel()
+	s := newFilePlannerStatsStore(t, prometheus.NewRegistry())
+	query := carrierQueries["datum"][0].query
+	plan := explainQueryPlan(t, s, query, []byte{1})
+	require.Contains(t, plan, "idx_plutus_data_carrier (data=?)")
+	require.NotContains(t, plan, "SCAN p")
+	_, err := s.writeDB.Exec(`INSERT INTO "transaction"(id,hash) VALUES
+ (1,randomblob(32)),(2,randomblob(32)),(3,randomblob(32))`)
+	require.NoError(t, err)
+	_, err = s.writeDB.Exec(`INSERT INTO applied_transaction(tx_id,slot) VALUES(1,10),(2,20)`)
+	require.NoError(t, err)
+	_, err = s.writeDB.Exec(`INSERT INTO plutus_data(data,transaction_id) VALUES
+ (x'01',1),(x'01',1),(x'01',2),(x'01',3),(x'02',2)`)
+	require.NoError(t, err)
+	slots, err := carrierSlots(context.Background(), s.writeDB, query, []byte{1})
+	require.NoError(t, err)
+	require.ElementsMatch(t, []uint64{10, 20}, slots)
 }

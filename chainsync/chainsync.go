@@ -172,6 +172,12 @@ type TrackedClient struct {
 	// follow in slot order. A rollback to a point outside it leaves a single
 	// entry of unknown era and kind, and a rollback to the origin leaves none.
 	protocolHeaders []protocolHeader
+	// verifiedPoint is the newest point of the session's delivered chain that
+	// the caller found on the local chain. It outlives the point's eviction
+	// from protocolHeaders and is dropped when the session leaves it, or moves
+	// to a point protocolHeaders does not show to descend from it.
+	verifiedPoint    ocommon.Point
+	verifiedPointSet bool
 	// advertisedTip is the tip in the client's latest chainsync message,
 	// observers included. Whether it is stale changes as the wall clock
 	// advances, so it is judged each time a decision is made.
@@ -1101,7 +1107,73 @@ func (s *State) RecordClientProtocolPoint(
 		Hash: cloneBytes(point.Hash),
 	}
 	tc.protocolPointSet = true
+	// Judged against the history as it was before the rollback truncates it.
+	if tc.verifiedPointSet && !tc.keepsVerifiedPoint(point) {
+		tc.verifiedPoint = ocommon.Point{}
+		tc.verifiedPointSet = false
+	}
 	tc.rollBackProtocolHeaders(tc.protocolPoint)
+}
+
+// keepsVerifiedPoint reports whether the verified point is still on the
+// session's chain once the session moves to point: point is the verified point
+// itself, or a retained header above it. Every retained header above the
+// verified point descends from it, since a move to a point outside the history
+// replaces both.
+func (tc *TrackedClient) keepsVerifiedPoint(point ocommon.Point) bool {
+	if point.Slot == tc.verifiedPoint.Slot {
+		return bytes.Equal(point.Hash, tc.verifiedPoint.Hash)
+	}
+	return point.Slot > tc.verifiedPoint.Slot && tc.retainsHeader(point)
+}
+
+// retainsHeader reports whether point is in the retained delivered chain.
+func (tc *TrackedClient) retainsHeader(point ocommon.Point) bool {
+	return slices.ContainsFunc(tc.protocolHeaders, func(h protocolHeader) bool {
+		return h.parent.Slot == point.Slot && bytes.Equal(h.hash, point.Hash)
+	})
+}
+
+// RecordClientVerifiedPoint records that point, which session has delivered or
+// rolled back to, is on the local chain. An older point than the one already
+// recorded is ignored. The local chain can still withdraw the point, so a
+// reader has to check it there again.
+func (s *State) RecordClientVerifiedPoint(
+	connId ouroboros.ConnectionId,
+	session ClientSessionToken,
+	point ocommon.Point,
+) {
+	if len(point.Hash) == 0 {
+		return
+	}
+	s.clientConnIdMutex.Lock()
+	defer s.clientConnIdMutex.Unlock()
+	tc := s.trackedClients[connId]
+	if tc == nil || tc != session.client {
+		return
+	}
+	if tc.verifiedPointSet && point.Slot < tc.verifiedPoint.Slot {
+		return
+	}
+	tc.verifiedPoint = ocommon.NewPoint(point.Slot, cloneBytes(point.Hash))
+	tc.verifiedPointSet = true
+}
+
+// ClientVerifiedPoint returns the newest point on the chain delivered by
+// connId that was found on the local chain, and false when there is none.
+func (s *State) ClientVerifiedPoint(
+	connId ouroboros.ConnectionId,
+) (ocommon.Point, bool) {
+	s.clientConnIdMutex.RLock()
+	defer s.clientConnIdMutex.RUnlock()
+	tc := s.trackedClients[connId]
+	if tc == nil || !tc.verifiedPointSet {
+		return ocommon.Point{}, false
+	}
+	return ocommon.NewPoint(
+		tc.verifiedPoint.Slot,
+		cloneBytes(tc.verifiedPoint.Hash),
+	), true
 }
 
 // protocolHeader is one header of a session's delivered header chain, as
@@ -1222,6 +1294,32 @@ func (s *State) ClientProtocolChainContains(
 		}
 	}
 	return false
+}
+
+// ClientProtocolChainFrom returns the first point at or after slot on the
+// ordered protocol cursor delivered by connId, and false when it holds none.
+// The history is bounded and starts at the last intersection or rollback it
+// does not hold, so the peer may have earlier blocks at or after slot that are
+// no longer retained. The point is the peer's claim alone: whether another
+// block is its ancestor has to be read from a chain that holds both.
+func (s *State) ClientProtocolChainFrom(
+	connId ouroboros.ConnectionId,
+	slot uint64,
+) (ocommon.Point, bool) {
+	s.clientConnIdMutex.RLock()
+	defer s.clientConnIdMutex.RUnlock()
+	tc := s.trackedClients[connId]
+	if tc == nil {
+		return ocommon.Point{}, false
+	}
+	i := slices.IndexFunc(tc.protocolHeaders, func(h protocolHeader) bool {
+		return h.parent.Slot >= slot
+	})
+	if i < 0 {
+		return ocommon.Point{}, false
+	}
+	h := tc.protocolHeaders[i]
+	return ocommon.NewPoint(h.parent.Slot, cloneBytes(h.hash)), true
 }
 
 // ClientObserverHeaderGap reports whether this session skipped observer headers.
@@ -2439,6 +2537,7 @@ func (s *State) GetTrackedClient(
 	result.Tip.Point.Hash = cloneBytes(tc.Tip.Point.Hash)
 	result.deliveryWatermark.Hash = cloneBytes(tc.deliveryWatermark.Hash)
 	result.protocolPoint.Hash = cloneBytes(tc.protocolPoint.Hash)
+	result.verifiedPoint.Hash = cloneBytes(tc.verifiedPoint.Hash)
 	result.protocolHeaders = nil
 	return &result
 }
@@ -2455,6 +2554,7 @@ func (s *State) GetTrackedClients() []TrackedClient {
 		cpy.Tip.Point.Hash = cloneBytes(tc.Tip.Point.Hash)
 		cpy.deliveryWatermark.Hash = cloneBytes(tc.deliveryWatermark.Hash)
 		cpy.protocolPoint.Hash = cloneBytes(tc.protocolPoint.Hash)
+		cpy.verifiedPoint.Hash = cloneBytes(tc.verifiedPoint.Hash)
 		cpy.protocolHeaders = nil
 		result = append(result, cpy)
 	}

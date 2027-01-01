@@ -382,7 +382,10 @@
 #   GET /readyz                -> readiness. 200 only once the chain tip is
 #     within healthReadyGapSlots of the wall-clock slot and the database
 #     answers; for a block producer also only while the forger is running and
-#     its operational certificate is loaded and inside its KES window. 503
+#     its operational certificate is loaded and inside its KES window. In API
+#     storage mode, a node that does not produce blocks also needs an IndexerDB
+#     that can serve current data: within indexer.maxReadyLagBlocks of the
+#     ledger, on its chain, and with its indexes built. 503
 #     while syncing, bootstrapping, restoring, or when the tip has frozen. Use
 #     it for a Kubernetes readinessProbe or a load-balancer target check,
 #     where failing drains traffic instead of restarting the node.
@@ -753,10 +756,21 @@
 # IndexerDB writer last indexed.
 # indexer:
   # Blocks the IndexerDB may trail the ledger tip before current-state API
-  # endpoints report not ready.
+  # endpoints, and /readyz on a node that does not produce blocks, report not
+  # ready.
   # Can be overridden with DINGO_INDEXER_MAX_READY_LAG_BLOCKS
   # CLI: --indexer-max-ready-lag-blocks
   # maxReadyLagBlocks: 100
+
+# Off-chain metadata fetcher (API storage mode only). It downloads the
+# documents that pool, DRep and governance anchors point at, which contacts
+# hosts chosen by whoever registered the anchor.
+# offchainMetadata:
+  # Set false to run no fetcher. APIs still serve the documents already
+  # stored, and anchors never fetched have no content.
+  # Can be overridden with DINGO_OFFCHAIN_METADATA_ENABLED
+  # CLI: --offchain-metadata-enabled
+  # enabled: true
 
 # Optional CIP-26 off-chain token registry sync (API storage mode only).
 # When enabled, Dingo periodically pulls the community token registry and
