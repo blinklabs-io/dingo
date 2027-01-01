@@ -684,7 +684,8 @@ const (
 // API storage mode.
 type IndexerConfig struct {
 	// MaxReadyLagBlocks is how far behind the ledger tip the IndexerDB may be
-	// while current-state API endpoints still report ready.
+	// while current-state API endpoints, and /readyz on a node that does not
+	// produce blocks, still report ready.
 	MaxReadyLagBlocks uint64 `yaml:"maxReadyLagBlocks" envconfig:"DINGO_INDEXER_MAX_READY_LAG_BLOCKS"`
 }
 

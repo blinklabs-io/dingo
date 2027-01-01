@@ -322,6 +322,9 @@ Rollback brings the indexer's view back to the surviving lineage. Historical
 API reads use the IndexerDB, while consensus reads continue to use the
 LedgerDB. Query readiness and a pinned point must reflect the store that
 actually serves the query; a lagging indexer cannot claim a newer ledger view.
+Lag reporting does not depend on the writer making progress, and an API node
+that does not produce blocks is ready only while the IndexerDB can serve current
+data.
 
 Core mode keeps the data needed to validate, forge and serve the chain. API
 mode additionally maintains the IndexerDB. Archive retention and history
