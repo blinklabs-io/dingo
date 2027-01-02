@@ -902,7 +902,9 @@ memory is the smaller of physical memory and the cgroup memory limit (v2
 cgroups), bounded by what a 32-bit process can address. On other platforms, or
 when physical memory cannot be read, the API default is 256 MiB. A partial
 IndexerDB profile store, such as the `datum_index` one a core-mode node opens,
-is opened in API mode but keeps the fixed 256 MiB default.
+is opened in API mode but takes the core defaults above. A file-backed profile
+store also has a single read connection instead of one per database worker,
+unless `maxConnections` is set.
 
 Zero or unset selects the default; a value above 1048576 is refused. They are
 set through YAML or the generic plugin environment variables, such as

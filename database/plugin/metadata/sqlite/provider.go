@@ -34,17 +34,21 @@ type Config struct {
 	// disables it because the first run needs a full VACUUM, which holds the
 	// write pool and SQLite's database-wide writer lock for the whole rewrite.
 	VacuumIntervalSeconds uint64 `yaml:"vacuumIntervalSeconds"`
-	MaxConnections        int    `yaml:"maxConnections"`
+	// MaxConnections is the connection pool size. Zero selects the node's
+	// database worker count, or one read connection for a file-backed partial
+	// IndexerDB profile store.
+	MaxConnections int `yaml:"maxConnections"`
 	// WriteCacheSizeMb is the write connection's page cache in MiB. Zero
-	// selects 128 in core storage mode. In API storage mode it selects a
-	// sixteenth of the memory available to the process, from 256 to 2048,
-	// except that a partial IndexerDB profile store stays at 256.
+	// selects 128 in core storage mode and for a partial IndexerDB profile
+	// store. In API storage mode it selects a sixteenth of the memory
+	// available to the process, from 256 to 2048.
 	WriteCacheSizeMb uint64 `yaml:"writeCacheSizeMb"`
 	// ReadCacheSizeMb is each read connection's page cache in MiB. Zero
 	// selects 32.
 	ReadCacheSizeMb uint64 `yaml:"readCacheSizeMb"`
 	// MmapSizeMb is the memory map size in MiB for every connection. Zero
-	// selects 1024 in API storage mode and 256 otherwise.
+	// selects 1024 in API storage mode and 256 in core storage mode and for a
+	// partial IndexerDB profile store.
 	MmapSizeMb uint64 `yaml:"mmapSizeMb"`
 }
 

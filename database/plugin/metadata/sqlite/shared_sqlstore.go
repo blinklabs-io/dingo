@@ -225,7 +225,7 @@ const sqliteCommonPragmas = "&_pragma=busy_timeout(30000)" +
 // connection, while every connection's memory map shares the OS page cache.
 // The single write connection therefore gets the large page cache, and the
 // read pool relies on the shared map with a modest cache per connection, so
-// the total does not grow with maxConnections. An API store (the IndexerDB
+// the total does not grow with maxConnections. A full API store (the IndexerDB
 // when one is configured) takes the replay's writes during catch-up and the
 // API's reads, so it gets a larger write cache and map than a core store. Its
 // epoch-boundary write transactions spill into the WAL when the write cache is
@@ -270,13 +270,10 @@ func resolveSQLiteMemorySizes(
 		readCacheMb:  defaultReadCacheSizeMb,
 		mmapMb:       defaultCoreMmapSizeMb,
 	}
-	if storageMode == types.StorageModeAPI {
-		// A core node opens partial profile stores in API mode too, and
-		// may run on a small machine, so only the full store scales.
-		sizes.writeCacheMb = minAPIWriteCacheSizeMb
-		if profile == "" {
-			sizes.writeCacheMb = apiWriteCacheSizeMb(hostMemoryBytes)
-		}
+	// Only a core node opens a partial profile store, in API mode, so it
+	// keeps the core sizes.
+	if storageMode == types.StorageModeAPI && profile == "" {
+		sizes.writeCacheMb = apiWriteCacheSizeMb(hostMemoryBytes)
 		sizes.mmapMb = defaultAPIMmapSizeMb
 	}
 	for _, field := range []struct {
@@ -1054,8 +1051,14 @@ func openSQLStoreWithDialectProfile(
 		}
 		writeDB.SetMaxOpenConns(1)
 		writeDB.SetMaxIdleConns(1)
-		readDB.SetMaxOpenConns(maxConnections)
-		readDB.SetMaxIdleConns(maxConnections)
+		// A profile store belongs to a core node and no read of it needs a
+		// second connection while holding one, so it defaults to one.
+		readConnections := maxConnections
+		if profile != "" && config.MaxConnections == 0 {
+			readConnections = 1
+		}
+		readDB.SetMaxOpenConns(readConnections)
+		readDB.SetMaxIdleConns(readConnections)
 		memoryLogger := dependencies.Logger
 		if memoryLogger == nil {
 			memoryLogger = slog.Default()
