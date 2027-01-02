@@ -35,6 +35,7 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"sync/atomic"
 
@@ -170,7 +171,17 @@ func Open(dir string, options ...Option) (*Store, error) {
 	for _, o := range options {
 		o(s)
 	}
+	if limit := badgermem.MaxFileSize(strconv.IntSize); s.memTableSize > limit {
+		return nil, fmt.Errorf(
+			"badgerutxo: open %s: memTableSize %d exceeds this platform's maximum of %d",
+			dir, s.memTableSize, limit,
+		)
+	}
 	opts := badger.DefaultOptions(dir).WithLogger(nil)
+	opts.ValueLogFileSize = badgermem.DefaultFileSize(
+		strconv.IntSize,
+		opts.ValueLogFileSize,
+	)
 	if s.memTableSize > 0 {
 		opts = opts.WithMemTableSize(s.memTableSize)
 	}

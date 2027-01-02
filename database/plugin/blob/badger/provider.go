@@ -18,8 +18,10 @@ import (
 	"context"
 	"errors"
 	"math"
+	"strconv"
 	"time"
 
+	"github.com/blinklabs-io/dingo/database/internal/badgermem"
 	"github.com/blinklabs-io/dingo/database/plugin/blob"
 	hostplugin "github.com/blinklabs-io/dingo/plugin"
 )
@@ -50,7 +52,11 @@ type Config struct {
 
 func defaultConfig() Config {
 	return Config{
-		ValueLogFileSize: DefaultValueLogFileSize,
+		// #nosec G115 -- the default sizes are positive.
+		ValueLogFileSize: uint64(badgermem.DefaultFileSize(
+			strconv.IntSize,
+			DefaultValueLogFileSize,
+		)),
 		CompressionLevel: DefaultCompressionLevel,
 	}
 }
@@ -59,10 +65,12 @@ func resolvedMemTableSize(configured uint64, deps blob.ProviderDependencies) uin
 	if configured != 0 {
 		return configured
 	}
+	size := int64(DefaultMemTableSize)
 	if deps.StorageMode == "core" && deps.RunMode == "sync" {
-		return DefaultCoreSyncMemTableSize
+		size = DefaultCoreSyncMemTableSize
 	}
-	return DefaultMemTableSize
+	// #nosec G115 -- the default sizes are positive.
+	return uint64(badgermem.DefaultFileSize(strconv.IntSize, size))
 }
 
 // RegisterProvider registers the Badger blob provider with host.

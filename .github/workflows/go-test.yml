@@ -207,6 +207,18 @@ jobs:
         # and a constant that overflows a 32-bit int there breaks the tree too.
         if: steps.detect.outputs.run-ci == 'true'
         run: GOOS=linux GOARCH=386 go vet -tags dingo_extra_plugins ./...
+      - name: go-test-386-badger
+        # amd64 runners execute 386 binaries. Run only the tests that exercise
+        # the 32-bit address-space bounds: the other Badger tests open stores
+        # at Badger's own 64-bit defaults and cannot map them on 32-bit.
+        if: steps.detect.outputs.run-ci == 'true'
+        run: >-
+          GOOS=linux GOARCH=386 go test -timeout 10m
+          -run 'TestMaxFileSize|TestDefaultFileSize|TestDefaultStoreOpensOn32Bit|TestNewRejectsFileSizes|TestOpenAppliesTheMemTable|TestOpenKeepsBadgerDefaultSizes|TestOpenRejectsAMemTable|TestOpenBoundsTheValueLog|TestResolvedMemTableSize|TestOpenLowersDefaultValueLogOn32Bit'
+          ./database/internal/badgermem/
+          ./database/plugin/blob/badger/
+          ./database/ledgerdb/badgerutxo/
+          ./database/leiosdb/
       - name: sqlc-generation-drift
         if: steps.detect.outputs.run-ci == 'true'
         run: make sql-check
