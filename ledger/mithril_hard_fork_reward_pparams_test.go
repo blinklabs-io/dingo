@@ -246,6 +246,7 @@ func rewardParamsFor(
 	txn := db.Transaction(context.Background(), false)
 	require.NoError(t, txn.Do(func(txn *database.Txn) error {
 		_, params, err := ls.engine().RewardParameters(
+			t.Context(),
 			txn, performanceEpoch, calculationEpoch, pots,
 		)
 		if err != nil {

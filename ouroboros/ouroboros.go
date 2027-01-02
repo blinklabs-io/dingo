@@ -504,6 +504,8 @@ type Ouroboros struct {
 	// running: a second start would fail and drop the server cursor.
 	leiosNotifyStartedMu sync.Mutex
 	leiosNotifyStarted   map[ouroboros.ConnectionId]*ouroboros.Connection
+	// leiosV16Peers holds the version 16 peers that rejected a Leios request.
+	leiosV16Peers leiosV16Peers
 	// leiosVoteEnqueueCount counts votes queued for diffusion -- see
 	// LeiosVoteEnqueueCount's doc comment for why this, not a queue-depth
 	// check, is what tests must use.
@@ -1563,6 +1565,7 @@ func (o *Ouroboros) HandleConnClosedEvent(evt event.Event) {
 	o.forgetChainsyncServerSession(connId)
 	o.forgetLeiosPeerOfferStates()
 	o.forgetLeiosNotifyStarted(connId)
+	o.noteLeiosConnClosed(e)
 	o.chainsyncReintersectMu.Lock()
 	delete(o.chainsyncCursorEpochs, connId)
 	delete(o.chainsyncLostCursorReintersects, connId)

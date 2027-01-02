@@ -442,6 +442,10 @@ func (ls *LedgerState) handleEventChainsync(evt event.Event) {
 		return
 	}
 	if e.Rollback {
+		// A deferred rollback may be dropped later, but the peer's cursor
+		// has moved to its point either way, so what it sent past it is
+		// no longer replayable.
+		ls.withdrawPeerHeaders(e, &pending)
 		if ls.deferOpeningChainsyncRollback(e) {
 			return
 		}
@@ -2605,6 +2609,103 @@ func (ls *LedgerState) removePeerHeaderHistoryFrom(
 	}
 }
 
+// headerPastRollbackPoint reports whether a header at slot built on prevHash
+// belongs to the chain a peer left by rolling back to point. A header sharing
+// point's slot counts only when it builds on point, as the block after a Byron
+// epoch-boundary block does.
+func headerPastRollbackPoint(
+	slot uint64,
+	prevHash []byte,
+	point ocommon.Point,
+) bool {
+	if point.Slot == 0 && len(point.Hash) == 0 {
+		return true
+	}
+	if slot < point.Slot {
+		return false
+	}
+	return slot > point.Slot || bytes.Equal(prevHash, point.Hash)
+}
+
+// withdrawPeerHeaders drops the headers a peer's rollback to e.Point took off
+// its chain, from both the retained history and the events buffered for
+// replay. Every header held when the rollback arrives was sent before it, so
+// one past the point belongs to the chain the peer has left, and replaying it
+// after the local rollback would rebuild that chain. Whatever the peer still
+// holds past the point, it sends again. It runs wherever a rollback is
+// received, including paths that apply none: a no-op rollback and one deferred
+// to the peer's next header. The headers are reported withdrawn, not rejected.
+func (ls *LedgerState) withdrawPeerHeaders(
+	e ChainsyncEvent,
+	pending *pendingPublishes,
+) {
+	connKey := connIdKey(e.ConnectionId)
+	ls.withdrawPeerHeaderHistory(connKey, e.Point)
+	ls.bufferedHeaderMutex.Lock()
+	events := ls.bufferedHeaderEvents[connKey]
+	var kept, withdrawn []ChainsyncEvent
+	for _, buffered := range events {
+		var prevHash []byte
+		if buffered.BlockHeader != nil {
+			prevHash = buffered.BlockHeader.PrevHash().Bytes()
+		}
+		if headerPastRollbackPoint(buffered.Point.Slot, prevHash, e.Point) {
+			withdrawn = append(withdrawn, buffered)
+		} else {
+			kept = append(kept, buffered)
+		}
+	}
+	if len(withdrawn) > 0 {
+		if len(kept) == 0 {
+			delete(ls.bufferedHeaderEvents, connKey)
+		} else {
+			ls.bufferedHeaderEvents[connKey] = kept
+		}
+	}
+	ls.bufferedHeaderMutex.Unlock()
+	// The peer's cursor is already past these headers, so the ingress owner
+	// is told they are withdrawn: rejecting them would park a recovery that
+	// re-intersects a healthy peer, and invalidating their history would erase
+	// what a header rebuilt at the same point has recorded since.
+	for _, e := range withdrawn {
+		if e.PeerHeaderWithdrawn != nil {
+			pending.addAfterUnlock(e.PeerHeaderWithdrawn)
+		}
+	}
+}
+
+// withdrawPeerHeaderHistory drops the retained headers past a peer's rollback
+// point; see withdrawPeerHeaders.
+func (ls *LedgerState) withdrawPeerHeaderHistory(
+	historyKey string,
+	point ocommon.Point,
+) {
+	ls.peerHeaderHistoryMu.Lock()
+	defer ls.peerHeaderHistoryMu.Unlock()
+	history := ls.peerHeaderHistory[historyKey]
+	if history == nil {
+		return
+	}
+	history.order = slices.DeleteFunc(history.order, func(key string) bool {
+		record, ok := history.byHash[key]
+		if !ok {
+			return true
+		}
+		if !headerPastRollbackPoint(
+			record.event.Point.Slot, record.prevHash, point,
+		) {
+			return false
+		}
+		history.retainedBytes -= record.bytes
+		ls.peerHeaderHistoryBytes -= record.bytes
+		delete(history.byHash, key)
+		return true
+	})
+	if len(history.order) == 0 {
+		delete(ls.peerHeaderHistory, historyKey)
+	}
+}
+
 // peerHeaderHistorySnapshot returns a copy of historyKey's chain, or nil. A
 // reader that walks a chain across storage lookups works on the copy, so it
 // neither holds peerHeaderHistoryMu that long nor sees a concurrent removal
@@ -3928,6 +4029,7 @@ func (ls *LedgerState) handleEventChainsyncRollback(
 ) error {
 	connKey := connIdKey(e.ConnectionId)
 	ls.removePeerForkNoncePrefix(connKey)
+	ls.withdrawPeerHeaders(e, pending)
 
 	// Filter events from non-active connections when chain selection is enabled
 	if activeConnId, configured := ls.detectConnectionSwitch(pending); configured {

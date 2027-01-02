@@ -1436,12 +1436,14 @@ func (ls *LedgerState) verifyBlockHeaderStateWithAuthorization(
 	}
 	//nolint:contextcheck // the fork parameter forecast runs without a request context
 	if err := ls.verifyHeaderSizeLimits(
+		ctx,
 		block, epochId, epochCache, allowStateDefer, view,
 	); err != nil {
 		return err
 	}
 	//nolint:contextcheck // the overlay fallback forecasts parameters without a request context
 	if handled, err := ls.verifyGenesisDelegateHeaderWithEpochCache(
+		ctx,
 		block,
 		allowStateDefer,
 		epochCache,
@@ -1576,6 +1578,7 @@ func (ls *LedgerState) poolAbsentFromPopulatedSnapshot(
 // to parameters the selected chain enacted after the fork diverged. Byron
 // sizes are checked on the full block.
 func (ls *LedgerState) verifyHeaderSizeLimits(
+	ctx context.Context,
 	block ledger.Block,
 	epochId uint64,
 	epochCache []models.Epoch,
@@ -1592,10 +1595,11 @@ func (ls *LedgerState) verifyHeaderSizeLimits(
 		// cannot select another epoch's limits.
 		if epoch, ok := epochByIDInCache(epochCache, epochId); ok {
 			pparams = ls.genesisOverlayProtocolParamsForBlockInEpoch(
+				ctx,
 				block, epoch,
 			)
 		} else {
-			pparams = ls.genesisOverlayProtocolParamsForBlock(block)
+			pparams = ls.genesisOverlayProtocolParamsForBlock(ctx, block)
 		}
 	}
 	limits, ok := protocolBlockLimits(pparams)
@@ -1648,6 +1652,7 @@ func hasBlockSizeLimits(pparams lcommon.ProtocolParameters) bool {
 }
 
 func (ls *LedgerState) verifyGenesisDelegateHeaderWithEpochCache(
+	ctx context.Context,
 	block ledger.Block,
 	allowStateDefer bool,
 	epochCache []models.Epoch,
@@ -1669,7 +1674,7 @@ func (ls *LedgerState) verifyGenesisDelegateHeaderWithEpochCache(
 	// target epoch's parameters. Stale parameters can otherwise classify a
 	// future slot as having no overlay.
 	if allowStateDefer && ls.ledgerTipBehindSlot(block.SlotNumber()) &&
-		!ls.hasAuthoritativeGenesisOverlayState(block, epochCache) {
+		!ls.hasAuthoritativeGenesisOverlayState(ctx, block, epochCache) {
 		return true, fmt.Errorf(
 			"%w: genesis overlay state for slot %d is not yet authoritative",
 			errHeaderVerificationDeferred,
@@ -1677,6 +1682,7 @@ func (ls *LedgerState) verifyGenesisDelegateHeaderWithEpochCache(
 		)
 	}
 	genesisDeleg, status, err := ls.genesisOverlayDelegationForBlockWithEpochCache(
+		ctx,
 		block,
 		shelleyGenesis,
 		epochCache,
@@ -1738,6 +1744,7 @@ func (ls *LedgerState) verifyGenesisDelegateHeaderWithEpochCache(
 }
 
 func (ls *LedgerState) hasAuthoritativeGenesisOverlayState(
+	ctx context.Context,
 	block ledger.Block,
 	epochCache []models.Epoch,
 ) bool {
@@ -1770,7 +1777,7 @@ func (ls *LedgerState) hasAuthoritativeGenesisOverlayState(
 	return (sameEpoch || nextSameEraEpoch) &&
 		blockEpoch.EpochId >= consensus.currentEpoch.EpochId &&
 		paramsEra == consensus.currentEpoch.EraId &&
-		ls.genesisOverlayProtocolParamsForBlock(block) != nil
+		ls.genesisOverlayProtocolParamsForBlock(ctx, block) != nil
 }
 
 func (ls *LedgerState) isDirectChildOfAppliedTip(block ledger.Block) bool {
@@ -1785,11 +1792,12 @@ func (ls *LedgerState) isDirectChildOfAppliedTip(block ledger.Block) bool {
 // may describe the successor era while the block's leader was selected under
 // the predecessor-era parameters.
 func (ls *LedgerState) genesisOverlayDelegationForBlockWithEpochCache(
+	ctx context.Context,
 	block ledger.Block,
 	shelleyGenesis *shelley.ShelleyGenesis,
 	epochCache []models.Epoch,
 ) (genesisDelegation, genesisOverlaySlotStatus, error) {
-	pparams := ls.genesisOverlayProtocolParamsForBlock(block)
+	pparams := ls.genesisOverlayProtocolParamsForBlock(ctx, block)
 	if pparams == nil {
 		// Unresolvable overlay parameters are a local state gap, not a peer
 		// fault: the snapshot's current pparams, the persisted pparams row
@@ -2354,19 +2362,22 @@ func activeSlotCoeffInverse(activeSlotsCoeff *big.Rat) uint64 {
 // a still-active genesis overlay and incorrectly send the genesis delegate
 // through the registered-pool lookup.
 func (ls *LedgerState) genesisOverlayProtocolParamsForBlock(
+	ctx context.Context,
 	block ledger.Block,
 ) lcommon.ProtocolParameters {
 	epoch, err := ls.headerEpochForSlot(block.SlotNumber())
 	if err != nil {
+		//nolint:contextcheck // ProtocolParamsForSlot has no context parameter
 		return ls.ProtocolParamsForSlot(block.SlotNumber())
 	}
-	return ls.genesisOverlayProtocolParamsForBlockInEpoch(block, epoch)
+	return ls.genesisOverlayProtocolParamsForBlockInEpoch(ctx, block, epoch)
 }
 
 // genesisOverlayProtocolParamsForBlockInEpoch is
 // genesisOverlayProtocolParamsForBlock for a block whose epoch the caller has
 // already resolved from its own captured epoch cache.
 func (ls *LedgerState) genesisOverlayProtocolParamsForBlockInEpoch(
+	ctx context.Context,
 	block ledger.Block,
 	epoch models.Epoch,
 ) lcommon.ProtocolParameters {
@@ -2385,13 +2396,16 @@ func (ls *LedgerState) genesisOverlayProtocolParamsForBlockInEpoch(
 	}
 	if paramsEpoch > snapshot.currentEpoch.EpochId {
 		return ls.genesisOverlayProtocolParamsForFutureEpoch(
+			ctx,
 			snapshot, slot, paramsEpoch, paramsEraID,
 		)
 	}
 	if ls.db != nil {
 		era, ok := ls.eraById(paramsEraID)
 		if ok && era != nil && era.DecodePParamsFunc != nil {
+			// A failed load falls back to a forecast; cancellation must not.
 			if pparams, pparamsErr := ls.loadPersistedProtocolParameters(
+				context.WithoutCancel(ctx),
 				paramsEpoch,
 				*era,
 				nil,
@@ -2400,6 +2414,7 @@ func (ls *LedgerState) genesisOverlayProtocolParamsForBlockInEpoch(
 			}
 		}
 	}
+	//nolint:contextcheck // ProtocolParamsForSlot has no context parameter
 	return ls.ProtocolParamsForSlot(slot)
 }
 
@@ -2411,6 +2426,7 @@ func (ls *LedgerState) genesisOverlayProtocolParamsForBlockInEpoch(
 // it misclassified Preview's first epoch-2 slots under epoch 0's d=1. Use a row
 // persisted for exactly this epoch when one exists, otherwise forecast.
 func (ls *LedgerState) genesisOverlayProtocolParamsForFutureEpoch(
+	ctx context.Context,
 	snapshot *consensusSnapshot,
 	slot uint64,
 	paramsEpoch uint64,
@@ -2422,7 +2438,9 @@ func (ls *LedgerState) genesisOverlayProtocolParamsForFutureEpoch(
 			rows, err := ls.ledgerDB().
 				GetPParamsRows(paramsEpoch, paramsEraID, nil)
 			if err == nil && len(rows) > 0 && rows[0].Epoch == paramsEpoch {
+				// A failed load falls back to a forecast; cancellation must not.
 				if pparams, pparamsErr := ls.loadPersistedProtocolParameters(
+					context.WithoutCancel(ctx),
 					paramsEpoch,
 					*era,
 					nil,
@@ -2460,6 +2478,7 @@ func (ls *LedgerState) genesisOverlayProtocolParamsForFutureEpoch(
 		}
 		return snapshot.currentPParams
 	}
+	//nolint:contextcheck // ProtocolParamsForSlot has no context parameter
 	return ls.ProtocolParamsForSlot(slot)
 }
 

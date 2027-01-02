@@ -3215,7 +3215,7 @@ func (ls *LedgerState) Start(ctx context.Context) error {
 	}
 	ls.checkpointWrittenForEpoch = false
 	// Load current protocol parameters from DB
-	if err := ls.loadPParams(); err != nil {
+	if err := ls.loadPParams(ctx); err != nil {
 		return fmt.Errorf("failed to load pparams: %w", err)
 	}
 	ls.loadSyntheticV2CostModel()
@@ -5198,7 +5198,10 @@ func (ls *LedgerState) rollbackWithBlocksAndIntentOptions(
 	// and computing them here with the stale pre-rollback era would
 	// produce non-nil pparams that overwrite the intentional nil.
 	if eraResolved || newEpochs == nil {
+		// The truncation is already committed, so a cancelled caller must not
+		// abort this reload.
 		pp, prevPP, ppErr := ls.computePParams(
+			context.WithoutCancel(ctx),
 			newCurrentEpoch,
 			newCurrentEra,
 			newEpochs,
@@ -11391,8 +11394,9 @@ func fragmentDensity(
 // loadPParams reads currentEpoch, currentEra, and epochCache and writes
 // currentPParams and prevEraPParams without holding a lock. This is safe
 // because it is only called from Start() during single-threaded initialization.
-func (ls *LedgerState) loadPParams() error {
+func (ls *LedgerState) loadPParams(ctx context.Context) error {
 	pp, prevPP, err := ls.computePParams(
+		ctx,
 		ls.currentEpoch,
 		ls.currentEra,
 		ls.epochCache,
@@ -12077,6 +12081,7 @@ func (ls *LedgerState) evaluateHardForkInitiationStability(
 // callers to compute pparams into local variables and then apply
 // them atomically under a lock.
 func (ls *LedgerState) computePParams(
+	ctx context.Context,
 	epoch models.Epoch,
 	era eras.EraDesc,
 	epochCache []models.Epoch,
@@ -12085,10 +12090,11 @@ func (ls *LedgerState) computePParams(
 	lcommon.ProtocolParameters,
 	error,
 ) {
-	return ls.computePParamsIn(epoch, era, epochCache, nil)
+	return ls.computePParamsIn(ctx, epoch, era, epochCache, nil)
 }
 
 func (ls *LedgerState) computePParamsIn(
+	ctx context.Context,
 	epoch models.Epoch,
 	era eras.EraDesc,
 	epochCache []models.Epoch,
@@ -12105,6 +12111,7 @@ func (ls *LedgerState) computePParamsIn(
 	if era.DecodePParamsFunc != nil {
 		var err error
 		pparams, err = ls.loadPersistedProtocolParameters(
+			ctx,
 			epoch.EpochId,
 			era,
 			txn,
@@ -12142,6 +12149,7 @@ func (ls *LedgerState) computePParamsIn(
 			if prevEra != nil &&
 				prevEra.DecodePParamsFunc != nil {
 				prevPP, prevErr := ls.loadPersistedProtocolParameters(
+					ctx,
 					ep.EpochId,
 					*prevEra,
 					txn,
@@ -12172,11 +12180,12 @@ func (ls *LedgerState) computePParamsIn(
 // Dijkstra's genesis-only stake thresholds, which are intentionally absent
 // from the on-chain protocol-parameter CBOR representation.
 func (ls *LedgerState) loadPersistedProtocolParameters(
+	ctx context.Context,
 	epoch uint64,
 	era eras.EraDesc,
 	txn ledgerdb.Txn,
 ) (lcommon.ProtocolParameters, error) {
-	return ls.engine().LoadPersistedProtocolParameters(epoch, era, txn)
+	return ls.engine().LoadPersistedProtocolParameters(ctx, epoch, era, txn)
 }
 
 // computeGenesisProtocolParameters bootstraps protocol parameters

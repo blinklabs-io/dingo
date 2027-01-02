@@ -315,7 +315,10 @@ func TestForkCandidateDefersUntilLedgerAppliesAncestor(t *testing.T) {
 	}
 	// The pipeline validates blocks it applies against the live parameters.
 	fixture.ls.currentPParams, _, err = fixture.ls.computePParams(
-		fixture.ls.currentEpoch, fixture.ls.currentEra, fixture.ls.epochCache,
+		t.Context(),
+		fixture.ls.currentEpoch,
+		fixture.ls.currentEra,
+		fixture.ls.epochCache,
 	)
 	require.NoError(t, err)
 	fixture.ls.publishSnapshotsLocked()

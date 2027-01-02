@@ -741,6 +741,7 @@ func (ls *LedgerState) validateForkCandidate(
 		}
 		currentEra := *currentEraPtr
 		pparams, prevPParams, err := ls.computePParamsIn(
+			ctx,
 			currentEpoch, currentEra, epochs, txn,
 		)
 		if err != nil {
