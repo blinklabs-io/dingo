@@ -964,16 +964,16 @@ func dedupeStakeInputs(inputs []StakeInput) []StakeInput {
 		}
 		return !a.Registered && b.Registered
 	})
-	seen := make(map[string]int, len(canonical))
-	result := make([]StakeInput, 0, len(canonical))
+	result := canonical[:0]
 	for _, input := range canonical {
-		key := string([]byte{input.CredentialTag}) + string(input.StakingKey)
-		if idx, ok := seen[key]; ok {
-			result[idx] = input
+		if len(result) > 0 &&
+			result[len(result)-1].CredentialTag == input.CredentialTag &&
+			bytes.Equal(result[len(result)-1].StakingKey, input.StakingKey) {
+			result[len(result)-1] = input
 			continue
 		}
-		seen[key] = len(result)
 		result = append(result, input)
 	}
+	clear(canonical[len(result):])
 	return result
 }
