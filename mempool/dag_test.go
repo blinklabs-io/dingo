@@ -796,3 +796,24 @@ func TestMempoolProviderConfigWiresConsumerCacheBytes(t *testing.T) {
 
 	require.NoError(t, host.Stop(context.Background()))
 }
+
+func TestTransactionDAGAllocatesEdgeMapsOnlyForDependencies(t *testing.T) {
+	t.Parallel()
+	graph := newTransactionDAG()
+	graph.add(graphTx("independent", []string{"base:0"}, "independent:0"))
+	independent := graph.nodes["independent"]
+	require.NotNil(t, independent)
+	assert.Nil(t, independent.parents)
+	assert.Nil(t, independent.children)
+
+	graph.add(graphTx("parent", []string{"base:1"}, "parent:0"))
+	graph.add(graphTx("child", []string{"parent:0"}, "child:0"))
+	parent := graph.nodes["parent"]
+	child := graph.nodes["child"]
+	require.NotNil(t, parent)
+	require.NotNil(t, child)
+	assert.Equal(t, map[string]struct{}{"child": {}}, parent.children)
+	assert.Nil(t, parent.parents)
+	assert.Equal(t, map[string]struct{}{"parent": {}}, child.parents)
+	assert.Nil(t, child.children)
+}

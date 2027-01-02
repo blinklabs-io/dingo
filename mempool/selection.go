@@ -108,11 +108,22 @@ func newFeeDensityMetadata(tx gledger.Transaction) *feeDensityMetadata {
 	if fee := tx.Fee(); fee != nil && fee.Sign() > 0 {
 		ret.fee.Set(fee)
 	}
-	for _, produced := range tx.Produced() {
+	produced := tx.Produced()
+	if len(produced) > 0 {
+		ret.produced = make([]utxoref.Key, 0, len(produced))
+	}
+	for _, produced := range produced {
 		ret.produced = append(ret.produced, utxoref.ForInput(produced.Id))
 	}
-	for _, inputs := range [][]lcommon.TransactionInput{
-		tx.Inputs(), tx.ReferenceInputs(), tx.Collateral(),
+	inputs := tx.Inputs()
+	references := tx.ReferenceInputs()
+	collateral := tx.Collateral()
+	dependsCount := len(inputs) + len(references) + len(collateral)
+	if dependsCount > 0 {
+		ret.depends = make([]utxoref.Key, 0, dependsCount)
+	}
+	for _, inputs := range [3][]lcommon.TransactionInput{
+		inputs, references, collateral,
 	} {
 		for _, input := range inputs {
 			ret.depends = append(ret.depends, utxoref.ForInput(input))
@@ -129,7 +140,15 @@ func orderByFeeDensity(
 		return txs, nil
 	}
 	candidates := make([]feeDensityCandidate, len(txs))
-	producer := make(map[utxoref.Key]int)
+	producerCount := 0
+	if useMetadata {
+		for _, tx := range txs {
+			if tx.selection != nil {
+				producerCount += len(tx.selection.produced)
+			}
+		}
+	}
+	producer := make(map[utxoref.Key]int, producerCount)
 	decoded := make([]gledger.Transaction, len(txs))
 	for i, tx := range txs {
 		var fee *big.Int
@@ -197,7 +216,10 @@ func orderByFeeDensity(
 		}
 	}
 
-	ready := &feeDensityHeap{candidates: candidates}
+	ready := &feeDensityHeap{
+		candidates: candidates,
+		items:      make([]int, 0, len(txs)),
+	}
 	for i := range txs {
 		if pendingParents[i] == 0 {
 			heap.Push(ready, i)

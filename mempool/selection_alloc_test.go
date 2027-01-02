@@ -41,3 +41,14 @@ func TestAdmittedFeeDensitySelectionAllocationBound(t *testing.T) {
 	runtime.KeepAlive(ordered)
 	require.LessOrEqual(t, allocs, float64(count))
 }
+
+// Not t.Parallel: AllocsPerRun measures process-wide allocations.
+func TestAdmittedFeeDensitySelectionProducerCapacity(t *testing.T) {
+	txs := syntheticSelectionMetadata(1000, false)
+	var ordered []MempoolTransaction
+	allocs := testing.AllocsPerRun(100, func() {
+		ordered, _ = orderByFeeDensity(txs, true, true)
+	})
+	runtime.KeepAlive(ordered)
+	require.LessOrEqual(t, allocs, 1510.0)
+}
