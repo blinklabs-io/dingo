@@ -24,10 +24,15 @@ var dedupeBenchmarkSink []StakeInput
 // Not t.Parallel: AllocsPerRun measures process-wide allocation counters.
 func TestDedupeStakeInputsAllocationBound(t *testing.T) {
 	inputs := make([]StakeInput, 100)
+	wantStake := make(map[uint32]uint64, 80)
 	for i := range inputs {
 		key := make([]byte, 28)
-		binary.BigEndian.PutUint32(key[24:], uint32((i*79)%len(inputs)))
-		inputs[i] = StakeInput{StakingKey: key, PoolKeyHash: key}
+		keyID := uint32((i * 79) % 80)
+		binary.BigEndian.PutUint32(key[24:], keyID)
+		inputs[i] = StakeInput{
+			StakingKey: key, PoolKeyHash: key, Stake: uint64(i + 1),
+		}
+		wantStake[keyID] = uint64(i + 1)
 	}
 	allocs := testing.AllocsPerRun(10, func() {
 		dedupeBenchmarkSink = dedupeStakeInputs(inputs)
@@ -39,13 +44,22 @@ func TestDedupeStakeInputsAllocationBound(t *testing.T) {
 			len(inputs),
 		)
 	}
+	if len(dedupeBenchmarkSink) != len(wantStake) {
+		t.Fatalf("got %d unique credentials, want %d", len(dedupeBenchmarkSink), len(wantStake))
+	}
+	for _, input := range dedupeBenchmarkSink {
+		keyID := binary.BigEndian.Uint32(input.StakingKey[24:])
+		if input.Stake != wantStake[keyID] {
+			t.Fatalf("credential %d: got stake %d, want %d", keyID, input.Stake, wantStake[keyID])
+		}
+	}
 }
 
 func BenchmarkDedupeStakeInputs100000(b *testing.B) {
 	inputs := make([]StakeInput, 100000)
 	for i := range inputs {
 		key := make([]byte, 28)
-		binary.BigEndian.PutUint32(key[24:], uint32((i*7919)%len(inputs)))
+		binary.BigEndian.PutUint32(key[24:], uint32((i*7919)%80000))
 		inputs[i] = StakeInput{
 			StakingKey:  key,
 			PoolKeyHash: key,
