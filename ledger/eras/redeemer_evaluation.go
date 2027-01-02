@@ -49,8 +49,8 @@ func (e RedeemerInputNotScriptLockedError) Error() string {
 
 // keyLockedSpendError reports a spending purpose whose input is not locked
 // by a script. Its ScriptHash is then the payment key hash, which no script
-// matches, and cardano-ledger reports the redeemer's input rather than a
-// missing script.
+// matches; cardano-ledger needs no script for such an input, so the redeemer
+// is not a missing script but one pointing at nothing the transaction needs.
 func keyLockedSpendError(purpose script.ScriptPurpose) error {
 	spend, ok := purpose.(script.ScriptPurposeSpending)
 	if !ok || spend.Input.Output == nil {

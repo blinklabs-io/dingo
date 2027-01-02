@@ -372,7 +372,9 @@ func (t *txSubmission) evaluateTransaction(
 	supplied := t.withPendingOutputs(tx, additional)
 	units, err := t.evaluate(ctx, tx, supplied)
 	if err != nil {
-		if fault := evaluationError(tx, err); fault != nil {
+		if fault := evaluationError(
+			tx, err, t.suppliedResolver(ctx, supplied),
+		); fault != nil {
 			return nil, fault
 		}
 		// Only scripts read resolved inputs, so a transaction without
@@ -467,9 +469,31 @@ func (t *txSubmission) withPendingOutputs(
 	return ret
 }
 
+// suppliedResolver looks an input up among the outputs supplied for
+// evaluation and then where resolver looks.
+func (t *txSubmission) suppliedResolver(
+	ctx context.Context,
+	supplied []lcommon.Utxo,
+) func(lcommon.TransactionInput) (lcommon.TransactionOutput, bool) {
+	fallback := t.resolver(ctx)
+	return func(input lcommon.TransactionInput) (lcommon.TransactionOutput, bool) {
+		for _, utxo := range supplied {
+			if utxo.Id.String() == input.String() {
+				return utxo.Output, true
+			}
+		}
+		return fallback(input)
+	}
+}
+
 // evaluationError encodes a failed evaluation as Ogmios does. It returns nil
-// for unresolved inputs in a transaction that has no redeemers.
-func evaluationError(tx lcommon.Transaction, err error) *rpcError {
+// for unresolved inputs in a transaction that has no redeemers. resolve looks
+// up the outputs evaluation could see.
+func evaluationError(
+	tx lcommon.Transaction,
+	err error,
+	resolve func(lcommon.TransactionInput) (lcommon.TransactionOutput, bool),
+) *rpcError {
 	if errors.Is(err, context.Canceled) ||
 		errors.Is(err, context.DeadlineExceeded) ||
 		errors.Is(err, ledger.ErrEvaluationBusy) ||
@@ -488,7 +512,7 @@ func evaluationError(tx lcommon.Transaction, err error) *rpcError {
 		return unsupportedEra(mismatch.OtherEra.Name)
 	}
 	if missing := unresolvedInputs(err); len(missing) > 0 {
-		return unknownInputsFailure(tx, missing)
+		return unknownInputsFailure(tx, missing, resolve)
 	}
 	return cannotCreateEvaluationContext(err.Error())
 }
@@ -532,12 +556,16 @@ func unresolvedInput(err error) (lcommon.TransactionInput, bool) {
 }
 
 // unknownInputsFailure reports inputs evaluation could not resolve the way
-// cardano-ledger's evaluator does: a spending redeemer whose own input is
-// missing names it, and every other redeemer fails to build its context.
-// A transaction without redeemers has nothing to evaluate and succeeds.
+// cardano-ledger's evaluator does. It finds a redeemer's script among the
+// scripts the transaction needs, which hold only spent inputs it resolves to
+// a script address, so a spending redeemer on any other input is extraneous;
+// every other redeemer has its script and fails to build its context. The
+// evaluator never reports an unknown input itself. A transaction without
+// redeemers has nothing to evaluate and succeeds.
 func unknownInputsFailure(
 	tx lcommon.Transaction,
 	missing []lcommon.TransactionInput,
+	resolve func(lcommon.TransactionInput) (lcommon.TransactionOutput, bool),
 ) *rpcError {
 	var keys []lcommon.RedeemerKey
 	if witnesses := tx.Witnesses(); witnesses != nil &&
@@ -550,33 +578,16 @@ func unknownInputsFailure(
 		return nil
 	}
 	slices.SortFunc(keys, compareRedeemerKeys)
-	missingSet := make(map[string]struct{}, len(missing))
-	for _, input := range missing {
-		missingSet[input.String()] = struct{}{}
-	}
 	inputs := sortedInputs(tx.Inputs())
 	reason := "Unknown transaction input (missing from UTxO set): " +
 		missing[0].String()
 	items := make([]any, 0, len(keys))
 	for _, key := range keys {
-		var failure *rpcError
+		failure := cannotCreateEvaluationContext(reason)
 		if key.Tag == lcommon.RedeemerTagSpend &&
-			uint64(key.Index) < uint64(len(inputs)) {
-			input := inputs[key.Index]
-			if _, ok := missingSet[input.String()]; ok {
-				failure = &rpcError{
-					Code:    3117,
-					Message: submitFailureMessages[3117],
-					Data: map[string]any{
-						"unknownOutputReferences": encodeOutputReferences(
-							[]lcommon.TransactionInput{input},
-						),
-					},
-				}
-			}
-		}
-		if failure == nil {
-			failure = cannotCreateEvaluationContext(reason)
+			(uint64(key.Index) >= uint64(len(inputs)) ||
+				!scriptLocked(inputs[key.Index], resolve)) {
+			failure = extraneousRedeemer(key)
 		}
 		items = append(items, map[string]any{
 			"validator": redeemerPointer(key),
@@ -588,6 +599,20 @@ func unknownInputsFailure(
 		Message: messageScriptExecutionFailure,
 		Data:    items,
 	}
+}
+
+// scriptLocked reports whether input resolves to an output at a script
+// address.
+func scriptLocked(
+	input lcommon.TransactionInput,
+	resolve func(lcommon.TransactionInput) (lcommon.TransactionOutput, bool),
+) bool {
+	output, ok := resolve(input)
+	if !ok || output == nil {
+		return false
+	}
+	_, ok = output.Address().PayloadPayload().(lcommon.AddressPayloadScriptHash)
+	return ok
 }
 
 func eraName(era uint) string {

@@ -43,7 +43,6 @@ const (
 	codeScriptExecutionFailure        = 3010
 	codeMissingScript                 = 3011
 	codeValidationFailure             = 3012
-	codeUnsuitableOutputReference     = 3013
 )
 
 const (
@@ -66,14 +65,6 @@ const (
 		"a positive outcome. The field 'data.validationError' informs about " +
 		"the nature of the error, and 'data.traces' lists all the execution " +
 		"traces collected during the script execution."
-	messageUnsuitableOutputReference = "A redeemer points to an input " +
-		"that isn't locked by a Plutus script. Double-check your redeemer " +
-		"pointers and note that, inputs are ordered lexicographically by " +
-		"the ledger (using their transaction id and output index). This " +
-		"order may differ from the one you originally defined in your " +
-		"transaction and may be the cause of misalignment of your redeemer " +
-		"pointers. The field 'data.unsuitableOutputReference' indicates " +
-		"which input was wrongly targeted by a redeemer."
 	messageUnsupportedEra = "Couldn't evaluate the transaction in the " +
 		"current network era, probably because the transaction is in a " +
 		"more recent era. There are two plausible explanations: either you " +
@@ -156,6 +147,18 @@ func scriptExecutionFailure(e *eras.RedeemerEvaluationError) *rpcError {
 	}
 }
 
+// extraneousRedeemer reports a redeemer that points to no script the
+// transaction needs.
+func extraneousRedeemer(key lcommon.RedeemerKey) *rpcError {
+	return &rpcError{
+		Code:    3110,
+		Message: submitFailureMessages[3110],
+		Data: map[string]any{
+			"extraneousRedeemers": []any{redeemerPointer(key)},
+		},
+	}
+}
+
 func redeemerFailure(f eras.RedeemerFailure) *rpcError {
 	if errors.Is(f.Err, eras.ErrRedeemerScriptMissing) {
 		return &rpcError{
@@ -166,25 +169,15 @@ func redeemerFailure(f eras.RedeemerFailure) *rpcError {
 			},
 		}
 	}
-	if e, ok := errors.AsType[eras.RedeemerInputNotScriptLockedError](
+	if _, ok := errors.AsType[script.UnmatchedRedeemerError](f.Err); ok {
+		return extraneousRedeemer(f.Key)
+	}
+	// cardano-ledger finds no needed script for a spending redeemer on a
+	// key-locked input, so it reports the redeemer as extraneous.
+	if _, ok := errors.AsType[eras.RedeemerInputNotScriptLockedError](
 		f.Err,
 	); ok {
-		return &rpcError{
-			Code:    codeUnsuitableOutputReference,
-			Message: messageUnsuitableOutputReference,
-			Data: map[string]any{
-				"unsuitableOutputReference": encodeOutputReference(e.Input),
-			},
-		}
-	}
-	if _, ok := errors.AsType[script.UnmatchedRedeemerError](f.Err); ok {
-		return &rpcError{
-			Code:    3110,
-			Message: submitFailureMessages[3110],
-			Data: map[string]any{
-				"extraneousRedeemers": []any{redeemerPointer(f.Key)},
-			},
-		}
+		return extraneousRedeemer(f.Key)
 	}
 	if _, ok := errors.AsType[lcommon.ScriptContextConstructionError](
 		f.Err,

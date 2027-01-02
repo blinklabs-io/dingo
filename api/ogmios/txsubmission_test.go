@@ -684,26 +684,75 @@ func TestEvaluateTransactionResolvesInputsFromMempool(t *testing.T) {
 	assert.Zero(t, pool.calls)
 }
 
-func TestEvaluateTransactionReportsUnknownSpendInput(t *testing.T) {
+// cardano-ledger's evaluator finds a redeemer's script among the scripts the
+// transaction needs, which hold only spent inputs it resolves to a script
+// address. A spending redeemer on any other input is extraneous, whether its
+// input is the one evaluation reported missing or not.
+func TestEvaluateTransactionReportsSpendOnUnknownInputAsExtraneous(t *testing.T) {
 	t.Parallel()
-	input := testInput(t, testInputTxID, 1)
+	spent := testInput(t, testInputTxID, 1)
+	collateral := testInput(t, testCollateralTxID, 0)
+	for name, reported := range map[string]lcommon.TransactionInput{
+		"own input reported":   spent,
+		"other input reported": collateral,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ledgerStub := &stubLedger{
+				era: uint(gledger.TxTypeConway),
+				evaluations: []evaluation{{err: fmt.Errorf("evaluate: %w",
+					lcommon.InputResolutionError{
+						Input: reported, Err: database.ErrUtxoNotFound,
+					})}},
+			}
+			got := call(t, &txSubmission{ledger: ledgerStub},
+				"evaluateTransaction", txParams(testTxHex))
+
+			require.NotNil(t, got.Error)
+			assert.Equal(t, codeScriptExecutionFailure, got.Error.Code)
+			assert.JSONEq(t, fmt.Sprintf(`[{"validator":{"purpose":"spend","index":0},
+				"error":{"code":3110,"message":%q,"data":{"extraneousRedeemers":[
+				{"purpose":"spend","index":0}]}}}]`,
+				submitFailureMessages[3110]),
+				string(got.Error.Data))
+		})
+	}
+}
+
+// A spending redeemer whose input resolves to a script address has its
+// script, so another missing input fails it while building its context.
+func TestEvaluateTransactionReportsContextFailureForResolvedScriptInput(
+	t *testing.T,
+) {
+	t.Parallel()
+	spent := testInput(t, testInputTxID, 1)
+	collateral := testInput(t, testCollateralTxID, 0)
+	scriptAddr := addressString(t, append([]byte{0x70}, bytes.Repeat([]byte{0x42}, 28)...))
+	locked, err := parseAdditionalUtxoEntry(json.RawMessage(fmt.Sprintf(
+		`{"transaction":{"id":%q},"index":1,"address":%q,`+
+			`"value":{"ada":{"lovelace":5000000}}}`,
+		testInputTxID, scriptAddr)))
+	require.NoError(t, err)
 	ledgerStub := &stubLedger{
-		era: uint(gledger.TxTypeConway),
+		era:     uint(gledger.TxTypeConway),
+		outputs: map[string]lcommon.TransactionOutput{spent.String(): locked.Output},
 		evaluations: []evaluation{{err: fmt.Errorf("evaluate: %w",
 			lcommon.InputResolutionError{
-				Input: input, Err: database.ErrUtxoNotFound,
+				Input: collateral, Err: database.ErrUtxoNotFound,
 			})}},
 	}
-	got := call(t, &txSubmission{ledger: ledgerStub}, "evaluateTransaction",
-		txParams(testTxHex))
+	got := call(t, &txSubmission{ledger: ledgerStub},
+		"evaluateTransaction", txParams(testTxHex))
 
 	require.NotNil(t, got.Error)
-	assert.Equal(t, codeScriptExecutionFailure, got.Error.Code)
-	assert.JSONEq(t, fmt.Sprintf(`[{"validator":{"purpose":"spend","index":0},
-		"error":{"code":3117,"message":%q,"data":{"unknownOutputReferences":[
-		{"transaction":{"id":%q},"index":1}]}}}]`,
-		submitFailureMessages[3117], testInputTxID),
-		string(got.Error.Data))
+	var items []struct {
+		Error struct {
+			Code int `json:"code"`
+		} `json:"error"`
+	}
+	require.NoError(t, json.Unmarshal(got.Error.Data, &items))
+	require.Len(t, items, 1)
+	assert.Equal(t, unableToCreateScriptContextCode, items[0].Error.Code)
 }
 
 func TestParseAdditionalUtxoBuildsOutput(t *testing.T) {
@@ -1246,6 +1295,8 @@ func TestEvaluateTransactionReportsUnsupportedEra(t *testing.T) {
 	assert.JSONEq(t, `{"unsupportedEra":"dijkstra"}`, string(got.Error.Data))
 }
 
+// A key-locked input needs no script, so cardano-ledger reports its spending
+// redeemer as extraneous.
 func TestEvaluateTransactionReportsRedeemerOnKeyLockedInput(t *testing.T) {
 	t.Parallel()
 	input := testInput(t, testInputTxID, 1)
@@ -1263,9 +1314,9 @@ func TestEvaluateTransactionReportsRedeemerOnKeyLockedInput(t *testing.T) {
 
 	require.NotNil(t, got.Error)
 	assert.JSONEq(t, fmt.Sprintf(`[{"validator":{"purpose":"spend","index":0},
-		"error":{"code":3013,"message":%q,"data":{"unsuitableOutputReference":
-		{"transaction":{"id":%q},"index":1}}}}]`,
-		messageUnsuitableOutputReference, testInputTxID),
+		"error":{"code":3110,"message":%q,"data":{"extraneousRedeemers":[
+		{"purpose":"spend","index":0}]}}}]`,
+		submitFailureMessages[3110]),
 		string(got.Error.Data))
 }
 
