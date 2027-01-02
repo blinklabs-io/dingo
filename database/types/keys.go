@@ -43,10 +43,9 @@ func BlockBlobKeyUint64ToBytes(input uint64) []byte {
 }
 
 func BlockBlobKey(slot uint64, hash []byte) []byte {
-	key := []byte(BlockBlobKeyPrefix)
-	// Convert slot to bytes
-	slotBytes := BlockBlobKeyUint64ToBytes(slot)
-	key = append(key, slotBytes...)
+	key := make([]byte, 0, len(BlockBlobKeyPrefix)+8+len(hash))
+	key = append(key, BlockBlobKeyPrefix...)
+	key = binary.BigEndian.AppendUint64(key, slot)
 	key = append(key, hash...)
 	return key
 }
@@ -78,10 +77,9 @@ func ParseBlockBlobKey(key []byte) (uint64, []byte, error) {
 }
 
 func BlockBlobIndexKey(blockNumber uint64) []byte {
-	key := []byte(BlockBlobIndexKeyPrefix)
-	// Convert block number to bytes
-	blockNumberBytes := BlockBlobKeyUint64ToBytes(blockNumber)
-	key = append(key, blockNumberBytes...)
+	key := make([]byte, 0, len(BlockBlobIndexKeyPrefix)+8)
+	key = append(key, BlockBlobIndexKeyPrefix...)
+	key = binary.BigEndian.AppendUint64(key, blockNumber)
 	return key
 }
 
@@ -102,19 +100,17 @@ func BlockHashIndexKey(hash []byte) []byte {
 }
 
 func UtxoBlobKey(txId []byte, outputIdx uint32) []byte {
-	key := []byte(UtxoBlobKeyPrefix)
+	key := make([]byte, 0, len(UtxoBlobKeyPrefix)+len(txId)+4)
+	key = append(key, UtxoBlobKeyPrefix...)
 	key = append(key, txId...)
-	// Convert index to bytes
-	idxBytes := make([]byte, 4)
-	binary.BigEndian.PutUint32(idxBytes, outputIdx)
-	key = append(key, idxBytes...)
-	return key
+	return binary.BigEndian.AppendUint32(key, outputIdx)
 }
 
 // TxBlobKey creates a key for storing transaction offset data.
 // Key format: 't' + txHash (32 bytes)
 func TxBlobKey(txHash []byte) []byte {
-	key := []byte(TxBlobKeyPrefix)
+	key := make([]byte, 0, len(TxBlobKeyPrefix)+len(txHash))
+	key = append(key, TxBlobKeyPrefix...)
 	key = append(key, txHash...)
 	return key
 }
