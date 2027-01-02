@@ -120,3 +120,45 @@ func BenchmarkValidateSnapshot(b *testing.B) {
 		}
 	}
 }
+
+// BenchmarkValidateSnapshotShapes measures validateSnapshot allocation across
+// pool-size distributions: many uniform pools, and many small pools followed
+// by one pool large enough to trigger map sizing.
+func BenchmarkValidateSnapshotShapes(b *testing.B) {
+	mixed := func() Snapshot {
+		rng := rand.New(rand.NewSource(1))
+		snapshot, pools := genChunkedSnapshot(rng, 1600, 63)
+		large := genChunkedPool(rng, 1600, 64)
+		pools = append(pools, large)
+		snapshot.Pools = pools
+		snapshot.TotalActiveStake += large.DelegatedStake
+		return snapshot
+	}
+	uniform := func() Snapshot {
+		snapshot, _ := genChunkedSnapshot(
+			rand.New(rand.NewSource(1)), 3000, 400,
+		)
+		return snapshot
+	}
+	for _, tc := range []struct {
+		name string
+		gen  func() Snapshot
+	}{
+		{"3000pools_400delegators", uniform},
+		{"1600pools_63delegators_then_64", mixed},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			snapshot := tc.gen()
+			if err := validateSnapshot(snapshot); err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				if err := validateSnapshot(snapshot); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
