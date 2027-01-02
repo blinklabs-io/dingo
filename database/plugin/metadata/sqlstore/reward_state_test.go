@@ -328,3 +328,25 @@ func BenchmarkRewardAccountOutputUpsert(b *testing.B) {
 		require.NoError(b, store.SaveRewardAccountOutputs(rows, nil))
 	}
 }
+
+// The batch bound is a key range with no lower end, so the delete has to name
+// the epoch or it takes earlier epochs' rows too.
+func TestDeleteRewardAccountOutputBatchKeepsEarlierEpochs(t *testing.T) {
+	t.Parallel()
+	store, _ := newRecordingSQLiteStore(t)
+	var outputs []*models.RewardAccountOutput
+	for _, epoch := range []uint64{8, 9} {
+		outputs = append(outputs, &models.RewardAccountOutput{
+			Epoch: epoch, StakingKey: bytesRepeat(0x11, 28),
+			PoolKeyHash: bytesRepeat(0x31, 28), RewardType: "member",
+		})
+	}
+	require.NoError(t, store.SaveRewardAccountOutputs(outputs, nil))
+
+	deleted, err := store.DeleteRewardAccountOutputBatchForEpoch(9, 1, nil)
+	require.NoError(t, err)
+	require.Equal(t, 1, deleted)
+	kept, err := store.GetRewardAccountOutputs(8, nil)
+	require.NoError(t, err)
+	require.Len(t, kept, 1)
+}
