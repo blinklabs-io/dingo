@@ -129,11 +129,20 @@ func (ls *LedgerState) peerChainSelectionEpochNonce(
 	) {
 		return nil, models.Epoch{}, ocommon.Point{}, false, nil
 	}
-	if _, err := ls.headerVerificationEpoch(
-		ctx,
-		header.SlotNumber(),
-		false,
-	); err != nil {
+	_, err = ls.headerVerificationEpoch(ctx, header.SlotNumber(), false)
+	if err == nil {
+		// That also resolves the local chain's forecast epoch, whose nonce
+		// is not necessarily this fork's: the fork derives its own.
+		_, cacheErr := epochForSlotInCache(
+			snapshot.epochCache, header.SlotNumber(),
+		)
+		if cacheErr != nil {
+			err = fmt.Errorf(
+				"%w: %w", errHeaderVerificationDeferred, cacheErr,
+			)
+		}
+	}
+	if err != nil {
 		// A direct child of the applied tip can use the local verifier's
 		// immutable one-epoch forecast when the published cache has not reached
 		// its slot yet. The local verifier still enforces the forecast horizon

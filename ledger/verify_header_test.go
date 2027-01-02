@@ -6486,7 +6486,7 @@ func TestAdvanceEpochCacheRejectsHardForkBoundary(t *testing.T) {
 				t, lastByronEpoch, tc.transition, tc.configuredBoundary,
 			)
 
-			err := ls.advanceEpochCacheToSlot(
+			err := ls.forecastHeaderEpoch(
 				context.Background(),
 				lastByronEpoch.StartSlot+uint64(lastByronEpoch.LengthInSlots),
 			)
@@ -6521,18 +6521,20 @@ func TestAdvanceEpochCachePreservesWithinEraForecast(t *testing.T) {
 		true,
 	)
 
-	require.NoError(t, ls.advanceEpochCacheToSlot(
+	require.NoError(t, ls.forecastHeaderEpoch(
 		context.Background(),
 		lastByronEpoch.StartSlot+uint64(lastByronEpoch.LengthInSlots),
 	))
-	cache := ls.loadConsensusSnapshot().epochCache
+	require.Len(t, ls.loadConsensusSnapshot().epochCache, 1,
+		"a forecast must not be published")
+	cache := ls.headerEpochCache(ls.loadConsensusSnapshot())
 	require.Len(t, cache, 2)
 	forecast := cache[1]
 	require.Equal(t, forecastBoundaryEpoch-1, forecast.EpochId)
 	require.Equal(t, eras.ByronEraDesc.Id, forecast.EraId)
 	require.Equal(t, forecastByronEpochLength, forecast.LengthInSlots)
 
-	got, err := ls.epochForSlot(forecast.StartSlot)
+	got, err := ls.headerEpochForSlot(forecast.StartSlot)
 	require.NoError(t, err)
 	require.Equal(t, forecast, got)
 }
@@ -6614,7 +6616,7 @@ func TestAdvanceEpochCacheDiscardsNonceAfterSameEpochRollback(t *testing.T) {
 
 	_, err = ls.ensureEpochForSlot(t.Context(), epochLength)
 	require.True(t, rollbackRan, "rollback must land after computing the nonce")
-	_, staleErr := ls.epochForSlot(epochLength)
+	_, staleErr := ls.headerEpochForSlot(epochLength)
 	require.Error(
 		t,
 		staleErr,
@@ -6683,7 +6685,7 @@ func TestEnsureEpochForSlotJumpsEmptyEpochsOnce(t *testing.T) {
 	expectedNonce, err := epochengine.AssembleEpochNonce(candidate, carriedLab, nil)
 	require.NoError(t, err)
 	require.Equal(t, expectedNonce, target.Nonce)
-	require.Len(t, ls.loadConsensusSnapshot().epochCache, 2,
+	require.Len(t, ls.headerEpochCache(ls.loadConsensusSnapshot()), 2,
 		"an empty-epoch jump ticks consensus once at the target")
 }
 

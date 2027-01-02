@@ -43,11 +43,23 @@ import (
 // the next epoch must still be verifiable: its epoch and nonce follow from the
 // fork's own ancestry, as in TestValidatePeerChainSelectionHeaderCryptoUsesForkNonce.
 // Deferring it ("no cached epoch data") leaves the node unable to ever select
-// the fork, because only applying the fork would extend the cache.
+// the fork, because only applying the fork would extend the cache. The local
+// chain's own forecast of that epoch must not stand in for the fork's.
 func TestValidatePeerChainSelectionHeaderCryptoAfterRollbackAcrossEpochBoundary(
 	t *testing.T,
 ) {
 	t.Parallel()
+
+	for _, forecast := range []bool{false, true} {
+		t.Run(fmt.Sprintf("local forecast %t", forecast), func(t *testing.T) {
+			t.Parallel()
+			testPeerForkAcrossRolledBackBoundary(t, forecast)
+		})
+	}
+}
+
+func testPeerForkAcrossRolledBackBoundary(t *testing.T, localForecast bool) {
+	t.Helper()
 
 	cfg := newHighFreqShelleyGenesisCfg(t)
 	cfg.ShelleyGenesisHash = hex.EncodeToString(bytes.Repeat([]byte{0x07}, 32))
@@ -153,6 +165,12 @@ func TestValidatePeerChainSelectionHeaderCryptoAfterRollbackAcrossEpochBoundary(
 	seedPoolStakeSnapshot(
 		t, db, 5, ptrHash(target.block.IssuerVkey().Hash()), 1_000_000_000,
 	)
+
+	if localForecast {
+		_, err = ls.ensureEpochForSlot(t.Context(), targetEpochStart)
+		require.NoError(t, err)
+		require.NotNil(t, ls.headerForecast.Load())
+	}
 
 	err = ls.ValidatePeerChainSelectionHeaderCrypto(
 		ouroboros.ConnectionId{},

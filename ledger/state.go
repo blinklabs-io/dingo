@@ -2265,7 +2265,13 @@ type LedgerState struct {
 	continuationAuditGen uint64
 	mithrilLedgerSlot    uint64 // blocks at or below this slot are Mithril-verified; skip validation
 	mithrilLedgerHash    []byte // hash for mithrilLedgerSlot, used as a stable chainsync intersect point
-	lastLocalRollbackSeq uint64
+	lastLocalRollbackSeq atomic.Uint64
+	// headerForecast is written by header verification and cleared by a
+	// ledger rollback. Snapshot readers never see it.
+	headerForecast atomic.Pointer[headerEpochForecast]
+	// headerContextReset, under ls.Lock, makes the next publication start a
+	// new header verification context.
+	headerContextReset bool
 	// lastIntersectAnchorFallbackWarn throttles
 	// warnIntersectAnchorFallback. Unix nanoseconds; 0 means never warned.
 	lastIntersectAnchorFallbackWarn atomic.Int64
@@ -2827,10 +2833,11 @@ func (ls *LedgerState) publishSnapshotsWithDiagnosticsLocked(
 		syntheticV2CostModelInEffect: ls.syntheticV2CostModel,
 	}
 	next.contextGeneration = generation
-	if prev := ls.consensus.Load(); prev != nil &&
+	if prev := ls.consensus.Load(); prev != nil && !ls.headerContextReset &&
 		sameHeaderVerificationContext(prev, next) {
 		next.contextGeneration = prev.contextGeneration
 	}
+	ls.headerContextReset = false
 	ls.consensus.Store(next)
 	ls.tip.Store(&tipSnapshot{
 		generation:           generation,
@@ -5352,7 +5359,12 @@ func (ls *LedgerState) rollbackWithBlocksAndIntentOptions(
 	}
 	ls.syntheticV2CostModel = newSyntheticV2CostModel
 	ls.checkpointWrittenForEpoch = newCheckpointWritten
-	ls.lastLocalRollbackSeq++
+	ls.lastLocalRollbackSeq.Add(1)
+	// Verdicts made with a forecast nonce must not outlive the rollback,
+	// which can leave every published input unchanged.
+	if ls.headerForecast.Swap(nil) != nil {
+		ls.headerContextReset = true
+	}
 	ls.lastLocalRollbackPoint = ocommon.Point{
 		Slot: point.Slot,
 		Hash: append([]byte(nil), point.Hash...),
@@ -7405,8 +7417,9 @@ var errBlockPipelineAdmissionVerified = errors.New(
 	"block-processing pipeline: header verified at admission",
 )
 
-// blockPipelineEta0Provider reads only published state: parallel replay workers
-// must not forecast epochs or rebuild the hard-fork summary. Missing nonces
+// blockPipelineEta0Provider reads published state and the header verifier's
+// existing forecast: parallel replay workers must not compute a forecast or
+// rebuild the hard-fork summary. Missing nonces
 // remain deferrable outcomes for the authoritative ordered apply path.
 func (ls *LedgerState) blockPipelineEta0Provider(slot uint64) (string, error) {
 	ls.admissionVerifiedMu.Lock()
@@ -7415,7 +7428,7 @@ func (ls *LedgerState) blockPipelineEta0Provider(slot uint64) (string, error) {
 	if ok && ls.headerCryptoVerificationGenerationCurrent(record.generation) {
 		return "", errBlockPipelineAdmissionVerified
 	}
-	epoch, err := ls.epochForSlot(slot)
+	epoch, err := ls.headerEpochForSlot(slot)
 	if err != nil {
 		return "", fmt.Errorf(
 			"%w: block-processing pipeline nonce lookup for slot %d: %w",
@@ -16297,8 +16310,8 @@ type txValidationAppliedFunc func(hash []byte) (bool, error)
 
 // beginTxValidationTransition excludes validation commits and header pins
 // from a state transition until its matching snapshots have been published.
-// The transition need not be durable: an evaluation or an epoch-cache advance
-// that only publishes opens one too.
+// The transition need not be durable: an evaluation that only publishes opens
+// one too.
 //
 // It waits for every held pin, and a pin holder can wait for a goroutine that
 // waits for the ledger lock or for the metadata writer. The order is therefore:
@@ -16308,26 +16321,10 @@ type txValidationAppliedFunc func(hash []byte) (bool, error)
 //   - rollbackMutex, where the publisher uses it, then ls.Lock;
 //   - publish, then release both locks;
 //   - call the returned finish, on every way out.
-//
-// An epoch-cache advance can run inside a metadata write transaction. Under
-// block apply, an outer transition opened before that transaction, so no pin
-// is left to wait for. Under fork candidate validation there is none, so the
-// advance calls tryBeginTxValidationTransition instead.
 func (ls *LedgerState) beginTxValidationTransition() func() {
 	ls.txValidationCommitMutex.Lock()
 
 	return ls.openTxValidationTransition()
-}
-
-// tryBeginTxValidationTransition is beginTxValidationTransition for a caller
-// that must not wait for a pin. While txValidationCommitMutex is held, by a pin
-// or by anyone else, it opens no transition and reports false.
-func (ls *LedgerState) tryBeginTxValidationTransition() (func(), bool) {
-	if !ls.txValidationCommitMutex.TryLock() {
-		return nil, false
-	}
-
-	return ls.openTxValidationTransition(), true
 }
 
 // openTxValidationTransition counts a transition and returns its finish. The

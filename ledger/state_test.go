@@ -296,24 +296,23 @@ func TestAdvanceEpochCachePreservesPublishedSnapshot(t *testing.T) {
 		},
 	}
 	// Keep the exact snapshot pointer that a concurrent reader may retain while
-	// advanceEpochCache publishes the next generation.
+	// header verification forecasts the next epoch.
 	ls.publishSnapshotsLocked()
 	oldConsensus := ls.consensus.Load()
 
-	// Exercise the real header-verification writer rather than reproducing its
-	// copy-on-write logic inside this test.
-	require.NoError(t, ls.advanceEpochCacheToSlot(
+	require.NoError(t, ls.forecastHeaderEpoch(
 		context.Background(),
 		ls.currentEpoch.StartSlot+uint64(ls.currentEpoch.LengthInSlots),
 	))
 
-	// The current view must advance, while the retained view must remain on the
-	// original cache and epoch values.
-	newConsensus := ls.consensus.Load()
-	require.Len(t, newConsensus.epochCache, 2)
-	require.Equal(t, uint64(8), newConsensus.epochCache[1].EpochId)
+	// Only header verification sees the forecast epoch; the publication a
+	// reader holds, and the current one, are unchanged.
+	require.Same(t, oldConsensus, ls.consensus.Load())
 	require.Len(t, oldConsensus.epochCache, 1)
 	require.Equal(t, uint64(7), oldConsensus.epochCache[0].EpochId)
+	forecast := ls.headerEpochCache(oldConsensus)
+	require.Len(t, forecast, 2)
+	require.Equal(t, uint64(8), forecast[1].EpochId)
 }
 
 // TestEpochRolloverPParamsClonePreservesPublishedSnapshot verifies that epoch
