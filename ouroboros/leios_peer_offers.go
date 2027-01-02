@@ -199,6 +199,25 @@ func (o *Ouroboros) recordLeiosPeerAnnouncement(
 	}
 }
 
+// leiosPeerOfferedClosure reports whether the peer on connKey has offered the
+// transactions of the endorser block at point on its open connection, which
+// means it holds the whole endorser block. A body offer is not enough: the
+// peer may still be fetching the transactions.
+func (o *Ouroboros) leiosPeerOfferedClosure(
+	connKey string,
+	point ocommon.Point,
+) bool {
+	o.leiosPeerOffersMu.Lock()
+	defer o.leiosPeerOffersMu.Unlock()
+	state := o.leiosPeerOffers[connKey]
+	if state == nil || leiosAnnouncementSourceClosed(state.owner) {
+		return false
+	}
+	return state.offered[leiosPeerPointKey{
+		slot: point.Slot, hash: string(point.Hash),
+	}].closure
+}
+
 // checkLeiosPeerOffer accepts a body offer (closure false) or a closure
 // offer (closure true) from the peer on connKey, or returns the error that
 // must end its connection. The checks and their order are those of the

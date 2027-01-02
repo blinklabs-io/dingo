@@ -123,6 +123,12 @@ type ChainsyncEvent struct {
 	// to the ingress owner. It is not called while the header is buffered for a
 	// connection switch; the callback travels with that buffered event.
 	PeerTipAdmission func(admitted bool)
+	// PeerHeaderWithdrawn reports that the peer's rollback took this header off
+	// its chain while the ledger held it buffered. The peer's cursor has
+	// already moved past the header, so the owner drops what it held for it
+	// without recovering the header or invalidating history a later header at
+	// the same point may have rebuilt.
+	PeerHeaderWithdrawn func()
 	// InvalidatePeerHeaderHistory removes this point and its dependent suffix
 	// from the ingress owner's observed-header ancestry.
 	InvalidatePeerHeaderHistory func()

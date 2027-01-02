@@ -22,6 +22,7 @@ import (
 	"math"
 
 	"github.com/blinklabs-io/dingo/database/internal/badgermem"
+	"github.com/blinklabs-io/dingo/internal/diskspace"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/dgraph-io/badger/v4"
 )
@@ -378,7 +379,7 @@ func OpenWithBadgerOptionsForTest(opts badger.Options, options ...Option) (*Stor
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{db: db}
+	s := &Store{db: db, availableBytes: diskspace.Available}
 	for _, option := range options {
 		option(s)
 	}

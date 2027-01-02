@@ -534,6 +534,7 @@ func TestVerifyPointQueryable_RefusesPrunedSnapshotsInEveryStorageMode(
 			require.ErrorIs(t, err, ErrHistoricalStateUnavailable)
 
 			_, _, err = ls.stakeSnapshotsAsOf(
+				t.Context(),
 				ls.loadConsensusSnapshot(), QueryPoint{Slot: 450, Hash: pruned}, nil,
 			)
 			require.ErrorIs(t, err, ErrHistoricalStateUnavailable)

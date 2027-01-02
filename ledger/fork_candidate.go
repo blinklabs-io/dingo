@@ -67,6 +67,49 @@ func forkCandidateValidationFrom(ctx context.Context) bool {
 	return validation
 }
 
+type forkCandidateAnnouncementsContextKey struct{}
+
+// forkCandidateAnnouncement is the endorser block a block of the candidate
+// announced; announced is false when it announced none.
+type forkCandidateAnnouncement struct {
+	eb        leiosEbRef
+	announced bool
+}
+
+// withForkCandidateAnnouncements returns ctx carrying what each candidate block
+// announced, by block hash. The candidate's blocks are not stored while it is
+// validated, so a certifying block whose parent is on the fork cannot resolve
+// the announcement from the block store.
+func withForkCandidateAnnouncements(
+	ctx context.Context,
+	blocks []gledger.Block,
+) context.Context {
+	announcements := make(map[string]forkCandidateAnnouncement, len(blocks))
+	for _, block := range blocks {
+		info := leiosBlockInfoFrom(block)
+		announcements[info.hash] = forkCandidateAnnouncement{
+			eb:        leiosEbRef{slot: info.slot, hash: info.ebHash},
+			announced: info.announces,
+		}
+	}
+	return context.WithValue(
+		ctx, forkCandidateAnnouncementsContextKey{}, announcements,
+	)
+}
+
+// forkCandidateAnnouncementFrom returns what the candidate block with hash
+// announced, and false when ctx carries no such block.
+func forkCandidateAnnouncementFrom(
+	ctx context.Context,
+	hash []byte,
+) (forkCandidateAnnouncement, bool) {
+	announcements, _ := ctx.Value(
+		forkCandidateAnnouncementsContextKey{},
+	).(map[string]forkCandidateAnnouncement)
+	announcement, ok := announcements[string(hash)]
+	return announcement, ok
+}
+
 // pathExtends reports whether path starts with every point of prefix.
 func pathExtends(path, prefix []ChainsyncEvent) bool {
 	if len(path) < len(prefix) {
@@ -393,6 +436,23 @@ func (ls *LedgerState) finishForkCandidate(candidate *forkCandidate) {
 		ls.lifecycleContext(), candidate.ancestor, candidate.localTip, blocks,
 		candidate.path,
 	); err != nil {
+		if errors.Is(err, errForkAncestorNotApplied) {
+			// No verdict on the candidate. The peer's next header proposes
+			// the fork again.
+			outcome = "deferred"
+			ls.config.Logger.Info(
+				"deferring fork candidate until the ledger applies its ancestor",
+				"component",
+				"ledger",
+				"connection_id",
+				candidate.connection.String(),
+				"candidate_tip_slot",
+				candidate.path[len(candidate.path)-1].Point.Slot,
+				"reason",
+				err,
+			)
+			return
+		}
 		outcome, observationErr = "validation_error", err
 		ls.config.Logger.Warn(
 			"rejecting fork candidate before rollback",
@@ -595,6 +655,13 @@ var errForkCandidateValidationComplete = errors.New(
 	"fork candidate validation complete",
 )
 
+// errForkAncestorNotApplied reports a fork candidate whose ancestor is on the
+// selected chain but ahead of the ledger, so there is no ledger state yet to
+// validate the candidate against.
+var errForkAncestorNotApplied = errors.New(
+	"the ledger has not applied the fork ancestor",
+)
+
 // validateForkCandidate validates a suffix against a rollback-only database
 // view rooted at ancestor. Returning the sentinel from the transaction keeps
 // both the honest suffix and the candidate effects out of durable state.
@@ -625,7 +692,23 @@ func (ls *LedgerState) validateForkCandidate(
 	// ledger lock may wait for a database connection this transaction holds.
 	ls.RLock()
 	mithrilFloor := ls.mithrilLedgerSlot
+	appliedSlot := ls.currentTip.Point.Slot
 	ls.RUnlock()
+	// Blocks join the selected chain before the ledger applies them, so the
+	// ancestor can be ahead of the ledger while it catches up or is stopped.
+	// The blocks still to apply are then common to both forks.
+	if ancestor.Slot > appliedSlot {
+		return fmt.Errorf(
+			"%w: ancestor slot %d, applied ledger slot %d",
+			errForkAncestorNotApplied, ancestor.Slot, appliedSlot,
+		)
+	}
+	// Validation applies the closures the candidate certifies. Fetch the ones
+	// this node lacks before the transaction opens, as block application does.
+	ctx = withForkCandidateAnnouncements(ctx, blocks)
+	if err := ls.ensureReferencedEndorserBlocks(ctx, blocks); err != nil {
+		return fmt.Errorf("prepare fork candidate endorser blocks: %w", err)
+	}
 	txn := ls.ledgerDB().Begin(ctx, true)
 	defer txn.Release()
 	err := ls.ledgerDB().Run(txn, func(txn ledgerdb.Txn) error {
@@ -658,6 +741,7 @@ func (ls *LedgerState) validateForkCandidate(
 		}
 		currentEra := *currentEraPtr
 		pparams, prevPParams, err := ls.computePParamsIn(
+			ctx,
 			currentEpoch, currentEra, epochs, txn,
 		)
 		if err != nil {

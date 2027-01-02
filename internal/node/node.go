@@ -417,10 +417,11 @@ func newPprofDebugServer(cfg *config.Config) *http.Server {
 
 // nodeHealthChecks is the node's contribution to the probes beyond the tip
 // gap: a stopped slot clock fails liveness, and a startup Mithril snapshot
-// restore, an unavailable database or a block producer that cannot forge
-// holds readiness. The restore check is a startup check, reported even while
-// the tip gap is unknown, so a node held off-live by a restore says so
-// rather than that it is starting.
+// restore, an unavailable database, an API node's IndexerDB that cannot serve
+// current data or a block producer that cannot forge holds readiness. The
+// restore check is a startup check, reported even while the tip gap is
+// unknown, so a node held off-live by a restore says so rather than that it is
+// starting.
 func nodeHealthChecks(d *dingo.Node) []health.Check {
 	return []health.Check{
 		{
@@ -436,6 +437,7 @@ func nodeHealthChecks(d *dingo.Node) []health.Check {
 			Fn:      d.MithrilSnapshotRestoreReady,
 		},
 		{Reason: "database_unavailable", Fn: d.DatabaseReady},
+		{Reason: "indexer_not_current", Fn: d.IndexerReady},
 		{Reason: "block_producer_unavailable", Fn: d.BlockProducerReady},
 	}
 }
@@ -1050,6 +1052,7 @@ func buildDingoConfig(
 		dingo.WithCORSAllowedOrigins(cfg.CORSAllowedOrigins),
 		dingo.WithOffchainMetadataConfig(
 			dingo.OffchainMetadataConfig{
+				Enabled:  cfg.OffchainMetadata.Enabled,
 				Interval: cfg.OffchainMetadata.Interval,
 				RequestTimeout: cfg.OffchainMetadata.
 					RequestTimeout,

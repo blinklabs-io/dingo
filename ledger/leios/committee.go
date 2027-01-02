@@ -139,8 +139,9 @@ type CommitteeSnapshotProvider interface {
 
 // ComputeCommittee selects the first committeeSize pools from the snapshot,
 // ordered by stake descending and pool key hash ascending for equal stake.
-// Zero-stake registered pools remain candidates and receive seats when the
-// configured size reaches them. poolStakes maps lowercase-hex pool key hashes
+// Every pool in poolStakes is a candidate, so a pool whose delegators hold no
+// stake receives a seat when the configured size reaches it; the caller leaves
+// out pools without a delegator. poolStakes maps lowercase-hex pool key hashes
 // to stake in lovelace.
 func ComputeCommittee(
 	epoch uint64,

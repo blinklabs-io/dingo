@@ -79,6 +79,12 @@ func (k *reconcileKeys) markGovernanceProposalsComplete() {
 // governance proposals get DeletedSlot=tipSlot. It never deletes a row. On an
 // empty database (a fresh bootstrap) it is a no-op.
 //
+// Pools leave the ledger only at an epoch boundary, so a stale pool was reaped
+// by the one into tipEpoch. Its retirement is recorded at reapedSlot, the last
+// slot before that epoch, or a pool that registers again later in the epoch
+// would still read as registered since before it with its old parameters. It is
+// recorded at tipSlot as well, to follow every row the pool has up to there.
+//
 // Each entity is reconciled only after its import path marks key recording
 // complete. A completed empty key set is authoritative and deactivates any
 // previously-live rows; an incomplete empty key set is skipped so an import path
@@ -91,6 +97,7 @@ func reconcileStaleLedgerState(
 	store ImportLedgerDB,
 	keys *reconcileKeys,
 	tipSlot uint64,
+	reapedSlot uint64,
 	tipEpoch uint64,
 	logger *slog.Logger,
 ) error {
@@ -243,6 +250,16 @@ func reconcileStaleLedgerState(
 			"reconcile cancelled before applying stale markers: %w",
 			err,
 		)
+	}
+	if reapedSlot < tipSlot {
+		if err := store.RetirePools(
+			stalePools, tipEpoch, reapedSlot, wtxn,
+		); err != nil {
+			return fmt.Errorf(
+				"dating the retirement of %d stale pools: %w",
+				len(stalePools), err,
+			)
+		}
 	}
 	if err := store.RetirePools(
 		stalePools, tipEpoch, tipSlot, wtxn,

@@ -29,18 +29,21 @@ import (
 	"time"
 
 	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/database/ledgerdb/dbadapter"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/blinklabs-io/dingo/internal/test/livesettest"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/dingo/ledger"
+	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/dingo/ledger/forging"
 	"github.com/blinklabs-io/dingo/ledger/leios"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	gdijkstra "github.com/blinklabs-io/gouroboros/ledger/dijkstra"
+	mockledger "github.com/blinklabs-io/ouroboros-mock/ledger"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -343,13 +346,123 @@ func TestLeiosDijkstraPParamsFallbackUsesFirstEraRow(t *testing.T) {
 	txn := db.MetadataTxn(context.Background(), false)
 	defer txn.Rollback()
 
-	pp, err := leiosDijkstraPParamsForEpoch(db, 9, txn)
+	pp, err := leiosDijkstraPParamsForEpoch(
+		dbadapter.New(db), nil, 9, dbadapter.Txn(txn),
+	)
 	require.NoError(t, err)
 	assert.Equal(t, uint16(17), pp.LeiosCommitteeSize)
 
-	pp, err = leiosDijkstraPParamsForEpoch(db, 23, txn)
+	pp, err = leiosDijkstraPParamsForEpoch(
+		dbadapter.New(db), nil, 23, dbadapter.Txn(txn),
+	)
 	require.NoError(t, err)
 	assert.Equal(t, uint16(23), pp.LeiosCommitteeSize)
+}
+
+// A node that entered Dijkstra before its release carried the network's
+// Dijkstra genesis stored a row with no Leios parameters. Once it has the
+// genesis, the committee parameters of every epoch that row covers resolve.
+func TestLeiosCommitteeParamsFromGenesislessRow(t *testing.T) {
+	t.Parallel()
+
+	n, stop := bootSetNode(t, t.TempDir(), "preview")
+	defer stop()
+	conwayParams := mockledger.NewMockConwayProtocolParams()
+	pp, err := eras.HardForkDijkstra(nil, &conwayParams)
+	require.NoError(t, err)
+	raw, err := cbor.Encode(pp)
+	require.NoError(t, err)
+	require.NoError(t, n.utxoSet.ApplyLedgerChanges(nil, ledger.LedgerChanges{
+		PParams: []models.PParams{{
+			Cbor:      raw,
+			AddedSlot: 131760000,
+			Epoch:     1525,
+			EraId:     uint(gdijkstra.EraIdDijkstra),
+		}},
+	}))
+	adapter := &leiosCommitteeParamsAdapter{ledgerState: n.ledgerState}
+
+	// 1527 resolves the row; 1524 precedes it and takes the fallback.
+	for _, epoch := range []uint64{1527, 1524} {
+		size, err := adapter.LeiosCommitteeSize(epoch)
+		require.NoError(t, err)
+		assert.Equal(t, uint16(600), size)
+		tau, err := adapter.LeiosQuorumThreshold(epoch)
+		require.NoError(t, err)
+		assert.Zero(t, tau.Cmp(big.NewRat(3, 4)))
+		header, vote, err := adapter.LeiosVotingParameters(epoch)
+		require.NoError(t, err)
+		assert.Equal(t, time.Second, header)
+		assert.Equal(t, 4*time.Second, vote)
+	}
+}
+
+// A zero enacted on a row that took no Dijkstra genesis leaves the row's bytes
+// unchanged. A node that serves governance from its set still reads it as zero.
+func TestLeiosPParamsKeepZeroEnactedOnGenesislessRow(t *testing.T) {
+	t.Parallel()
+
+	n, stop := bootSetNode(t, t.TempDir(), "preview")
+	defer stop()
+	conwayParams := mockledger.NewMockConwayProtocolParams()
+	pp, err := eras.HardForkDijkstra(nil, &conwayParams)
+	require.NoError(t, err)
+	raw, err := cbor.Encode(pp)
+	require.NoError(t, err)
+	zero := uint32(0)
+	action, err := cbor.Encode(&gdijkstra.DijkstraParameterChangeGovAction{
+		Type: uint(lcommon.GovActionTypeParameterChange),
+		ParamUpdate: gdijkstra.DijkstraProtocolParameterUpdate{
+			MaxEndorserBlockTxsSize: &zero,
+		},
+		PolicyHash: bytes.Repeat([]byte{0xaa}, lcommon.Blake2b224Size),
+	})
+	require.NoError(t, err)
+	ratifiedEpoch, ratifiedSlot := uint64(1526), uint64(131846400)
+	enactedEpoch, enactedSlot := uint64(1527), uint64(131932800)
+	row := func(epoch, slot uint64) models.PParams {
+		return models.PParams{
+			Cbor:      raw,
+			AddedSlot: slot,
+			Epoch:     epoch,
+			EraId:     uint(gdijkstra.EraIdDijkstra),
+		}
+	}
+	require.NoError(t, n.utxoSet.ApplyLedgerChanges(nil, ledger.LedgerChanges{
+		PParams: []models.PParams{
+			row(1525, 131760000),
+			row(enactedEpoch, enactedSlot),
+		},
+		Proposals: []ledger.ProposalChange{{
+			Slot: enactedSlot,
+			Proposal: models.GovernanceProposal{
+				ID:            1,
+				TxHash:        bytes.Repeat([]byte{0xe1}, 32),
+				ActionType:    uint8(lcommon.GovActionTypeParameterChange),
+				ProposedEpoch: 1525,
+				ExpiresEpoch:  1555,
+				GovActionCbor: action,
+				RatifiedEpoch: &ratifiedEpoch,
+				RatifiedSlot:  &ratifiedSlot,
+				EnactedEpoch:  &enactedEpoch,
+				EnactedSlot:   &enactedSlot,
+				AddedSlot:     131760100,
+				AnchorURL:     "https://example.invalid/zero",
+				AnchorHash:    bytes.Repeat([]byte{0xe2}, 32),
+				ReturnAddress: bytes.Repeat([]byte{0xe3}, 29),
+			},
+		}},
+	}))
+	adapter := &leiosCommitteeParamsAdapter{ledgerState: n.ledgerState}
+
+	before, err := adapter.dijkstraPParams(1526)
+	require.NoError(t, err)
+	assert.Equal(t, uint32(260000), before.MaxEndorserBlockTxsSize)
+
+	after, err := adapter.dijkstraPParams(enactedEpoch)
+	require.NoError(t, err)
+	assert.Zero(t, after.MaxEndorserBlockTxsSize)
+	assert.Equal(t, uint16(600), after.LeiosCommitteeSize)
 }
 
 func testLeiosPParamRat() cbor.Rat {
@@ -792,6 +905,41 @@ func TestInitLeiosVoteManagerUnsubscribesAcrossLiveLifecycleCycles(
 	}, 250*time.Millisecond, 10*time.Millisecond,
 		"exactly one vote must be enqueued for the single published event, "+
 			"not once per accumulated live-lifecycle cycle")
+}
+
+// The node hands a vote's relay deadline to the outbound queue: a vote whose
+// event is handled only after it is not queued.
+func TestLeiosVoteSubscribersPassRelayDeadline(t *testing.T) {
+	t.Parallel()
+	for name, publish := range map[string]func(*event.EventBus, time.Time){
+		"emitted": func(bus *event.EventBus, relayUntil time.Time) {
+			bus.Publish(leios.VoteEmittedEventType, event.NewEvent(
+				leios.VoteEmittedEventType,
+				leios.VoteEmittedEvent{RelayUntil: relayUntil},
+			))
+		},
+		"received": func(bus *event.EventBus, relayUntil time.Time) {
+			bus.Publish(leios.VoteReceivedEventType, event.NewEvent(
+				leios.VoteReceivedEventType,
+				leios.VoteReceivedEvent{RelayUntil: relayUntil},
+			))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			n, _ := newLiveLifecycleTestNode(t, 1)
+			require.NoError(t, n.initLeiosVoteManager(context.Background()))
+			publish(n.eventBus, time.Now().Add(-time.Second))
+			publish(n.eventBus, time.Time{})
+			require.Eventually(t, func() bool {
+				return n.ouroboros().LeiosVoteEnqueueCount() >= 1
+			}, 2*time.Second, 10*time.Millisecond, "the live vote is queued")
+			require.Never(t, func() bool {
+				return n.ouroboros().LeiosVoteEnqueueCount() != 1
+			}, 250*time.Millisecond, 10*time.Millisecond,
+				"the expired vote is not queued")
+		})
+	}
 }
 
 func TestLeiosPersistenceRetentionRequiresStabilityWindow(t *testing.T) {

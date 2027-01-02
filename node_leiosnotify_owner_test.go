@@ -376,7 +376,7 @@ func TestHandleConnManagerClosedOwnerKeepsReplacementLeiosNotifyDelivery(t *test
 		AnnouncingRbHash: rbHash,
 		VoterId:          6,
 		VoteSignature:    make([]byte, lcommon.LeiosBlsSignatureSize),
-	})
+	}, time.Time{})
 	control := nextVote("replacement control notification")
 	require.Equal(t, uint8(leiosnotify.MessageTypeVotesOffer), control.Type())
 	controlOffer, ok := control.(*leiosnotify.MsgVotesOffer)
@@ -393,7 +393,7 @@ func TestHandleConnManagerClosedOwnerKeepsReplacementLeiosNotifyDelivery(t *test
 		VoterId:          7,
 		VoteSignature:    make([]byte, lcommon.LeiosBlsSignatureSize),
 	}
-	o.EnqueueLeiosPrototypeVote(vote)
+	o.EnqueueLeiosPrototypeVote(vote, time.Time{})
 	msg := nextVote("replacement peer receives LeiosNotify vote")
 	require.Equal(t, uint8(leiosnotify.MessageTypeVotesOffer), msg.Type())
 	msgOffer, ok := msg.(*leiosnotify.MsgVotesOffer)

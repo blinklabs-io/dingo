@@ -343,6 +343,7 @@ func TestForkHeaderSizeLimitsDeferWhenEpochParametersUnresolved(t *testing.T) {
 	ls.config.CardanoNodeConfig = nil
 	ls.publishSnapshotsLocked()
 	require.Nil(t, ls.genesisOverlayProtocolParamsForBlockInEpoch(
+		t.Context(),
 		tb.block, ls.epochCache[2],
 	), "the fixture must leave the epoch's parameters unresolved")
 

@@ -413,7 +413,7 @@ func (d *Deriver) rollover(
 	if err != nil {
 		return err
 	}
-	pparams, err := d.currentPParams(txn, prev)
+	pparams, err := d.currentPParams(ctx, txn, prev)
 	if err != nil {
 		return err
 	}
@@ -433,6 +433,7 @@ func (d *Deriver) rollover(
 }
 
 func (d *Deriver) currentPParams(
+	ctx context.Context,
 	txn *database.Txn,
 	prev models.Epoch,
 ) (lcommon.ProtocolParameters, error) {
@@ -457,7 +458,14 @@ func (d *Deriver) currentPParams(
 	if err != nil {
 		return nil, err
 	}
-	return eras.RehydratePersistedPParams(d.cfg.NodeConfig, pparams)
+	return governance.RehydratePersistedPParams(
+		ctx,
+		d.adapter,
+		dbadapter.Txn(txn),
+		d.cfg.NodeConfig,
+		prev.EpochId,
+		pparams,
+	)
 }
 
 // jumpEpoch writes the sparse row of an epoch reached after epochs that held

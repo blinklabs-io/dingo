@@ -25,6 +25,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/database/immutable"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
+	"github.com/blinklabs-io/gouroboros/ledger/babbage"
 	"github.com/blinklabs-io/gouroboros/ledger/byron"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
@@ -613,9 +614,12 @@ func TestEncodeBlockDijkstraWithoutTransactions(t *testing.T) {
 	  },
 	  "protocol": {
 	    "version": {
-	      "major": 12,
-	      "minor": 0
-	    }
+	      "major": 12
+	    },
+	    "softwareTag": 0
+	  },
+	  "leios": {
+	    "blockBodyContainsLeiosCert": false
 	  },
 	  "size": {
 	    "bytes": 4
@@ -623,6 +627,52 @@ func TestEncodeBlockDijkstraWithoutTransactions(t *testing.T) {
 	  "slot": 99,
 	  "type": "praos"
 	}`)
+}
+
+// TestEncodeBlockDijkstraLeiosHeader checks that a Leios header's second
+// protocol version number is written as the producer's software tag, and that
+// its Leios fields follow under "leios".
+func TestEncodeBlockDijkstraLeiosHeader(t *testing.T) {
+	t.Parallel()
+	announced := lcommon.Blake2b256Hash([]byte("endorser block"))
+	block, err := fixtures.NewDijkstraBlockBuilder().
+		WithProtocolVersion(babbage.BabbageProtoVersion{Major: 12, Minor: 786704}).
+		WithLeiosCertificate(&dijkstra.DijkstraLeiosCertificate{
+			Signers:             []byte{0x01},
+			AggregatedSignature: make([]byte, 48),
+		}).
+		WithEbAnnouncement(announced, 40000).
+		Build()
+	require.NoError(t, err)
+	encoded, err := encodeBlock(block, byron.ByronSlotsPerEpoch)
+	require.NoError(t, err)
+	assertJSON(t, `{
+	  "version": {"major": 12},
+	  "softwareTag": 786704
+	}`, encoded["protocol"])
+	assertJSON(t, `{
+	  "blockBodyContainsLeiosCert": true,
+	  "ebReferencesAnnouncement": {
+	    "hash": "`+announced.String()+`",
+	    "size": {"bytes": 40000}
+	  }
+	}`, encoded["leios"])
+}
+
+// TestEncodeBlockDijkstraHeaderWithoutLeiosFields checks that a Dijkstra
+// header without the Leios fields keeps the Babbage form: a minor version and
+// no software tag or "leios".
+func TestEncodeBlockDijkstraHeaderWithoutLeiosFields(t *testing.T) {
+	t.Parallel()
+	block, err := fixtures.NewDijkstraBlockBuilder().
+		WithProtocolVersion(babbage.BabbageProtoVersion{Major: 12, Minor: 3}).
+		Build()
+	require.NoError(t, err)
+	block.BlockHeader.LeiosHeaderExtension = nil
+	encoded, err := encodeBlock(block, byron.ByronSlotsPerEpoch)
+	require.NoError(t, err)
+	assertJSON(t, `{"version": {"major": 12, "minor": 3}}`, encoded["protocol"])
+	require.NotContains(t, encoded, "leios")
 }
 
 func TestEncodeBlockEncodesDijkstraTransactions(t *testing.T) {

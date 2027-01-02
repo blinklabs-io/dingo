@@ -258,10 +258,14 @@ func TestAdvanceLeiosPinsRepairsContentPendingPinFromBackfiller(t *testing.T) {
 		return p.manifest, p.ebTxs, true
 	}
 	p.ls.config.EndorserBlockFetcher = func(
-		_ context.Context,
+		ctx context.Context,
 		slot uint64,
 		hash []byte,
 	) error {
+		certifier, ok := CertifyingBlock(ctx)
+		require.True(t, ok)
+		require.Equal(t, p.certifier.SlotNumber(), certifier.Slot)
+		require.Equal(t, p.certifier.Hash().Bytes(), certifier.Hash)
 		require.Equal(t, p.parent.SlotNumber(), slot)
 		require.Equal(t, p.ebHash.Bytes(), hash)
 		fetched = true

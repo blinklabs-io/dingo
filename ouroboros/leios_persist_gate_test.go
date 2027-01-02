@@ -300,6 +300,7 @@ func TestFetchEndorserBlockByPointDoesNotFailOverOnLocalWriteFailure(
 	state.SetClientConnId(peers[0].Id())
 	o := newOuroboros(OuroborosConfig{ConnManager: cm, ChainsyncState: state})
 	point := ocommon.NewPoint(200, []byte{1, 2})
+	offerLeiosClosureForTest(t, o, point, peers[0].Id(), peers[1].Id())
 	attempts := 0
 	err := o.fetchEndorserBlockWithCandidates(
 		context.Background(),

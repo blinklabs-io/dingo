@@ -1241,9 +1241,10 @@ func buildEndorserBlockOffsets(
 //     dispatch an active by-point fetch up front, so a batch costs at most
 //     one diffusion window rather than one per missing endorser block.
 //   - Historical backlog (well below the head, e.g. during a from-scratch
-//     catch-up): the relay does not diffuse these, but it does serve any
-//     endorser block by point on demand, so actively fetch them -- in parallel
-//     across the available relay connections -- and apply the endorser-resident
+//     catch-up): the relay does not diffuse these, so actively fetch them by
+//     point -- in parallel across peers whose chain is known to have the
+//     certifying block or that offered the endorser block -- and apply the
+//     endorser-resident
 //     outputs instead of leaving the UTxO set incomplete and trusting the
 //     chain. Only certified closures are fetched there, and a certified closure
 //     is mandatory: an incomplete all-peer fetch returns an error before its
@@ -1502,13 +1503,15 @@ func (ls *LedgerState) ensureReadyEndorserPrefix(
 func splitTipWaitByApplyDependency(
 	tipWait, required []leiosEbRef,
 ) (blocking, prefetch []leiosEbRef) {
-	requiredKeys := make(map[string]struct{}, len(required))
+	requiredByKey := make(map[string]leiosEbRef, len(required))
 	for _, r := range required {
-		requiredKeys[leiosEbRefKey(r)] = struct{}{}
+		requiredByKey[leiosEbRefKey(r)] = r
 	}
 	for _, r := range tipWait {
-		if _, ok := requiredKeys[leiosEbRefKey(r)]; ok {
-			blocking = append(blocking, r)
+		// The required reference names the certifying block; tipWait may hold
+		// the same endorser block as a bare announcement.
+		if certified, ok := requiredByKey[leiosEbRefKey(r)]; ok {
+			blocking = append(blocking, certified)
 			continue
 		}
 		prefetch = append(prefetch, r)
@@ -1563,6 +1566,23 @@ func (ls *LedgerState) awaitEndorserBlocks(
 type leiosEbRef struct {
 	slot uint64
 	hash lcommon.Blake2b256
+	// certSlot and certHash (raw bytes) name the ranking block that certifies
+	// the endorser block. certHash is empty for an announcement no block of
+	// the batch certifies.
+	certSlot uint64
+	certHash string
+}
+
+// fetchContext returns ctx carrying the certifying block, if r has one, so the
+// fetcher can tell which peers hold the endorser block.
+func (r leiosEbRef) fetchContext(ctx context.Context) context.Context {
+	if r.certHash == "" {
+		return ctx
+	}
+	return WithCertifyingBlock(
+		ctx,
+		ocommon.NewPoint(r.certSlot, []byte(r.certHash)),
+	)
 }
 
 // leiosEbRefKey returns a stable per-(slot, hash) dedup key for r, not hash
@@ -1647,6 +1667,7 @@ func requiredCertifiedEndorserBlocks(
 			continue
 		}
 		seen[key] = struct{}{}
+		r.certSlot, r.certHash = info.slot, info.hash
 		required = append(required, r)
 	}
 	return required, nil
@@ -1761,6 +1782,7 @@ func (ls *LedgerState) validateDijkstraLeiosCertificate(
 		}
 	}
 	epochInfo, err := ls.checkLeiosCertificationTiming(
+		ctx,
 		ebSlot,
 		block.SlotNumber(),
 	)
@@ -1843,6 +1865,7 @@ func classifyEndorserBlockFetches(
 			// The certified EB is always the parent's announcement, independent
 			// of the current block's own announcement: a block may contain both.
 			if r, ok := annByHash[info.prevHash]; ok {
+				r.certSlot, r.certHash = info.slot, info.hash
 				if historical {
 					appendRef(&backfill, backfillSeen, r)
 				} else {
@@ -1934,6 +1957,9 @@ func (ls *LedgerState) leiosCertifiedAnnouncementFromParent(
 	ctx context.Context,
 	prevHash []byte,
 ) (hash lcommon.Blake2b256, expectedSlot uint64, announced bool, err error) {
+	if parent, ok := forkCandidateAnnouncementFrom(ctx, prevHash); ok {
+		return parent.eb.hash, parent.eb.slot, parent.announced, nil
+	}
 	if ls.db == nil {
 		return lcommon.Blake2b256{}, 0, false, errors.New(
 			"resolve certifying block parent: database unavailable",
@@ -2003,9 +2029,8 @@ const leiosRequiredConcurrency = 4
 // block-application chunk at a time, so a from-scratch sync builds a complete
 // UTxO set. It dedups in-flight fetches by (slot, hash) -- not hash alone,
 // since the same hash can legitimately be required at two different slots
-// concurrently -- and bounds their concurrency. The prototype relay serves
-// any endorser block by point on demand, so availability is not the
-// constraint; pacing is.
+// concurrently -- and bounds their concurrency. Each fetch names the block that
+// certifies the endorser block, so the fetcher can ask only peers that hold it.
 type leiosBackfiller struct {
 	fetch    EndorserBlockFetcherFunc
 	provider EndorserBlockProviderFunc
@@ -2073,7 +2098,9 @@ func (b *leiosBackfiller) spawn(ctx context.Context, r leiosEbRef) {
 		}
 		fetchCtx, cancel := context.WithTimeout(ctx, leiosBackfillMaxWait)
 		defer cancel()
-		if err := b.fetch(fetchCtx, r.slot, r.hash.Bytes()); err != nil {
+		if err := b.fetch(
+			r.fetchContext(fetchCtx), r.slot, r.hash.Bytes(),
+		); err != nil {
 			b.logger.Debug(
 				"leios endorser block backfill failed",
 				"component", "ledger",
@@ -2260,7 +2287,7 @@ func (b *leiosBackfiller) fetchOnce(
 	// most of its time left. Background spawns stay unmarked: they skip a
 	// busy connection and never queue ahead of this fetch.
 	return b.fetch(
-		WithRequiredEndorserBlockFetch(ctx),
+		WithRequiredEndorserBlockFetch(r.fetchContext(ctx)),
 		r.slot,
 		r.hash.Bytes(),
 	)
@@ -2392,9 +2419,10 @@ const (
 
 // awaitFetch waits for the in-flight by-point fetch of the endorser block
 // referenced by r to finish (it has already been spawned). The spawned fetch
-// (FetchEndorserBlockByPoint) tries every connected peer in turn before
-// failing, so by the time it clears its in-flight marker it has tried all
-// peers. If it cached the block, the referencing ranking block can apply it.
+// (FetchEndorserBlockByPoint) tries every connected peer known to hold the
+// block in turn before failing, so by the time it clears its in-flight marker
+// it has tried them all. If it cached the block, the referencing ranking block
+// can apply it.
 // If it finished without caching (every peer's response was flaky/incomplete,
 // e.g. a single connection that cannot serve a large endorser block's tail),
 // return promptly. The referenced endorser block is a certified closure, so

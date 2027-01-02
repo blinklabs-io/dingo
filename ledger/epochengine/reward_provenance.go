@@ -98,6 +98,7 @@ func (e *Engine) RewardProvenance(
 		},
 	}
 	_, params, err := e.RewardParameters(
+		ctx,
 		txn, epochs.Performance, epochs.Pots, pots,
 	)
 	if errors.Is(err, ErrRewardParametersMissing) {

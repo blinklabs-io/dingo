@@ -99,7 +99,7 @@ func (f *offerFixture) firstMessage(
 		AnnouncingRbHash: sentinel,
 		VoterId:          1,
 		VoteSignature:    make([]byte, lcommon.LeiosBlsSignatureSize),
-	})
+	}, time.Time{})
 	type result struct {
 		msg protocol.Message
 		err error

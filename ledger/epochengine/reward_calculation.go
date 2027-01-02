@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"slices"
 	"sort"
 	"sync/atomic"
 
@@ -181,7 +182,7 @@ func (e *Engine) applyStakeRewardUpdate(ctx context.Context,
 			ctx, txn, newEpoch, boundarySlot,
 		)
 	}
-	app, ok, err := e.byronBasisStakeRewardApplication(txn, newEpoch)
+	app, ok, err := e.byronBasisStakeRewardApplication(ctx, txn, newEpoch)
 	if err != nil {
 		return err
 	}
@@ -269,6 +270,7 @@ func (e *Engine) byronBasisRound(
 // performance epoch, and the second a Byron snapshot epoch. It reports false
 // for every other round.
 func (e *Engine) byronBasisStakeRewardApplication(
+	ctx context.Context,
 	txn ledgerdb.Txn,
 	newEpoch uint64,
 ) (*StakeRewardApplication, bool, error) {
@@ -280,10 +282,11 @@ func (e *Engine) byronBasisStakeRewardApplication(
 	}
 	switch {
 	case byronPerformance:
-		app, err := e.firstShelleyStakeRewardApplication(txn, newEpoch)
+		app, err := e.firstShelleyStakeRewardApplication(ctx, txn, newEpoch)
 		return app, err == nil, err
 	case byronSnapshot:
 		app, err := e.byronSnapshotStakeRewardApplication(
+			ctx,
 			txn, newEpoch, epochs,
 		)
 		return app, err == nil, err
@@ -299,16 +302,20 @@ func (e *Engine) byronBasisStakeRewardApplication(
 // Parameters come from the first Shelley epoch, the one whose prevPParams the
 // update was built under.
 func (e *Engine) firstShelleyStakeRewardApplication(
+	ctx context.Context,
 	txn ledgerdb.Txn,
 	newEpoch uint64,
 ) (*StakeRewardApplication, error) {
 	firstShelley := newEpoch - 1
-	return e.emptySnapshotStakeRewardApplication(txn, newEpoch, StakeRewardEpochs{
-		Snapshot:    firstShelley,
-		Performance: firstShelley,
-		Pots:        firstShelley,
-		Bootstrap:   true,
-	}, false)
+	return e.emptySnapshotStakeRewardApplication(
+		ctx, txn, newEpoch,
+		StakeRewardEpochs{
+			Snapshot:    firstShelley,
+			Performance: firstShelley,
+			Pots:        firstShelley,
+			Bootstrap:   true,
+		}, false,
+	)
 }
 
 // byronSnapshotStakeRewardApplication builds the round of the boundary into
@@ -318,12 +325,15 @@ func (e *Engine) firstShelleyStakeRewardApplication(
 // snapshot when this round is calculated, so it distributes nothing to pools.
 // Its performance and pots epochs are Shelley ones and are read as usual.
 func (e *Engine) byronSnapshotStakeRewardApplication(
+	ctx context.Context,
 	txn ledgerdb.Txn,
 	newEpoch uint64,
 	epochs StakeRewardEpochs,
 ) (*StakeRewardApplication, error) {
 	epochs.Bootstrap = true
-	return e.emptySnapshotStakeRewardApplication(txn, newEpoch, epochs, true)
+	return e.emptySnapshotStakeRewardApplication(
+		ctx, txn, newEpoch, epochs, true,
+	)
 }
 
 // emptySnapshotStakeRewardApplication calculates a round with an empty stake
@@ -334,6 +344,7 @@ func (e *Engine) byronSnapshotStakeRewardApplication(
 // much of the reserves expands. Without it the performance epoch is Byron and
 // has none.
 func (e *Engine) emptySnapshotStakeRewardApplication(
+	ctx context.Context,
 	txn ledgerdb.Txn,
 	newEpoch uint64,
 	epochs StakeRewardEpochs,
@@ -356,6 +367,7 @@ func (e *Engine) emptySnapshotStakeRewardApplication(
 		)
 	}
 	pparams, params, err := e.RewardParameters(
+		ctx,
 		txn, epochs.Performance, epochs.Pots, pots,
 	)
 	if err != nil {
@@ -525,6 +537,7 @@ func (e *Engine) chunkedStakeRewardApplication(
 		return nil, false, err
 	}
 	pparams, _, err := e.RewardParameters(
+		ctx,
 		txn, round.Epochs.Performance, round.Epochs.Pots, round.Pots,
 	)
 	if err != nil {
@@ -1097,6 +1110,7 @@ func (e *Engine) CalculateStakeRewardApplication(
 	}
 
 	pparams, params, err := e.RewardParameters(
+		ctx,
 		txn,
 		performanceEpoch,
 		potsEpoch,
@@ -1783,6 +1797,7 @@ func (e *Engine) PrecomputedStakeRewardApplication(
 		return nil, false, nil
 	}
 	pparams, params, err := e.RewardParameters(
+		ctx,
 		txn,
 		epochs.Performance,
 		epochs.Pots,
@@ -2480,12 +2495,10 @@ func PrecomputedRewardOutputsComplete(
 	actualByPool := make(map[[rewards.CredentialHashSize]byte]uint64, len(expectedByPool))
 	actualLeaderByPool := make(map[[rewards.CredentialHashSize]byte]uint64, len(expectedLeaderByPool))
 	actualMemberByPool := make(map[[rewards.CredentialHashSize]byte]uint64, len(expectedMemberByPool))
-	seenAccountOutputs := make(
-		map[[2*rewards.CredentialHashSize + 2]byte]struct{},
-		len(accountOutputs),
-	)
+	var seenAccountOutputs map[[2*rewards.CredentialHashSize + 2]byte]struct{}
+	var previousIdentity [2*rewards.CredentialHashSize + 2]byte
 	var actual uint64
-	for _, output := range accountOutputs {
+	for i, output := range accountOutputs {
 		if output == nil {
 			return false, nil
 		}
@@ -2493,10 +2506,32 @@ func PrecomputedRewardOutputsComplete(
 			return false, nil
 		}
 		identityKey := rewardAccountOutputIdentityKey(output)
-		if _, ok := seenAccountOutputs[identityKey]; ok {
-			return false, nil
+		if seenAccountOutputs == nil {
+			if i > 0 {
+				cmp := bytes.Compare(previousIdentity[:], identityKey[:])
+				if cmp == 0 {
+					return false, nil
+				}
+				if cmp > 0 {
+					// Stored outputs use identity order; out-of-order callers
+					// still need the map for non-adjacent duplicates.
+					seenAccountOutputs = make(
+						map[[2*rewards.CredentialHashSize + 2]byte]struct{},
+						len(accountOutputs),
+					)
+					for _, earlier := range accountOutputs[:i] {
+						seenAccountOutputs[rewardAccountOutputIdentityKey(earlier)] = struct{}{}
+					}
+				}
+			}
+			previousIdentity = identityKey
 		}
-		seenAccountOutputs[identityKey] = struct{}{}
+		if seenAccountOutputs != nil {
+			if _, ok := seenAccountOutputs[identityKey]; ok {
+				return false, nil
+			}
+			seenAccountOutputs[identityKey] = struct{}{}
+		}
 		if emptyRoundZeroLeader(output, len(poolOutputs)) {
 			continue
 		}
@@ -4038,6 +4073,7 @@ func ApplyPoolMinimaPParams(
 var ErrRewardParametersMissing = errors.New("reward parameters missing")
 
 func (e *Engine) RewardParameters(
+	ctx context.Context,
 	txn ledgerdb.Txn,
 	performanceEpoch uint64,
 	calculationEpoch uint64,
@@ -4067,6 +4103,7 @@ func (e *Engine) RewardParameters(
 		)
 	}
 	performancePParams, err := e.loadPersistedRewardProtocolParameters(
+		ctx,
 		performanceEpoch,
 		*performanceEraDesc,
 		txn,
@@ -4158,6 +4195,7 @@ func (e *Engine) RewardParameters(
 	if calculationEraDesc.Id == eras.DijkstraEraDesc.Id &&
 		performanceEraDesc.Id != eras.DijkstraEraDesc.Id {
 		pledgeLeveragePParams, err = e.loadPersistedRewardProtocolParameters(
+			ctx,
 			calculationEpoch, *calculationEraDesc, txn,
 		)
 		if err != nil {
@@ -4954,11 +4992,11 @@ func rewardCredentialRefKey(ref models.StakeCredentialRef) [1 + rewards.Credenti
 }
 
 func sortRewardCredentialRefs(refs []models.StakeCredentialRef) {
-	sort.Slice(refs, func(i, j int) bool {
-		if refs[i].Tag != refs[j].Tag {
-			return refs[i].Tag < refs[j].Tag
+	slices.SortFunc(refs, func(a, b models.StakeCredentialRef) int {
+		if a.Tag != b.Tag {
+			return int(a.Tag) - int(b.Tag)
 		}
-		return bytes.Compare(refs[i].Key, refs[j].Key) < 0
+		return bytes.Compare(a.Key, b.Key)
 	})
 }
 
@@ -4968,27 +5006,54 @@ func rewardPoolOutputs(
 	boundarySlot uint64,
 	poolRewards []rewards.PoolReward,
 ) []*models.RewardPoolOutput {
-	ret := make([]*models.RewardPoolOutput, 0, len(poolRewards))
-	for _, reward := range poolRewards {
-		poolKeyHash := make([]byte, rewards.CredentialHashSize)
-		copy(poolKeyHash, reward.PoolID[:])
-		ret = append(ret, &models.RewardPoolOutput{
-			Epoch:               epoch,
-			PoolKeyHash:         poolKeyHash,
-			ApparentPerformance: rewardRat(reward.ApparentPerformance),
-			OptimalReward:       types.Uint64(reward.OptimalReward),
-			TotalReward:         types.Uint64(reward.PoolReward),
-			LeaderReward:        types.Uint64(reward.LeaderReward),
-			LeaderRewardDeficit: types.Uint64(reward.LeaderRewardDeficit),
-			MemberRewardTotal:   types.Uint64(reward.MemberRewardTotal),
-			OwnerStake:          types.Uint64(reward.OwnerStake),
-			Undistributed:       types.Uint64(reward.Undistributed),
-			Unspendable:         types.Uint64(reward.Unspendable),
-			CapturedSlot:        capturedSlot,
-			BoundarySlot:        boundarySlot,
-		})
+	buffer := newRewardPoolOutputBuffer(len(poolRewards))
+	for i, reward := range poolRewards {
+		buffer.set(i, epoch, capturedSlot, boundarySlot, reward)
 	}
-	return ret
+	return buffer.outputs
+}
+
+type rewardPoolOutputBuffer struct {
+	outputs []*models.RewardPoolOutput
+	rows    []models.RewardPoolOutput
+	keys    []byte
+}
+
+func newRewardPoolOutputBuffer(count int) rewardPoolOutputBuffer {
+	return rewardPoolOutputBuffer{
+		outputs: make([]*models.RewardPoolOutput, count),
+		rows:    make([]models.RewardPoolOutput, count),
+		keys:    make([]byte, count*rewards.CredentialHashSize),
+	}
+}
+
+func (b *rewardPoolOutputBuffer) set(
+	i int,
+	epoch uint64,
+	capturedSlot uint64,
+	boundarySlot uint64,
+	reward rewards.PoolReward,
+) {
+	start := i * rewards.CredentialHashSize
+	// Bound capacity so appending to one key cannot overwrite its neighbor.
+	poolKeyHash := b.keys[start : start+rewards.CredentialHashSize : start+rewards.CredentialHashSize]
+	copy(poolKeyHash, reward.PoolID[:])
+	b.rows[i] = models.RewardPoolOutput{
+		Epoch:               epoch,
+		PoolKeyHash:         poolKeyHash,
+		ApparentPerformance: rewardRat(reward.ApparentPerformance),
+		OptimalReward:       types.Uint64(reward.OptimalReward),
+		TotalReward:         types.Uint64(reward.PoolReward),
+		LeaderReward:        types.Uint64(reward.LeaderReward),
+		LeaderRewardDeficit: types.Uint64(reward.LeaderRewardDeficit),
+		MemberRewardTotal:   types.Uint64(reward.MemberRewardTotal),
+		OwnerStake:          types.Uint64(reward.OwnerStake),
+		Undistributed:       types.Uint64(reward.Undistributed),
+		Unspendable:         types.Uint64(reward.Unspendable),
+		CapturedSlot:        capturedSlot,
+		BoundarySlot:        boundarySlot,
+	}
+	b.outputs[i] = &b.rows[i]
 }
 
 func rewardAccountOutputs(
@@ -5158,12 +5223,13 @@ func ApplyPledgeLeveragePParams(
 // parameters through the era decoder so persisted values follow the ledger's
 // validation rules for that era.
 func (e *Engine) loadPersistedRewardProtocolParameters(
+	ctx context.Context,
 	epoch uint64,
 	era eras.EraDesc,
 	txn ledgerdb.Txn,
 ) (lcommon.ProtocolParameters, error) {
 	return e.loadPersistedProtocolParametersWith(
-		epoch, era, era.DecodePParamsFunc, txn,
+		ctx, epoch, era, era.DecodePParamsFunc, txn,
 	)
 }
 

@@ -24,11 +24,12 @@ import (
 
 	"github.com/blinklabs-io/dingo/chainselection"
 	"github.com/blinklabs-io/dingo/config/cardano"
-	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/database/ledgerdb/dbadapter"
 	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/ledger"
 	"github.com/blinklabs-io/dingo/ledger/forging"
+	"github.com/blinklabs-io/dingo/ledger/governance"
 	"github.com/blinklabs-io/dingo/ledger/leios"
 	ouroborosPkg "github.com/blinklabs-io/dingo/ouroboros"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -198,7 +199,12 @@ func (a *leiosCommitteeParamsAdapter) dijkstraPParams(
 			)
 		}
 	}()
-	return leiosDijkstraPParamsForEpoch(db, epoch, txn)
+	return leiosDijkstraPParamsForEpoch(
+		a.ledgerState.LedgerDB(),
+		a.ledgerState.CardanoNodeConfig(),
+		epoch,
+		dbadapter.Txn(txn),
+	)
 }
 
 // leiosVotingPeriodsFromPParams returns the CIP-164 header and vote periods,
@@ -233,10 +239,14 @@ func leiosVotingPeriodsFromPParams(
 	return headerPeriod, votePeriod, nil
 }
 
+// leiosDijkstraPParamsForEpoch returns the Dijkstra parameters in force in
+// epoch, completed from nodeCfg's Dijkstra genesis as every other reader of a
+// stored row does.
 func leiosDijkstraPParamsForEpoch(
-	db *database.Database,
+	db ledgerdb.LedgerDB,
+	nodeCfg *cardano.CardanoNodeConfig,
 	epoch uint64,
-	txn *database.Txn,
+	txn ledgerdb.Txn,
 ) (*gdijkstra.DijkstraProtocolParameters, error) {
 	decode := func(raw []byte) (lcommon.ProtocolParameters, error) {
 		var decoded gdijkstra.DijkstraProtocolParameters
@@ -245,6 +255,7 @@ func leiosDijkstraPParamsForEpoch(
 		}
 		return &decoded, nil
 	}
+	rowEpoch := epoch
 	pparams, err := db.GetPParams(
 		epoch,
 		uint(gdijkstra.EraIdDijkstra),
@@ -287,6 +298,17 @@ func leiosDijkstraPParamsForEpoch(
 			)
 		}
 		pparams = decoded
+		rowEpoch = rows[0].Epoch
+	}
+	pparams, err = governance.RehydratePersistedPParams(
+		context.Background(), db, txn, nodeCfg, rowEpoch, pparams,
+	)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"restore Dijkstra parameters for Leios epoch %d: %w",
+			epoch,
+			err,
+		)
 	}
 	dijkstraPParams, ok := pparams.(*gdijkstra.DijkstraProtocolParameters)
 	if !ok || dijkstraPParams == nil {
@@ -404,7 +426,10 @@ func (n *Node) initLeiosVoteManager(ctx context.Context) error {
 			if !ok {
 				return
 			}
-			n.ouroboros().EnqueueLeiosPrototypeVote(data.Vote)
+			n.ouroboros().EnqueueLeiosPrototypeVote(
+				data.Vote,
+				data.RelayUntil,
+			)
 		},
 	)
 	// Received votes are re-diffused the same way locally emitted ones are.
@@ -422,6 +447,7 @@ func (n *Node) initLeiosVoteManager(ctx context.Context) error {
 			n.ouroboros().EnqueueLeiosPrototypeVoteFromPeer(
 				data.Vote,
 				data.OriginConnKey,
+				data.RelayUntil,
 			)
 		},
 	)

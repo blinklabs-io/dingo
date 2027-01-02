@@ -15,10 +15,12 @@
 package epochengine
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/ledger/eras"
+	"github.com/blinklabs-io/dingo/ledger/governance"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 )
@@ -27,16 +29,18 @@ import (
 // Dijkstra's genesis-only stake thresholds and an absent genesis V4 cost model.
 // Explicitly stored cost models always take precedence over genesis.
 func (e *Engine) LoadPersistedProtocolParameters(
+	ctx context.Context,
 	epoch uint64,
 	era eras.EraDesc,
 	txn ledgerdb.Txn,
 ) (lcommon.ProtocolParameters, error) {
 	return e.loadPersistedProtocolParametersWith(
-		epoch, era, era.DecodePParamsFunc, txn,
+		ctx, epoch, era, era.DecodePParamsFunc, txn,
 	)
 }
 
 func (e *Engine) loadPersistedProtocolParametersWith(
+	ctx context.Context,
 	epoch uint64,
 	era eras.EraDesc,
 	decode func([]byte) (lcommon.ProtocolParameters, error),
@@ -61,7 +65,12 @@ func (e *Engine) loadPersistedProtocolParametersWith(
 			pparams,
 		)
 	}
-	return eras.RehydratePersistedPParams(
-		e.config.CardanoNodeConfig, dijkstraPParams,
+	return governance.RehydratePersistedPParams(
+		ctx,
+		e.ledgerDB(),
+		txn,
+		e.config.CardanoNodeConfig,
+		epoch,
+		dijkstraPParams,
 	)
 }

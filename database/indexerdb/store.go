@@ -314,19 +314,30 @@ func (s *Store) SetTip(tip Tip, txn *database.Txn) error {
 // the secondary indexes the endpoints' queries use dropped, and the rebuild
 // restores them.
 func (s *Store) Ready(kind Kind, ledgerBlockNumber uint64) (bool, error) {
+	_, ready, err := s.ReadyTip(kind, ledgerBlockNumber)
+	return ready, err
+}
+
+// ReadyTip is Ready that also returns the tip it judged, read once, so a
+// caller checking that tip further judges the same one. The tip is zero when
+// a deferred-index cycle decided the answer before the tip was read.
+func (s *Store) ReadyTip(
+	kind Kind,
+	ledgerBlockNumber uint64,
+) (Tip, bool, error) {
 	if s.db != nil {
 		if mgr, ok := s.db.Metadata().(metadata.DeferredIndexManager); ok {
 			pending, err := mgr.HasDeferredIndexesPending()
 			if err != nil || pending {
-				return false, err
+				return Tip{}, false, err
 			}
 		}
 	}
 	tip, err := s.Tip(nil)
 	if err != nil {
-		return false, err
+		return Tip{}, false, err
 	}
-	return readyFor(
+	return tip, readyFor(
 		kind, tip.BlockNumber, ledgerBlockNumber, s.maxReadyLagBlocks,
 	), nil
 }

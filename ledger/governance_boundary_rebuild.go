@@ -263,6 +263,7 @@ func (ls *LedgerState) replayGovernanceBoundaryInTxn(
 		return nil, fmt.Errorf("unknown era ID %d", prev.EraId)
 	}
 	pparams, err := ls.loadPersistedProtocolParameters(
+		ctx,
 		prev.EpochId, *prevEra, txn,
 	)
 	if err != nil {

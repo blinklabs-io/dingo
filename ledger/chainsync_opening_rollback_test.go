@@ -441,3 +441,32 @@ func TestReintersectDropsOldCursorBufferedHeaders(t *testing.T) {
 	f.ls.headerMismatchMu.Unlock()
 	assert.Zero(t, mismatches, "the new cursor starts with no mismatches")
 }
+
+// A rollback deferred to the peer's next header may be dropped there, yet the
+// peer's cursor has moved to its point. A header the peer sent from its old
+// cursor past that point must not stay replayable after an in-place
+// re-intersect.
+func TestDeferredOpeningRollbackWithdrawsHeaderHistoryPastItsPoint(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	f := newBehindPeerFixture(t)
+	f.sendHeader(1, "fork-header")
+	key := connIdKey(f.connId)
+	require.NotNil(
+		t, f.ls.peerHeaderHistorySnapshot(key),
+		"the streamed header is retained",
+	)
+
+	f.sendChainsync(ChainsyncEvent{SessionReopened: true})
+	f.sendOpeningRollback(3)
+	require.Len(t, f.ls.chainsyncOpeningRollbacks, 1,
+		"the rollback is deferred")
+
+	assert.Nil(
+		t,
+		f.ls.peerHeaderHistorySnapshot(key),
+		"a deferred rollback still withdraws the headers past its point",
+	)
+}

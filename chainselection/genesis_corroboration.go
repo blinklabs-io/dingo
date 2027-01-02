@@ -209,8 +209,11 @@ func (cs *ChainSelector) corroboratingPeersIncludingCandidatesLocked(
 		return 0
 	}
 	witnesses := make(map[string]struct{})
-	seen := make(map[ouroboros.ConnectionId]struct{},
-		len(cs.peerTips)+len(cs.pendingPeerTips)+len(cs.deliveredPeerTips))
+	var seen map[ouroboros.ConnectionId]struct{}
+	if len(cs.pendingPeerTips)+len(cs.deliveredPeerTips) > 0 {
+		seen = make(map[ouroboros.ConnectionId]struct{},
+			len(cs.peerTips)+len(cs.pendingPeerTips)+len(cs.deliveredPeerTips))
+	}
 	countWitness := func(connId ouroboros.ConnectionId, peerTip *PeerChainTip) {
 		if connId == candidate ||
 			!cs.peerCanCorroborateLocked(connId, peerTip) {
@@ -239,7 +242,9 @@ func (cs *ChainSelector) corroboratingPeersIncludingCandidatesLocked(
 		witnesses[identity] = struct{}{}
 	}
 	for connId, committedTip := range cs.peerTips {
-		seen[connId] = struct{}{}
+		if seen != nil {
+			seen[connId] = struct{}{}
+		}
 		peerTip := cs.latestCorroborationWitnessLocked(connId)
 		if peerTip == nil {
 			peerTip = committedTip
@@ -250,7 +255,9 @@ func (cs *ChainSelector) corroboratingPeersIncludingCandidatesLocked(
 		if _, exists := seen[connId]; exists {
 			continue
 		}
-		seen[connId] = struct{}{}
+		if seen != nil {
+			seen[connId] = struct{}{}
+		}
 		peerTip := cs.latestCorroborationWitnessLocked(connId)
 		countWitness(connId, peerTip)
 	}

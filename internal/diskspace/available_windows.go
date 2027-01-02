@@ -14,13 +14,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package utxoset
+package diskspace
 
 import "golang.org/x/sys/windows"
 
-// AvailableDiskBytes returns the bytes a non-root user can still write to the
+// Available returns the bytes a non-root user can still write to the
 // filesystem holding path.
-func AvailableDiskBytes(path string) (uint64, error) {
+func Available(path string) (uint64, error) {
 	root, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return 0, err
