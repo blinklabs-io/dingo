@@ -20,6 +20,7 @@ import (
 	"math"
 	"time"
 
+	"github.com/blinklabs-io/dingo/database/internal/badgermem"
 	"github.com/blinklabs-io/dingo/database/plugin/blob"
 	hostplugin "github.com/blinklabs-io/dingo/plugin"
 )
@@ -55,12 +56,19 @@ func defaultConfig() Config {
 	}
 }
 
-func resolvedMemTableSize(configured uint64, deps blob.ProviderDependencies) uint64 {
+func resolvedMemTableSize(
+	configured uint64,
+	deps blob.ProviderDependencies,
+) uint64 {
 	if configured != 0 {
 		return configured
 	}
 	if deps.StorageMode == "core" && deps.RunMode == "sync" {
-		return DefaultCoreSyncMemTableSize
+		// The bulk-import memtable alone would exceed a small Go memory
+		// limit, so when one is set it is capped at the larger of a
+		// sixteenth of the limit and 8 MiB.
+		// #nosec G115 -- the result is between zero and the default.
+		return uint64(badgermem.MemTableSize(DefaultCoreSyncMemTableSize))
 	}
 	return DefaultMemTableSize
 }
@@ -116,7 +124,9 @@ func RegisterProvider(host *hostplugin.Host) error {
 				gcEnabled = *cfg.GC
 			}
 			if cfg.GCInterval != 0 && cfg.GCInterval < time.Second {
-				return nil, nil, errors.New("gcInterval must be at least one second")
+				return nil, nil, errors.New(
+					"gcInterval must be at least one second",
+				)
 			}
 			gcDiscardRatio := DefaultGCDiscardRatio
 			if cfg.GCDiscardRatio != nil {

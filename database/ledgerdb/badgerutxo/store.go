@@ -43,6 +43,7 @@ import (
 	"github.com/blinklabs-io/dingo/internal/diskspace"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/dgraph-io/badger/v4"
+	bopt "github.com/dgraph-io/badger/v4/options"
 )
 
 const (
@@ -161,14 +162,30 @@ func Open(dir string, options ...Option) (*Store, error) {
 		o(s)
 	}
 	opts := badger.DefaultOptions(dir).WithLogger(nil)
+	// Unset sizes are Badger's, brought within the Go memory limit when one
+	// is set. A limit small enough to shrink the memtable also writes tables
+	// uncompressed: compressing holds a second copy of each table being
+	// built, and Badger keeps those buffers for reuse.
+	shrunk := false
+	if size := badgermem.MemTableSize(opts.MemTableSize); size < opts.MemTableSize {
+		opts = opts.WithMemTableSize(size).WithCompression(bopt.None)
+		shrunk = true
+	}
+	opts = opts.WithBlockCacheSize(
+		badgermem.BlockCacheSize(opts.BlockCacheSize),
+	)
 	if s.memTableSize > 0 {
 		opts = opts.WithMemTableSize(s.memTableSize)
 	}
 	if s.blockCacheSize > 0 {
 		opts = opts.WithBlockCacheSize(s.blockCacheSize)
 	}
-	if s.memTableSize > 0 {
-		if err := recoverMemTables(opts, s.retryNotify, s.logger()); err != nil {
+	// At Badger's own default the store opens as it always has, and Badger
+	// replays its files itself.
+	if shrunk || s.memTableSize > 0 {
+		if err := badgermem.RecoverMemTables(
+			opts, s.retryNotify, s.logger(),
+		); err != nil {
 			return nil, fmt.Errorf("badgerutxo: open %s: %w", dir, err)
 		}
 	}
