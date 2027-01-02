@@ -1782,6 +1782,7 @@ func (ls *LedgerState) validateDijkstraLeiosCertificate(
 		}
 	}
 	epochInfo, err := ls.checkLeiosCertificationTiming(
+		ctx,
 		ebSlot,
 		block.SlotNumber(),
 	)

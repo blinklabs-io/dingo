@@ -5964,6 +5964,7 @@ func TestRewardParametersSplitCalculationAndPerformanceEpochInputs(
 	txn := db.Transaction(context.Background(), false)
 	defer func() { _ = txn.Rollback() }()
 	_, params, err := ls.engine().RewardParameters(
+		t.Context(),
 		txn,
 		performanceEpoch,
 		potsEpoch,
@@ -6031,6 +6032,7 @@ func TestRewardParametersUsesDijkstraLeverageAtFirstEraRound(t *testing.T) {
 	txn := db.Transaction(context.Background(), false)
 	defer func() { _ = txn.Rollback() }()
 	_, params, err := ls.engine().RewardParameters(
+		t.Context(),
 		txn, 2, 3, &models.RewardAdaPots{Reserves: 100_000_000},
 	)
 	require.NoError(t, err)
@@ -6092,6 +6094,7 @@ func TestRewardParametersPoolMinimaFollowPerformanceEpoch(t *testing.T) {
 		txn := db.Transaction(context.Background(), false)
 		defer func() { _ = txn.Rollback() }()
 		_, params, err := ls.engine().RewardParameters(
+			t.Context(),
 			txn, 2, 3, &models.RewardAdaPots{Reserves: 100_000_000},
 		)
 		require.NoError(t, err)
@@ -6118,6 +6121,7 @@ func TestRewardParametersPoolMinimaFollowPerformanceEpoch(t *testing.T) {
 		txn := db.Transaction(context.Background(), false)
 		defer func() { _ = txn.Rollback() }()
 		_, params, err := ls.engine().RewardParameters(
+			t.Context(),
 			txn, 2, 3, &models.RewardAdaPots{Reserves: 100_000_000},
 		)
 		require.NoError(t, err)
@@ -10157,6 +10161,7 @@ func TestRewardParametersDecentralizationIsZeroWhenCalculatedInBabbage(
 			txn := db.Transaction(context.Background(), false)
 			defer func() { _ = txn.Rollback() }()
 			_, params, err := ls.engine().RewardParameters(
+				t.Context(),
 				txn,
 				performanceEpoch,
 				potsEpoch,

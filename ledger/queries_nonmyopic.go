@@ -275,7 +275,7 @@ func (ls *LedgerState) nonMyopicState(
 	if epoch != nil {
 		epochRow = *epoch
 	}
-	pparams, err := ls.snapshotProtocolParameters(consensus, epoch, txn)
+	pparams, err := ls.snapshotProtocolParameters(ctx, consensus, epoch, txn)
 	if err != nil {
 		return nil, err
 	}

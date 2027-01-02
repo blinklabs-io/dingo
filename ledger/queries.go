@@ -399,6 +399,7 @@ func (ls *LedgerState) VerifyPointQueryable(
 	// and GetAccountState needs a network_state row at or before at even
 	// where totalCirculatingSupply would not read one.
 	if _, _, err := ls.stakeSnapshotsAsOf(
+		ctx,
 		ls.loadConsensusSnapshot(), at, txn,
 	); err != nil {
 		return err
@@ -1290,6 +1291,7 @@ func (ls *LedgerState) eraHistoryBounds(
 			}
 		} else {
 			pp, ppErr := ls.loadPersistedProtocolParameters(
+				ctx,
 				lastEp.EpochId, eraDesc, txn,
 			)
 			if ppErr != nil {
@@ -2064,7 +2066,9 @@ func (ls *LedgerState) queryShelleyStakeSnapshots(
 		txn, release = ls.readTxn(ctx, txn)
 		defer release()
 		var err error
-		epoch, pinnedPParams, err = ls.stakeSnapshotsAsOf(consensus, at, txn)
+		epoch, pinnedPParams, err = ls.stakeSnapshotsAsOf(
+			ctx, consensus, at, txn,
+		)
 		if err != nil {
 			return nil, err
 		}
@@ -2100,7 +2104,7 @@ func (ls *LedgerState) queryShelleyStakeSnapshots(
 	pparams := pinnedPParams
 	if !at.pinned() {
 		var err error
-		pparams, err = ls.snapshotProtocolParameters(consensus, row, txn)
+		pparams, err = ls.snapshotProtocolParameters(ctx, consensus, row, txn)
 		if err != nil {
 			return nil, err
 		}
@@ -2241,6 +2245,7 @@ func (ls *LedgerState) queryShelleyStakeSnapshots(
 // before it, so the oldest of the three must still be inside the pool-snapshot
 // retention window; checkAsOfEpochRecency only guarantees the one before.
 func (ls *LedgerState) stakeSnapshotsAsOf(
+	ctx context.Context,
 	consensus *consensusSnapshot,
 	at QueryPoint,
 	txn ledgerdb.Txn,
@@ -2280,7 +2285,9 @@ func (ls *LedgerState) stakeSnapshotsAsOf(
 	if epoch == consensus.currentEpoch.EpochId {
 		return epoch, consensus.currentPParams, nil
 	}
-	result, err := ls.historicalProtocolParameters(consensus, epoch, at, txn)
+	result, err := ls.historicalProtocolParameters(
+		ctx, consensus, epoch, at, txn,
+	)
 	if err != nil {
 		return 0, nil, err
 	}

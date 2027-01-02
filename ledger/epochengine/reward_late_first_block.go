@@ -188,7 +188,7 @@ func (e *Engine) applyReplayedStakeRewardRound(
 	// The round being replayed is that of the boundary into newEpoch-1. When
 	// its basis reaches into Byron it has no pool performance or no stake
 	// snapshot; cardano-ledger rebuilds the same update.
-	app, ok, err := e.byronBasisStakeRewardApplication(txn, newEpoch-1)
+	app, ok, err := e.byronBasisStakeRewardApplication(ctx, txn, newEpoch-1)
 	if err != nil {
 		return err
 	}

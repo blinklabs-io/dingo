@@ -80,6 +80,7 @@ func (ls *LedgerState) queryShelleyCurrentProtocolParams(ctx context.Context, at
 		}
 		if row != nil && row.EpochId != snapshot.currentEpoch.EpochId {
 			result, err := ls.historicalProtocolParameters(
+				ctx,
 				snapshot, row.EpochId, at, txn,
 			)
 			if !errors.Is(err, errPParamsRowMissing) {
@@ -110,7 +111,7 @@ func (ls *LedgerState) queryShelleyCurrentProtocolParams(ctx context.Context, at
 			ls.config.Logger,
 		)}, nil
 	}
-	return ls.historicalProtocolParameters(snapshot, targetEpoch, at, txn)
+	return ls.historicalProtocolParameters(ctx, snapshot, targetEpoch, at, txn)
 }
 
 // errPParamsRowMissing marks a historical protocol-parameter lookup that found
@@ -120,6 +121,7 @@ var errPParamsRowMissing = errors.New("no persisted protocol-parameter row")
 // historicalProtocolParameters answers from targetEpoch's persisted pparams
 // row, for a targetEpoch other than the live snapshot's epoch.
 func (ls *LedgerState) historicalProtocolParameters(
+	ctx context.Context,
 	snapshot *consensusSnapshot,
 	targetEpoch uint64,
 	at QueryPoint,
@@ -152,7 +154,9 @@ func (ls *LedgerState) historicalProtocolParameters(
 			epochRow.EraId,
 		)
 	}
-	pparams, err := ls.loadPersistedProtocolParameters(targetEpoch, *era, txn)
+	pparams, err := ls.loadPersistedProtocolParameters(
+		ctx, targetEpoch, *era, txn,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -208,6 +212,7 @@ func (ls *LedgerState) historicalProtocolParameters(
 // persisted row falls back to the live value, as GetCurrentPParams does, and
 // any other historical-state error is returned.
 func (ls *LedgerState) snapshotProtocolParameters(
+	ctx context.Context,
 	snapshot *consensusSnapshot,
 	row *models.Epoch,
 	txn ledgerdb.Txn,
@@ -216,6 +221,7 @@ func (ls *LedgerState) snapshotProtocolParameters(
 		return snapshot.currentPParams, nil
 	}
 	result, err := ls.historicalProtocolParameters(
+		ctx,
 		snapshot, row.EpochId, QueryPoint{}, txn,
 	)
 	if err != nil {

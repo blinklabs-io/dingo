@@ -400,6 +400,7 @@ func (e *Engine) resolveStakeRewardPrecomputeRound(
 		}
 	}
 	_, params, err := e.RewardParameters(
+		ctx,
 		txn,
 		epochs.Performance,
 		epochs.Pots,
