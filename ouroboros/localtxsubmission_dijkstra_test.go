@@ -30,6 +30,7 @@ import (
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	gdijkstra "github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
+	"github.com/blinklabs-io/plutigo/data"
 	"github.com/stretchr/testify/require"
 )
 
@@ -237,6 +238,15 @@ func TestLocalTxSubmissionDijkstraUnmappedCausesKeepText(t *testing.T) {
 			Err: shelley.BadInputsUtxoError{},
 		},
 		"output too small has no Dijkstra constructor": shelley.OutputTooSmallUtxoError{},
+		"sub-transaction script failure": gdijkstra.PlutusScriptLevelFailedError{
+			SubTransactionIndex: new(uint32),
+			Err: lcommon.PlutusScriptFailedError{
+				Err: testPlutusExecutionFailure{
+					err:            errors.New("execution budget exhausted"),
+					reconstruction: []byte("cGx1dHVzLWNvbnRleHQ="),
+				},
+			},
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -249,6 +259,81 @@ func TestLocalTxSubmissionDijkstraUnmappedCausesKeepText(t *testing.T) {
 			failures := decoded[0].([]any)[1].([]any)
 			require.Len(t, failures, 1)
 			require.Equal(t, uint64(dijkstraMempoolFailure), failures[0].([]any)[0])
+		})
+	}
+}
+
+// TestLocalTxSubmissionDijkstraScriptFailureWire pins the UTXOS
+// ValidationTagMismatch, constructor 0 of the Dijkstra UTXO failure: mempool
+// LedgerFailure 1, LEDGER UtxowFailure 1, UTXOW UtxoFailure 0, UTXO
+// UtxosFailure 0 (Dijkstra/Rules/{Mempool,Ledger,Utxow,Utxo,Utxos}.hs).
+func TestLocalTxSubmissionDijkstraScriptFailureWire(t *testing.T) {
+	t.Parallel()
+	reconstruction := []byte("cGx1dHVzLWNvbnRleHQ=")
+	// The error gOuroboros attaches to a failed script evaluation.
+	evaluationErr := lcommon.NewPlutusEvaluationError(
+		errors.New("execution budget exhausted"),
+		gdijkstra.MinProtocolVersionDijkstra,
+		3,
+		[]byte{0x41, 0x00},
+		nil,
+		data.NewConstr(0),
+		data.NewConstr(0),
+		lcommon.ExUnits{Memory: 10, Steps: 20},
+		[]int64{1, 2, 3},
+	)
+	evaluationReconstruction, err := evaluationErr.PlutusFailureReconstruction()
+	require.NoError(t, err)
+	for name, tc := range map[string]struct {
+		err      error
+		mismatch []any
+	}{
+		"script failed": {
+			err: gdijkstra.PlutusScriptLevelFailedError{
+				Err: lcommon.PlutusScriptFailedError{
+					Err: testPlutusExecutionFailure{
+						err:            errors.New("execution budget exhausted"),
+						reconstruction: reconstruction,
+					},
+				},
+			},
+			// ValidationTagMismatch (IsValid True) (FailedUnexpectedly
+			// [PlutusFailure message reconstruction])
+			mismatch: []any{0, true, []any{1, []any{[]any{
+				1, "execution budget exhausted", reconstruction,
+			}}}},
+		},
+		"script failed, gOuroboros evaluation error": {
+			err: gdijkstra.PlutusScriptLevelFailedError{
+				Err: lcommon.PlutusScriptFailedError{Err: evaluationErr},
+			},
+			mismatch: []any{0, true, []any{1, []any{[]any{
+				1, "execution budget exhausted", evaluationReconstruction,
+			}}}},
+		},
+		"scripts succeeded unexpectedly": {
+			err: lcommon.UnexpectedPlutusScriptSuccessError{},
+			// ValidationTagMismatch (IsValid False) PassedUnexpectedly
+			mismatch: []any{0, false, []any{0}},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			expected, err := cbor.Encode([]any{[]any{
+				gledger.EraIdDijkstra,
+				[]any{[]any{1, []any{1, []any{0, []any{0, tc.mismatch}}}}},
+			}})
+			require.NoError(t, err)
+			wire := conwayRejectionTestReply(t, gledger.EraIdDijkstra, tc.err)
+			require.Equal(t, hex.EncodeToString(expected), hex.EncodeToString(wire))
+
+			decoded, err := gledger.NewTxSubmitErrorFromCbor(wire)
+			require.NoError(t, err)
+			validation, ok := decoded.(*gledger.ShelleyTxValidationError)
+			require.True(t, ok, "decoded %T", decoded)
+			require.Len(t, validation.Err.Failures, 1)
+			utxo := requireConwayUtxoFailure(t, validation.Err.Failures[0])
+			require.IsType(t, &gledger.UtxosFailure{}, utxo.Err)
 		})
 	}
 }
