@@ -289,11 +289,11 @@ func TestGenesisOverlayParamsSeeForecast(t *testing.T) {
 	block := &forecastTestBlock{slot: slot}
 
 	// Unforecast, the slot falls back to the published parameters.
-	got, ok := ls.genesisOverlayProtocolParamsForBlock(block).(*conway.ConwayProtocolParameters)
+	got, ok := ls.genesisOverlayProtocolParamsForBlock(t.Context(), block).(*conway.ConwayProtocolParameters)
 	require.False(t, ok && got.MaxBlockBodySize == persisted.MaxBlockBodySize)
 
 	require.NoError(t, ls.forecastHeaderEpoch(t.Context(), slot))
-	got, ok = ls.genesisOverlayProtocolParamsForBlock(block).(*conway.ConwayProtocolParameters)
+	got, ok = ls.genesisOverlayProtocolParamsForBlock(t.Context(), block).(*conway.ConwayProtocolParameters)
 	require.True(t, ok, "forecast epoch's parameters were not resolved")
 	require.Equal(t, persisted.MaxBlockBodySize, got.MaxBlockBodySize)
 }
