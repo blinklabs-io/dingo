@@ -111,6 +111,31 @@ func (bi *BlockIndexer) ComputeOffsets(
 	blockCbor []byte,
 	block ledger.Block,
 ) (*BlockIngestionResult, error) {
+	return bi.computeOffsets(blockCbor, block, true, nil)
+}
+
+// ComputeUtxoOffsets extracts UTxO output byte offsets from blockCbor without
+// building payload locators or transaction body offsets. When filterTx is
+// non-nil, only outputs whose producing transaction ID passes filterTx are
+// extracted.
+func (bi *BlockIndexer) ComputeUtxoOffsets(
+	blockCbor []byte,
+	block ledger.Block,
+	filterTx func([32]byte) bool,
+) (map[UtxoRef]CborOffset, error) {
+	res, err := bi.computeOffsets(blockCbor, block, false, filterTx)
+	if err != nil {
+		return nil, err
+	}
+	return res.UtxoOffsets, nil
+}
+
+func (bi *BlockIndexer) computeOffsets(
+	blockCbor []byte,
+	block ledger.Block,
+	full bool,
+	filterTx func([32]byte) bool,
+) (*BlockIngestionResult, error) {
 	if block == nil {
 		return nil, errors.New("block cannot be nil")
 	}
@@ -118,16 +143,22 @@ func (bi *BlockIndexer) ComputeOffsets(
 		return nil, bi.blockHashErr
 	}
 
-	payloads, err := types.NewBlockPayloadLocator(
-		bi.blockSlot, bi.blockHash[:], blockCbor,
-	)
-	if err != nil {
-		return nil, err
+	var payloads types.PayloadLocator
+	if full {
+		var err error
+		payloads, err = types.NewBlockPayloadLocator(
+			bi.blockSlot, bi.blockHash[:], blockCbor,
+		)
+		if err != nil {
+			return nil, err
+		}
 	}
 	result := &BlockIngestionResult{
-		TxOffsets:   make(map[[32]byte]CborOffset),
 		UtxoOffsets: make(map[UtxoRef]CborOffset),
 		Payloads:    payloads,
+	}
+	if full {
+		result.TxOffsets = make(map[[32]byte]CborOffset)
 	}
 
 	// Avoid running the era-agnostic offset extractor on blocks that the
@@ -160,24 +191,28 @@ func (bi *BlockIndexer) ComputeOffsets(
 		var txHashArray [32]byte
 		copy(txHashArray[:], txHash.Bytes())
 
-		// Store transaction body offset for backward compatibility.
-		result.TxOffsets[txHashArray] = CborOffset{
-			BlockSlot:  bi.blockSlot,
-			BlockHash:  bi.blockHash,
-			ByteOffset: txLoc.Body.Offset,
-			ByteLength: txLoc.Body.Length,
-		}
+		if full {
+			// Store transaction body offset for backward compatibility.
+			result.TxOffsets[txHashArray] = CborOffset{
+				BlockSlot:  bi.blockSlot,
+				BlockHash:  bi.blockHash,
+				ByteOffset: txLoc.Body.Offset,
+				ByteLength: txLoc.Body.Length,
+			}
 
-		if err := bi.indexSubTransactionOffsets(txLoc, tx, result); err != nil {
-			return nil, fmt.Errorf(
-				"index sub-transactions for tx %s: %w",
-				txHash.String(),
-				err,
-			)
+			if err := bi.indexSubTransactionOffsets(txLoc, tx, result); err != nil {
+				return nil, fmt.Errorf(
+					"index sub-transactions for tx %s: %w",
+					txHash.String(),
+					err,
+				)
+			}
 		}
 
 		// Extract UTxO output offsets from transaction body
-		if err := bi.extractOutputOffsets(blockCbor, txLoc, tx, result); err != nil {
+		if err := bi.extractOutputOffsets(
+			blockCbor, txLoc, tx, result, filterTx,
+		); err != nil {
 			return nil, fmt.Errorf(
 				"extract output offsets for tx %s: %w",
 				txHash.String(),
@@ -229,6 +264,7 @@ func (bi *BlockIndexer) extractOutputOffsets(
 	txLoc common.TransactionLocation,
 	tx common.Transaction,
 	result *BlockIngestionResult,
+	filterTx func([32]byte) bool,
 ) error {
 	txHash := tx.Hash()
 	produced := tx.Produced()
@@ -244,6 +280,9 @@ func (bi *BlockIndexer) extractOutputOffsets(
 		outputHash := utxo.Id.Id()
 		var outputHashArray [32]byte
 		copy(outputHashArray[:], outputHash.Bytes())
+		if filterTx != nil && !filterTx(outputHashArray) {
+			continue
+		}
 		ref := UtxoRef{
 			TxId:      outputHashArray,
 			OutputIdx: utxo.Id.Index(),

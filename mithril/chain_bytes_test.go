@@ -710,3 +710,100 @@ func (s reimportProbeSet) RestoreChainBytes(
 	s.loaded()
 	return s.Set.RestoreChainBytes(blockType, slot, hash, blockCbor)
 }
+
+func (s reimportProbeSet) RestoreChainBytesBatch(
+	blocks []immutable.Block,
+	onBlock func(slot uint64, restored int) error,
+) error {
+	s.loaded()
+	return s.Set.RestoreChainBytesBatch(blocks, onBlock)
+}
+
+func TestChainBytesFillProgressStoredAndHistorical(t *testing.T) {
+	t.Parallel()
+	f := newChainBytesFixture(t)
+	db := newSyncModeTestDB(t)
+	cfg := f.config(t, db, 150)
+	set := newSyncTestSet(t)
+	cfg.UtxoSet = set
+
+	var events []SyncProgress
+	cfg.OnProgress = func(p SyncProgress) {
+		if p.Phase == PhasePostLedger {
+			events = append(events, p)
+		}
+	}
+	_, err := RunSnapshotBackfill(t.Context(), cfg)
+	require.NoError(t, err)
+
+	require.NotEmpty(t, events)
+	require.True(t, events[0].Active)
+	require.Equal(t, f.ledger.Slot, events[0].TipSlot)
+
+	last := events[len(events)-1]
+	require.False(t, last.Active, "final event must deactivate phase")
+	require.Equal(t, f.ledger.Slot, last.TipSlot)
+	require.Equal(t, len(f.chain.points), last.Count)
+	require.Equal(t, 2, last.OutputsRestored)
+	require.Positive(t, last.CurrentSlot)
+
+	// Verify both stored blocks and certified historical blocks were reported.
+	var sawActiveOutputs bool
+	for _, ev := range events {
+		if ev.Active && ev.OutputsRestored == 2 {
+			sawActiveOutputs = true
+		}
+	}
+	require.True(t, sawActiveOutputs)
+}
+
+func TestChainBytesFillProgressDeactivatesOnErrorAndCancel(t *testing.T) {
+	t.Parallel()
+	t.Run("error", func(t *testing.T) {
+		t.Parallel()
+		db := newSyncModeTestDB(t)
+		require.NoError(t, db.SetChainState(
+			database.HistoryExpiryCursorKey, "500", nil,
+		))
+		var events []SyncProgress
+		err := restoreImportedChainBytes(
+			t.Context(), db, newSyncTestSet(t), 999, nil,
+			func(p SyncProgress) {
+				if p.Phase == PhasePostLedger {
+					events = append(events, p)
+				}
+			},
+			slog.New(slog.DiscardHandler),
+		)
+		require.ErrorIs(t, err, errChainBytesUnavailable)
+		require.GreaterOrEqual(t, len(events), 2)
+		require.True(t, events[0].Active)
+		require.False(t, events[len(events)-1].Active)
+		require.Equal(t, uint64(999), events[len(events)-1].TipSlot)
+	})
+
+	t.Run("cancel", func(t *testing.T) {
+		t.Parallel()
+		f := newChainBytesFixture(t)
+		db := newSyncModeTestDB(t)
+		cfg := f.config(t, db, 150)
+		cfg.UtxoSet = newSyncTestSet(t)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var events []SyncProgress
+		cfg.OnProgress = func(p SyncProgress) {
+			if p.Phase != PhasePostLedger {
+				return
+			}
+			events = append(events, p)
+			if p.Active && p.Count == 1 {
+				cancel()
+			}
+		}
+		_, err := RunSnapshotBackfill(ctx, cfg)
+		require.ErrorIs(t, err, context.Canceled)
+		require.GreaterOrEqual(t, len(events), 2)
+		require.False(t, events[len(events)-1].Active)
+	})
+}

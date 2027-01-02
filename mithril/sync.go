@@ -455,9 +455,11 @@ type SyncProgress struct {
 	CurrentSlot     uint64
 	TipSlot         uint64
 	Percent         float64
-	Count           int    // generic counter (blocks copied)
-	Total           int    // Total complements Count for non-byte progress (e.g. ledger-import items).
-	Description     string // free-form (era/stage label)
+	Count           int           // generic counter (blocks copied)
+	Total           int           // Total complements Count for non-byte progress (e.g. ledger-import items).
+	OutputsRestored int           // outputs restored during post-ledger chain-bytes fill
+	Elapsed         time.Duration // elapsed time in the current phase
+	Description     string        // free-form (era/stage label)
 }
 
 // SyncProgressFunc receives progress updates. It must be fast and non-blocking.
