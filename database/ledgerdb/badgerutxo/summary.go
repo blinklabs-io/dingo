@@ -62,7 +62,7 @@ func deleteSummariesAfter(txn *badger.Txn, newest uint64) error {
 func (s *Store) Summary(epoch uint64) (SummaryRow, bool, error) {
 	var out SummaryRow
 	var found bool
-	err := s.view(func(txn *badger.Txn) error {
+	err := s.viewUnlessChunked(func(txn *badger.Txn) error {
 		item, err := txn.Get(summaryRowKey(epoch))
 		if errors.Is(err, badger.ErrKeyNotFound) {
 			return nil
