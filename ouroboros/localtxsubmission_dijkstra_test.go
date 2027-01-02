@@ -30,6 +30,7 @@ import (
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	gdijkstra "github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
+	"github.com/blinklabs-io/plutigo/data"
 	"github.com/stretchr/testify/require"
 )
 
@@ -269,6 +270,20 @@ func TestLocalTxSubmissionDijkstraUnmappedCausesKeepText(t *testing.T) {
 func TestLocalTxSubmissionDijkstraScriptFailureWire(t *testing.T) {
 	t.Parallel()
 	reconstruction := []byte("cGx1dHVzLWNvbnRleHQ=")
+	// The error gOuroboros attaches to a failed script evaluation.
+	evaluationErr := lcommon.NewPlutusEvaluationError(
+		errors.New("execution budget exhausted"),
+		gdijkstra.MinProtocolVersionDijkstra,
+		3,
+		[]byte{0x41, 0x00},
+		nil,
+		data.NewConstr(0),
+		data.NewConstr(0),
+		lcommon.ExUnits{Memory: 10, Steps: 20},
+		[]int64{1, 2, 3},
+	)
+	evaluationReconstruction, err := evaluationErr.PlutusFailureReconstruction()
+	require.NoError(t, err)
 	for name, tc := range map[string]struct {
 		err      error
 		mismatch []any
@@ -286,6 +301,14 @@ func TestLocalTxSubmissionDijkstraScriptFailureWire(t *testing.T) {
 			// [PlutusFailure message reconstruction])
 			mismatch: []any{0, true, []any{1, []any{[]any{
 				1, "execution budget exhausted", reconstruction,
+			}}}},
+		},
+		"script failed, gOuroboros evaluation error": {
+			err: gdijkstra.PlutusScriptLevelFailedError{
+				Err: lcommon.PlutusScriptFailedError{Err: evaluationErr},
+			},
+			mismatch: []any{0, true, []any{1, []any{[]any{
+				1, "execution budget exhausted", evaluationReconstruction,
 			}}}},
 		},
 		"scripts succeeded unexpectedly": {

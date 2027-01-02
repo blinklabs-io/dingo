@@ -15,6 +15,7 @@
 package eras
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"math/big"
@@ -306,6 +307,7 @@ func TestValidateTxDijkstraRequiresDeclaredValidityToMatchGuardingExecution(
 					assert: func(t *testing.T, err error) {
 						var scriptErr conway.PlutusScriptFailedError
 						require.ErrorAs(t, err, &scriptErr)
+						requireDijkstraPlutusFailureReconstruction(t, err)
 					},
 				},
 				{
@@ -1232,4 +1234,42 @@ func TestEvaluateTxDijkstraFeeUsesProtocolRefScriptTiers(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint64(1_000+250), fee,
 		"absent Dijkstra tiers retain Conway reference-script pricing")
+}
+
+// requireDijkstraPlutusFailureReconstruction checks that a top-level
+// Dijkstra script failure carries the cardano-ledger PlutusWithContext
+// reconstruction the node-to-client rejection reports: base64 CBOR of
+// [protocol major, [language, script], args, ex units, cost model].
+func requireDijkstraPlutusFailureReconstruction(t *testing.T, err error) {
+	t.Helper()
+	var level gdijkstra.PlutusScriptLevelFailedError
+	require.ErrorAs(t, err, &level)
+	require.Nil(t, level.SubTransactionIndex)
+	reconstructor, ok := errors.AsType[*lcommon.PlutusEvaluationError](err)
+	require.True(t, ok, "script failure %T carries no reconstruction", err)
+	require.NotNil(t, reconstructor)
+	encoded, err := reconstructor.PlutusFailureReconstruction()
+	require.NoError(t, err)
+	raw, err := base64.StdEncoding.DecodeString(string(encoded))
+	require.NoError(t, err)
+	var reconstruction struct {
+		_             struct{} `cbor:",toarray"`
+		ProtocolMajor uint
+		Script        struct {
+			_        struct{} `cbor:",toarray"`
+			Language uint
+			Bytes    []byte
+		}
+		Args      cbor.RawMessage
+		ExUnits   []uint64
+		CostModel []int64
+	}
+	_, err = cbor.Decode(raw, &reconstruction)
+	require.NoError(t, err)
+	require.Equal(t, uint(gdijkstra.MinProtocolVersionDijkstra), reconstruction.ProtocolMajor)
+	require.Equal(t, uint(3), reconstruction.Script.Language, "PlutusV4")
+	require.Equal(t, []byte{0x41, 0x00}, reconstruction.Script.Bytes)
+	require.Equal(t, []uint64{10_000_000, 10_000_000}, reconstruction.ExUnits)
+	require.NotEmpty(t, reconstruction.CostModel)
+	require.NotEmpty(t, reconstruction.Args)
 }
