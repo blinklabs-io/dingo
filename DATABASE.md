@@ -8945,17 +8945,27 @@ memory to one connection.
 
 Pending schema migrations, deferred index builds, and retained index repairs
 use file-backed temporary storage on their pinned SQLite writer connection.
-They request a page cache of at most 16 MiB and temporarily disable memory
-mapping and sorter helpers. SQLite can then spill sorted runs to disk as the
-index grows. SQLite chooses its temp directory using `SQLITE_TMPDIR`, `TMPDIR`,
-and platform defaults. On memory-constrained deployments that directory needs
-disk-backed space for the sorter runs and any temporary statement journals.
+They request a page cache of at most 16 MiB, temporarily disable memory
+mapping, and limit sorter helpers to one less than Go's `GOMAXPROCS`, at most
+four (none when the process may use one CPU). Unless set explicitly,
+`GOMAXPROCS` defaults to a container's CPU limit. Each helper's sort buffer is
+sized from the capped cache, so sort memory stays bounded by roughly (threads+1)
+times the cache size, with at most four helpers.
+SQLite can then spill sorted runs to disk as the index grows. SQLite chooses its
+temp directory using `SQLITE_TMPDIR`, `TMPDIR`, and platform defaults. On
+memory-constrained deployments that directory needs disk-backed space for the
+sorter runs and any temporary statement journals.
 The cache setting bounds the requested SQLite page cache. The process still
 uses memory for other connections, and the OS can cache the temporary files.
 These bulk operations restore the connection settings before ordinary writes
 resume, including after cancellation. If a setting cannot be restored, the
 operation returns an error naming the restore and the writer connection is
 dropped from the pool. They leave `synchronous` and `journal_mode` unchanged.
+
+The `utxo-credential-dictionary` index phase, deferred index builds, and
+retained index repairs log each build: `building index` with the index, table,
+position and total, then `index build still running` with the elapsed time once
+a minute, and `built index` with the duration.
 
 **Periodic forced WAL checkpoint (`checkpointWAL`,
 `database/plugin/metadata/sqlite/shared_sqlstore.go`).** Moving the checkpoint

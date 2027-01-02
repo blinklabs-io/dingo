@@ -25,6 +25,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/deferred"
+	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/internal/indexprogress"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/internal/sqlitebulk"
 )
 
@@ -387,7 +388,7 @@ func (s *Store) buildDeferredIndexesWithProgress(
 	err := s.withDeferredIndexWriteContext(
 		buildCtx,
 		func(db queryer, ctx context.Context) error {
-			for _, index := range indexes {
+			for i, index := range indexes {
 				exists, err := s.deferredIndexExists(ctx, db, index)
 				if err != nil {
 					return fmt.Errorf(
@@ -403,10 +404,8 @@ func (s *Store) buildDeferredIndexesWithProgress(
 					before(index.Name)
 				}
 				started := time.Now()
-				statement := deferredIndexCreateSQL(s.dialect, index)
-				if _, err := db.ExecContext(
-					ctx,
-					statement,
+				if err := s.createIndex(
+					ctx, db, index, i+1, len(indexes),
 				); err != nil {
 					return fmt.Errorf(
 						"build deferred index %s: %w",
@@ -464,7 +463,7 @@ func (s *Store) buildSQLiteDeferredIndexesWithProgress(
 	after func(string, time.Duration),
 ) error {
 	for {
-		for _, index := range indexesToBuild {
+		for i, index := range indexesToBuild {
 			var started time.Time
 			built := false
 			err := s.withDeferredIndexWriteContext(
@@ -486,11 +485,9 @@ func (s *Store) buildSQLiteDeferredIndexesWithProgress(
 					if before != nil {
 						before(index.Name)
 					}
-					statement := deferredIndexCreateSQL(s.dialect, index)
 					started = time.Now()
-					if _, err := db.ExecContext(
-						txCtx,
-						statement,
+					if err := s.createIndex(
+						txCtx, db, index, i+1, len(indexesToBuild),
 					); err != nil {
 						return fmt.Errorf(
 							"build deferred index %s: %w",
@@ -568,7 +565,7 @@ func (s *Store) ensureRetainedIndexes(
 	ctx context.Context,
 	db queryer,
 ) error {
-	for _, index := range deferred.Retained {
+	for i, index := range deferred.Retained {
 		exists, err := s.deferredIndexExists(ctx, db, index)
 		if err != nil {
 			return fmt.Errorf(
@@ -580,10 +577,8 @@ func (s *Store) ensureRetainedIndexes(
 		if exists {
 			continue
 		}
-		statement := deferredIndexCreateSQL(s.dialect, index)
-		if _, err := db.ExecContext(
-			ctx,
-			statement,
+		if err := s.createIndex(
+			ctx, db, index, i+1, len(deferred.Retained),
 		); err != nil {
 			return fmt.Errorf(
 				"restore retained index %s: %w",
@@ -593,6 +588,25 @@ func (s *Store) ensureRetainedIndexes(
 		}
 	}
 	return nil
+}
+
+// createIndex builds one manifest or retained index, logging its progress.
+// position and total place it in the set being built.
+func (s *Store) createIndex(
+	ctx context.Context,
+	db queryer,
+	index deferred.Index,
+	position, total int,
+) error {
+	return indexprogress.Build(ctx, s.logger, indexprogress.Index{
+		Name:     index.Name,
+		Table:    index.Table,
+		Position: position,
+		Total:    total,
+	}, func() error {
+		_, err := db.ExecContext(ctx, deferredIndexCreateSQL(s.dialect, index))
+		return err
+	})
 }
 
 func (s *Store) deferredIndexExists(

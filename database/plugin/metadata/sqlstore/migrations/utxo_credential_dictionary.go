@@ -19,6 +19,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+
+	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/internal/indexprogress"
 )
 
 const utxoCredentialDictionaryBatchSize = 50_000
@@ -711,9 +713,15 @@ WHERE table_schema = DATABASE() AND table_name = ? AND index_name = ?`,
 			return encodeCredentialCursor(cursor, 0)
 		}
 	}
-	if _, err := batch.Tx.ExecContext(
-		ctx, index.createSQL(b.dialect),
-	); err != nil {
+	if err := indexprogress.Build(ctx, batch.logger(), indexprogress.Index{
+		Name:     index.name,
+		Table:    index.table,
+		Position: int(cursor.Last) + 1,
+		Total:    len(utxoCredentialIndexes),
+	}, func() error {
+		_, err := batch.Tx.ExecContext(ctx, index.createSQL(b.dialect))
+		return err
+	}); err != nil {
 		return BatchResult{}, fmt.Errorf("create %s: %w", index.name, err)
 	}
 	cursor.Last++
